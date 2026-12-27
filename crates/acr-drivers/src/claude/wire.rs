@@ -40,6 +40,7 @@ use crate::protocol::{
 const MAX_ORPHAN_KEYS: usize = 16;
 /// Idle reusable Claude subagents kept on the roster before the oldest one is retired.
 pub const MAX_IDLE_CLAUDE_SUBAGENTS: usize = 16;
+const MAX_RETIRED_CLAUDE_TASKS: usize = 256;
 const MAX_FRAMES_PER_ORPHAN: usize = 64;
 const MAX_ALLOWED_ATTACHMENT_READ_PATHS: usize = 512;
 
@@ -1077,6 +1078,12 @@ pub struct ClaudeNormalizerState {
     pub resumable_subagents: HashSet<String>,
     /// Idle resumable subagents, oldest first, bounded by `MAX_IDLE_CLAUDE_SUBAGENTS`.
     pub idle_subagents: std::collections::VecDeque<String>,
+    /// Bounded FIFO set of retired `task_id`s so duplicate terminal `TaskNotification`s and late
+    /// progress/idle frames remain idempotent without blocking unknown standalone tasks.
+    pub retired_task_ids: VecDeque<String>,
+    /// Bounded FIFO set of `tool_use_id`s belonging to retired subagents so late post-retirement
+    /// frames are dropped instead of accumulating in `orphan_child_frames`.
+    pub retired_subagent_tool_use_ids: VecDeque<String>,
     /// Child `SubagentHandback` tool ids rendered as the child's reply, so their results are skipped.
     pub handback_tool_ids: HashSet<String>,
     pub background_tasks: HashSet<String>,
@@ -1254,15 +1261,16 @@ impl ClaudeNormalizerState {
         }
     }
 
-    /// Drops and revokes the lead's own pending requests once its turn ended, returning their ids.
-    /// Requests of background subagents stay open: Claude still waits for those answers.
-    fn take_lead_pending_requests(&mut self) -> Vec<NativeRequestId> {
-        let ids: Vec<NativeRequestId> = self
+    /// Drops and revokes pending requests owned by `agent_id` (`None` = lead requests,
+    /// `Some(task_id)` = one subagent's requests) without touching other owners.
+    fn take_pending_requests_for_owner(&mut self, agent_id: Option<&str>) -> Vec<NativeRequestId> {
+        let mut ids: Vec<NativeRequestId> = self
             .pending_control_requests
             .iter()
-            .filter(|(_, pending)| pending.agent_id.is_none())
+            .filter(|(_, pending)| pending.agent_id.as_deref() == agent_id)
             .map(|(id, _)| id.clone())
             .collect();
+        ids.sort_by_key(NativeRequestId::canonical_value);
         for id in &ids {
             if let Some(pending) = self.pending_control_requests.remove(id) {
                 pending
@@ -1271,6 +1279,43 @@ impl ClaudeNormalizerState {
             }
         }
         ids
+    }
+
+    fn is_task_retired(&self, task_id: &str) -> bool {
+        self.retired_task_ids.iter().any(|id| id == task_id)
+    }
+
+    fn mark_task_retired(&mut self, task_id: &str) {
+        self.retired_task_ids.retain(|id| id != task_id);
+        self.retired_task_ids.push_back(task_id.to_owned());
+        while self.retired_task_ids.len() > MAX_RETIRED_CLAUDE_TASKS {
+            self.retired_task_ids.pop_front();
+        }
+    }
+
+    fn unmark_task_retired(&mut self, task_id: &str) {
+        self.retired_task_ids.retain(|id| id != task_id);
+    }
+
+    fn is_subagent_tool_use_retired(&self, tool_use_id: &str) -> bool {
+        self.retired_subagent_tool_use_ids
+            .iter()
+            .any(|id| id == tool_use_id)
+    }
+
+    fn mark_subagent_tool_use_retired(&mut self, tool_use_id: &str) {
+        self.retired_subagent_tool_use_ids
+            .retain(|id| id != tool_use_id);
+        self.retired_subagent_tool_use_ids
+            .push_back(tool_use_id.to_owned());
+        while self.retired_subagent_tool_use_ids.len() > MAX_RETIRED_CLAUDE_TASKS {
+            self.retired_subagent_tool_use_ids.pop_front();
+        }
+    }
+
+    fn unmark_subagent_tool_use_retired(&mut self, tool_use_id: &str) {
+        self.retired_subagent_tool_use_ids
+            .retain(|id| id != tool_use_id);
     }
 
     /// The held API error text as events to publish, leaving none held.
@@ -2010,6 +2055,7 @@ pub fn normalize_claude_frame(
                 prompt,
                 accepts_messages,
             } => {
+                state.unmark_task_retired(&task_id);
                 let bg_kind = claude_background_task_kind(task_type.as_deref(), is_backgrounded);
                 let is_non_agent_bg = matches!(
                     bg_kind,
@@ -2051,7 +2097,11 @@ pub fn normalize_claude_frame(
                     // `tool_use_id`; its later frames may still name the first one, so keep both.
                     let resumed = state.known_subagents.values().any(|id| id == &task_id);
                     state.idle_subagents.retain(|id| id != &task_id);
+                    state.unmark_subagent_tool_use_retired(&key);
                     state.known_subagents.insert(key.clone(), task_id.clone());
+                    if resumed {
+                        state.streamed_child_ids.remove(&task_id);
+                    }
                     if accepts_messages {
                         state.resumable_subagents.insert(task_id.clone());
                     }
@@ -2207,7 +2257,8 @@ pub fn normalize_claude_frame(
                     ));
                 }
                 if state.known_subagents.values().any(|id| id == &task_id)
-                    || !state.background_tasks.contains(&task_id)
+                    || (!state.background_tasks.contains(&task_id)
+                        && !state.is_task_retired(&task_id))
                 {
                     out.push((
                         true,
@@ -2241,6 +2292,11 @@ pub fn normalize_claude_frame(
                 ..
             } => {
                 if status.eq_ignore_ascii_case("idle") {
+                    if state.is_task_retired(&task_id)
+                        || state.idle_subagents.iter().any(|id| id == &task_id)
+                    {
+                        return Ok(out);
+                    }
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -2266,6 +2322,43 @@ pub fn normalize_claude_frame(
                     return Ok(out);
                 }
                 let was_bg = state.background_tasks.remove(&task_id);
+                let was_subagent = tool_use_id
+                    .as_ref()
+                    .is_some_and(|tuid| state.known_subagents.contains_key(tuid))
+                    || state.known_subagents.values().any(|id| id == &task_id);
+                let matched_tuid = tool_use_id.or_else(|| {
+                    state
+                        .known_subagents
+                        .iter()
+                        .find_map(|(k, v)| (v == &task_id).then(|| k.clone()))
+                });
+                if let Some(ref tuid) = matched_tuid {
+                    if let Some(removed) = state.orphan_child_frames.remove(tuid) {
+                        let removed_bytes: usize =
+                            removed.iter().map(estimate_claude_frame_bytes).sum();
+                        state.retained_orphan_bytes =
+                            state.retained_orphan_bytes.saturating_sub(removed_bytes);
+                    }
+                }
+                // Always revoke any pending control requests owned by this ending subagent so
+                // background approvals that outlived the lead turn never linger after child exit.
+                for native_request_id in state.take_pending_requests_for_owner(Some(&task_id)) {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+                        },
+                    ));
+                }
+                // Duplicate terminal notification for an already-retired task (subagent, non-agent
+                // background task, or previously handled standalone unknown task): stay idempotent.
+                if !was_bg && !was_subagent && state.is_task_retired(&task_id) {
+                    return Ok(out);
+                }
                 if was_bg {
                     out.push((
                         true,
@@ -2282,31 +2375,19 @@ pub fn normalize_claude_frame(
                         },
                     ));
                 }
-                let was_subagent = tool_use_id
-                    .as_ref()
-                    .is_some_and(|tuid| state.known_subagents.contains_key(tuid))
-                    || state.known_subagents.values().any(|id| id == &task_id);
-                let matched_tuid = tool_use_id.or_else(|| {
-                    state
-                        .known_subagents
-                        .iter()
-                        .find_map(|(k, v)| (v == &task_id).then(|| k.clone()))
-                });
                 // A resumable subagent that finished its run is parked as idle (like Codex collab
                 // threads and Antigravity async children) so the roster keeps it for `SendMessage`.
                 let park_idle = was_subagent
                     && status.eq_ignore_ascii_case("completed")
                     && state.resumable_subagents.contains(&task_id);
+                let already_idle =
+                    park_idle && state.idle_subagents.iter().any(|id| id == &task_id);
+                if already_idle {
+                    return Ok(out);
+                }
                 if !park_idle {
                     forget_claude_subagent(state, &task_id);
-                }
-                if let Some(tuid) = matched_tuid {
-                    if let Some(removed) = state.orphan_child_frames.remove(&tuid) {
-                        let removed_bytes: usize =
-                            removed.iter().map(estimate_claude_frame_bytes).sum();
-                        state.retained_orphan_bytes =
-                            state.retained_orphan_bytes.saturating_sub(removed_bytes);
-                    }
+                    state.mark_task_retired(&task_id);
                 }
                 if was_subagent || !was_bg {
                     let had_streamed = state.streamed_child_ids.remove(&task_id);
@@ -2361,12 +2442,30 @@ pub fn normalize_claude_frame(
                                 },
                             },
                         ));
+                        state.idle_subagents.retain(|id| id != &task_id);
                         state.idle_subagents.push_back(task_id);
                         while state.idle_subagents.len() > MAX_IDLE_CLAUDE_SUBAGENTS {
                             let Some(oldest) = state.idle_subagents.pop_front() else {
                                 break;
                             };
+                            for native_request_id in
+                                state.take_pending_requests_for_owner(Some(&oldest))
+                            {
+                                out.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Lead,
+                                        origin: state.current_origin(),
+                                        emitted_at: now,
+                                        event: DriverEvent::ApprovalResolvedExternally {
+                                            native_request_id,
+                                        },
+                                    },
+                                ));
+                            }
                             forget_claude_subagent(state, &oldest);
+                            state.mark_task_retired(&oldest);
                             out.push((
                                 true,
                                 FencedDriverEvent {
@@ -2595,6 +2694,9 @@ pub fn normalize_claude_frame(
         } => {
             if let Some(ptui) = parent_tool_use_id.clone() {
                 if !state.known_subagents.contains_key(&ptui) {
+                    if state.is_subagent_tool_use_retired(&ptui) {
+                        return Ok(out);
+                    }
                     buffer_orphan_frame(
                         &mut state.orphan_child_frames,
                         &mut state.retained_orphan_bytes,
@@ -2715,6 +2817,9 @@ pub fn normalize_claude_frame(
         } => {
             if let Some(ptui) = parent_tool_use_id.clone() {
                 if !state.known_subagents.contains_key(&ptui) {
+                    if state.is_subagent_tool_use_retired(&ptui) {
+                        return Ok(out);
+                    }
                     buffer_orphan_frame(
                         &mut state.orphan_child_frames,
                         &mut state.retained_orphan_bytes,
@@ -3200,7 +3305,7 @@ pub fn normalize_claude_frame(
             // Atomically revoke the lead's pending control requests (flips lock-free revocation
             // flags so even replies queued under writer backpressure cannot transmit late, `P0.4`)
             // and close them in the app. Background subagents still wait for theirs.
-            for native_request_id in state.take_lead_pending_requests() {
+            for native_request_id in state.take_pending_requests_for_owner(None) {
                 out.push((
                     true,
                     FencedDriverEvent {
@@ -3417,6 +3522,9 @@ pub fn normalize_claude_frame(
                 Some(id) => match state.known_subagents.get(&id) {
                     Some(child) => Some(child.clone()),
                     None => {
+                        if state.is_subagent_tool_use_retired(&id) {
+                            return Ok(out);
+                        }
                         buffer_orphan_frame(
                             &mut state.orphan_child_frames,
                             &mut state.retained_orphan_bytes,
@@ -3583,6 +3691,20 @@ pub fn normalize_claude_frame(
 
 /// Drops every `tool_use_id` alias and idle/resumable record for a retired Claude subagent.
 fn forget_claude_subagent(state: &mut ClaudeNormalizerState, task_id: &str) {
+    let retired_tuids: Vec<String> = state
+        .known_subagents
+        .iter()
+        .filter_map(|(tuid, id)| (id == task_id).then(|| tuid.clone()))
+        .collect();
+    for tuid in retired_tuids {
+        state.mark_subagent_tool_use_retired(&tuid);
+        if let Some(removed) = state.orphan_child_frames.remove(&tuid) {
+            let removed_bytes: usize = removed.iter().map(estimate_claude_frame_bytes).sum();
+            state.retained_orphan_bytes = state
+                .retained_orphan_bytes
+                .saturating_sub(removed_bytes);
+        }
+    }
     state.known_subagents.retain(|_, id| id != task_id);
     state.resumable_subagents.remove(task_id);
     state.idle_subagents.retain(|id| id != task_id);

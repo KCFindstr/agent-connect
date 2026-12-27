@@ -21,6 +21,7 @@ fn main() {
             "list_queued_prompts",
             "update_queued_prompt",
             "cancel_queued_prompt",
+            "cancel_quota_resume",
             "steer_queued_prompt",
             "list_rewind_points",
             "rewind_seat",

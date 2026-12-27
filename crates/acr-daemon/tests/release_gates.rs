@@ -10740,10 +10740,9 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                         }
                     }
                     Some("user") => {
-                        // Stage `TurnTerminal` behind `TurnAcknowledged`, then emit a post-result
-                        // `stream_event` delta sentinel through the SAME ordered publisher task
-                        // (after `result` clears `active_human_turn_uuid`, so the delta bypasses
-                        // staging and proves `TurnTerminal` is ALREADY staged before flush releases)!
+                        // Stage `TurnTerminal` behind `TurnAcknowledged`. Everything after it is staged
+                        // too, in order, so one delta more than the staging buffer holds (128) sets
+                        // `delta_loss` only once `TurnTerminal` is ALREADY staged, before flush releases!
                         let res = serde_json::json!({
                             "type": "result",
                             "subtype": "success",
@@ -10751,12 +10750,13 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                             "session_id": "claude-sid-r11-sc",
                             "result": "ok"
                         });
-                        let staged_sentinel = serde_json::json!({
+                        let staged_delta = serde_json::json!({
                             "type": "stream_event",
-                            "event": { "delta": { "text": "staged-terminal-sentinel" } }
+                            "event": { "delta": { "text": "staged" } }
                         });
+                        let after_result = format!("{staged_delta}\n").repeat(129);
                         let _ = server_stdout
-                            .write_all(format!("{res}\n{staged_sentinel}\n").as_bytes())
+                            .write_all(format!("{res}\n{after_result}").as_bytes())
                             .await;
                         let _ = server_stdout.flush().await;
                         let _ = hold_open_rx.await;
@@ -10818,21 +10818,25 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             saw_filled_sentinel,
             "must observe filled-127-sentinel delta before arming GatedFlushWriter"
         );
-        // Release `GatedFlushWriter` ONLY AFTER the publisher emits `staged-terminal-sentinel`,
-        // proving `TurnTerminal` was ALREADY staged in `ClaudeAckBuffer.control` (R13/R14 P2)!
+        // Release `GatedFlushWriter` ONLY AFTER the staging buffer reports its first lost delta,
+        // proving `TurnTerminal` was ALREADY staged behind the pending ACK (R13/R14 P2)!
+        let staged_loss = ch.delta_loss.clone();
+        assert!(
+            !staged_loss.load(Ordering::Acquire),
+            "no delta may be lost before the turn starts"
+        );
         let release_watcher = tokio::spawn(async move {
-            let mut matched = false;
-            while let Ok(Some(ev)) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), delta_rx.recv()).await
-            {
-                if matches!(ev.event, DriverEvent::AssistantDelta { ref text_delta, .. } if text_delta == "staged-terminal-sentinel")
-                {
-                    let _ = release_tx.send(());
-                    matched = true;
-                    break;
+            let overflowed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !staged_loss.load(Ordering::Acquire) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
+            })
+            .await
+            .is_ok();
+            if overflowed {
+                let _ = release_tx.send(());
             }
-            matched
+            overflowed
         });
         armed.store(true, Ordering::Release);
 
@@ -10852,7 +10856,7 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             .await;
         assert!(
             release_watcher.await.unwrap(),
-            "must observe staged-terminal-sentinel delta to explicitly release GatedFlushWriter"
+            "the staging buffer must fill up behind TurnTerminal to release GatedFlushWriter"
         );
         assert!(
             matches!(sc_err, Err(DriverError::ControlBackpressure(_))),
@@ -13840,6 +13844,7 @@ async fn build_batch_single_undo_restores_tiles_objects_and_first_orphan_timesta
     let project = test_project(store, "project-batch").await;
     let prior_tiles = store.list_tiles().await.unwrap();
     let prior_objects = store.list_objects().await.unwrap();
+    let prior_balance = store.load_coin_ledgers().await.unwrap().balance;
     let label = "\u{1f33f}".repeat(120);
     let entry = daemon
         .apply_build_edit(BuildEditRequest::Batch {
@@ -13872,6 +13877,11 @@ async fn build_batch_single_undo_restores_tiles_objects_and_first_orphan_timesta
         .await
         .unwrap();
     assert_eq!(entry.description, label);
+    assert_eq!(entry.coins_spent, Some(40), "two accent tiles, one charge");
+    assert_eq!(
+        store.load_coin_ledgers().await.unwrap().balance,
+        prior_balance - 40
+    );
     assert_eq!(count_build_undo(store).await, 1);
     assert!(store
         .get_project(&project.id)
@@ -13927,6 +13937,11 @@ async fn build_batch_single_undo_restores_tiles_objects_and_first_orphan_timesta
     )
     .unwrap();
     assert_eq!(undone, entry);
+    assert_eq!(
+        store.load_coin_ledgers().await.unwrap().balance,
+        prior_balance,
+        "the undo refunds the whole batch"
+    );
     let response = router.oneshot(undo(token.expose_secret())).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -14703,12 +14718,38 @@ async fn campus_layout_validates_payload_and_import_preserves_topology_with_undo
     changed.tiles = (12..30)
         .flat_map(|gx| (12..30).map(move |gz| batch_tile(gx, gz)))
         .collect();
+    let cost = 18 * 18 * acr_core::coins::furniture_price("tile_accent");
+    let balance = || async { store.load_coin_ledgers().await.unwrap().balance };
+    let start = balance().await;
+    assert!(start < cost, "the welcome gift does not cover this room");
+    assert_eq!(
+        store
+            .import_campus_layout(&changed)
+            .await
+            .unwrap_err()
+            .to_wire_rejection()
+            .code,
+        RejectionCode::InsufficientCoins
+    );
+    assert_eq!(balance().await, start);
+    assert_eq!(count_build_undo(store).await, 0);
+    assert_eq!(store.list_objects().await.unwrap(), before.objects);
+    assert_eq!(store.list_tiles().await.unwrap(), before.tiles);
+
+    // The import collects the Mint tray when that covers the rest of the price.
+    store
+        .flush_minted_coins(&[("seat-claude-lead".into(), cost - start)], Utc::now())
+        .await
+        .unwrap();
     let large_edit = store.import_campus_layout(&changed).await.unwrap();
     assert!(
-        matches!(large_edit.inverse, BuildEditRequest::Batch { edits, .. } if edits.len() > 256)
+        matches!(&large_edit.inverse, BuildEditRequest::Batch { edits, .. } if edits.len() > 256)
     );
+    assert_eq!(large_edit.coins_spent, Some(cost));
+    assert_eq!(balance().await, 0);
     assert_eq!(store.list_tiles().await.unwrap(), changed.tiles);
-    store.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(store.undo_last_build_edit().await.unwrap(), Some(large_edit));
+    assert_eq!(balance().await, cost);
     assert_eq!(store.list_objects().await.unwrap(), before.objects);
     assert_eq!(store.list_tiles().await.unwrap(), before.tiles);
 }

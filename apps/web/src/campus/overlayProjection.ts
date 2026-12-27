@@ -3,7 +3,7 @@ import type { DerivedAnimationState, ProjectId, SeatId, SeatRuntimeSnapshot } fr
 
 import { buildAgentHoverStats } from "../features/shared/AgentHoverCard";
 import { isSeatActive } from "../stores/selectors";
-import { monogramOf, seatVisualFamily } from "../ui";
+import { seatVisualFamily } from "../ui";
 import { isSubagentIdle, isSubagentVisibleOnCampus } from "./CharacterLayer";
 import { MAX_VISIBLE_SUBAGENTS } from "./constants";
 import { seatAnimationState, type SceneIndex } from "./sceneModel";
@@ -114,7 +114,7 @@ export function buildOverlayItems(
       seatId: seat.seatId,
       displayName: seat.displayName,
       isLead: seat.seatRole === "lead",
-      roleMonogram: seat.roleMonogram ?? monogramOf(seat.displayName),
+      harness: seat.harness,
       podShapeGlyph: pod?.shapeGlyph ?? null,
       podAccentColor: pod?.accentColor ?? null,
       stateTone: TONE_BY_STATE[state],

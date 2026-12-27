@@ -2,6 +2,7 @@ import type {
   ApprovalMode,
   CollaborationMode,
   DerivedAnimationState,
+  HarnessKind,
   ProjectPod,
   SeatRole,
 } from "@acr/shared-types";
@@ -30,15 +31,15 @@ interface DemoSeat {
   name: string;
   family: string;
   role: SeatRole;
-  monogram: string | null;
+  harness: HarnessKind;
   state: DerivedAnimationState;
 }
 
 const DEMO_SEATS: readonly DemoSeat[] = [
-  { name: "Gemini", family: "gemini-2.5-pro", role: "lead", monogram: "L", state: "running_turn" },
-  { name: "Claude", family: "claude-opus", role: "worker", monogram: "R", state: "awaiting_approval" },
-  { name: "GPT", family: "gpt-5-codex", role: "worker", monogram: "T", state: "idle_sleeping" },
-  { name: "Mirabel", family: "byok-local", role: "worker", monogram: null, state: "ready_hot" },
+  { name: "Gemini", family: "gemini-2.5-pro", role: "lead", harness: "acp", state: "running_turn" },
+  { name: "Claude", family: "claude-opus", role: "worker", harness: "claude_code", state: "awaiting_approval" },
+  { name: "GPT", family: "gpt-5-codex", role: "worker", harness: "codex", state: "idle_sleeping" },
+  { name: "Mirabel", family: "byok-local", role: "worker", harness: "byok", state: "ready_hot" },
 ];
 
 const DEMO_PODS: readonly Pick<ProjectPod, "name" | "accentColor" | "shapeGlyph">[] = [
@@ -64,7 +65,7 @@ export function PortraitShowcase(): ReactElement {
               family={seat.family}
               name={seat.name}
               seatRole={seat.role}
-              roleMonogram={seat.monogram}
+              harness={seat.harness}
               animationState={seat.state}
               shape={index % 2 === 0 ? "hex" : "circle"}
               size={index === 0 ? "lg" : "md"}

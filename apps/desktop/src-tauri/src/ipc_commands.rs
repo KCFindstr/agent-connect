@@ -8,7 +8,7 @@ use acr_core::domain::{
 };
 use acr_core::error::CoreRejection;
 use acr_core::history::*;
-use acr_core::ids::{CatalogRevision, ProjectId, SeatId, TaskId};
+use acr_core::ids::{CatalogRevision, OperationId, ProjectId, SeatId, TaskId};
 use acr_core::ledgers::AccountQuotaRecord;
 use acr_core::coins::{CoinState, CollectMintResult, TreatKind, TreatRecord};
 use acr_core::policy::ApprovalFullPayloadView;
@@ -19,7 +19,7 @@ use acr_core::project_actions::{
     ActionRun, ProjectAction, ProjectActionRunsQuery, RunProjectAction, SaveProjectAction,
 };
 use acr_core::review::*;
-use acr_core::runtime::{SeatRuntimeSnapshot, ThreadScope};
+use acr_core::runtime::{ExpectedTurn, SeatRuntimeSnapshot, ThreadScope};
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, CampusLayoutExport, GuildSettings};
 use acr_core::store::CampusSnapshot;
 use acr_core::whiteboard::{
@@ -599,6 +599,7 @@ pub async fn interrupt_turn(
     daemon: State<'_, DaemonHandle>,
     seat_id: SeatId,
     thread_scope: Option<ThreadScope>,
+    expected_operation_id: Option<OperationId>,
     expected_turn_id: Option<String>,
     client_request_id: Option<String>,
 ) -> Result<InterruptTurnResponse, CoreRejection> {
@@ -607,12 +608,28 @@ pub async fn interrupt_turn(
             &Principal::Desktop,
             &seat_id,
             thread_scope.unwrap_or(ThreadScope::Lead),
-            expected_turn_id,
+            ExpectedTurn {
+                operation_id: expected_operation_id,
+                turn_id: expected_turn_id,
+            },
             client_request_id,
         )
         .await
         .map_err(|e| e.to_wire_rejection())?;
     Ok(InterruptTurnResponse { interrupted })
+}
+
+#[tauri::command]
+pub async fn cancel_quota_resume(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    operation_id: OperationId,
+) -> Result<serde_json::Value, CoreRejection> {
+    let cancelled = daemon
+        .cancel_quota_resume(&Principal::Desktop, &seat_id, &operation_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())?;
+    Ok(serde_json::json!({ "cancelled": cancelled }))
 }
 
 #[tauri::command]

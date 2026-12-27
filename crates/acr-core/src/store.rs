@@ -11,7 +11,7 @@ use crate::runtime::{
 };
 
 /// Newest SQLite schema step this app knows (the last entry of `MIGRATIONS` in `sqlite/mod.rs`).
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 pub const INITIAL_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");
 
@@ -173,6 +173,8 @@ pub struct CompanionSeatSummary {
     pub persona: Option<crate::persona::CompanionSeatPersona>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_scheduled_wake_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_resume: Option<crate::runtime::QuotaResume>,
 }
 
 /// A seat's workspace without any path on this computer.

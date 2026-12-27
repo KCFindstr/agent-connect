@@ -2,7 +2,7 @@
  * Ledger 2 (Usage & Cost) primitives shared by the Treasury, the Project Showcase, and the demo
  * sandbox: de-duplication, totals, and the per-pod rolling windows budget caps are measured against.
  */
-import type { SeatId, UsageSample } from "@acr/shared-types";
+import type { SeatId, TokenCounts, UsageSample } from "@acr/shared-types";
 
 const HOUR_MS = 3_600_000;
 const WATERMARK_SENTINEL = "__watermark__";
@@ -66,8 +66,44 @@ export interface UsageTotals {
   turns: number;
 }
 
-function safeTokenCount(value: number): number {
-  return Number.isFinite(value) && value > 0 ? value : 0;
+export interface TokenBreakdown {
+  input?: number | null;
+  output?: number | null;
+  cacheRead?: number | null;
+  cacheWrite?: number | null;
+}
+
+function safeTokenCount(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** Total prompt input across disjoint ledger buckets: uncached input + cache read + cache write. */
+export function totalInputTokens(tokens: TokenBreakdown): number {
+  return safeTokenCount(tokens.input) + safeTokenCount(tokens.cacheRead) + safeTokenCount(tokens.cacheWrite);
+}
+
+/** Total tokens processed: total input (uncached + cache read + cache write) + output. */
+export function totalUsageTokens(tokens: TokenBreakdown): number {
+  return totalInputTokens(tokens) + safeTokenCount(tokens.output);
+}
+
+/** Share of total prompt input served from cache (`cacheRead / totalInput`), or null when there was no prompt input. */
+export function cacheHitRatioOf(tokens: TokenBreakdown): number | null {
+  const prompt = totalInputTokens(tokens);
+  if (prompt <= 0) return null;
+  return Math.min(1, safeTokenCount(tokens.cacheRead) / prompt);
+}
+
+/** Projects a raw `UsageSample` (`*Tokens` keys) onto the shared `TokenCounts` shape. */
+export function sampleTokenBreakdown(
+  sample: Pick<UsageSample, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">,
+): TokenCounts {
+  return {
+    input: safeTokenCount(sample.inputTokens),
+    output: safeTokenCount(sample.outputTokens),
+    cacheRead: safeTokenCount(sample.cacheReadTokens),
+    cacheWrite: safeTokenCount(sample.cacheWriteTokens),
+  };
 }
 
 export function usageTotals(samples: readonly UsageSample[]): UsageTotals {
@@ -132,7 +168,7 @@ export function podUsageWindow(samples: readonly UsageSample[], seatIds: Readonl
   const lastHour = usageTotals(own.filter((sample) => now - Date.parse(sample.observedAt) <= HOUR_MS));
   return {
     turnsLastHour: lastHour.turns,
-    tokensLastHour: lastHour.input + lastHour.output,
+    tokensLastHour: totalUsageTokens(lastHour),
     spendUsdToday: sumSpendSince(rawOwn, utcDayStart),
   };
 }

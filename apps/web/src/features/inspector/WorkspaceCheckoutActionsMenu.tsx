@@ -6,7 +6,7 @@ import { useRef, useState } from "react";
 import { translateCurrent, useI18n, type TranslationKey } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
-import { GuildButton, GuildMenu, pushToast } from "../../ui";
+import { GuildButton, GuildMenu, cx, pushToast } from "../../ui";
 import { showManualCopy, writeClipboardText } from "../shared/clipboard";
 
 type CheckoutActionId = "openEditor" | "openTerminal" | "reveal" | "copyPath" | "copyBranch";
@@ -88,7 +88,7 @@ export function WorkspaceCheckoutActionsMenu({ projectId, seatId, label, path, b
         onClick={() => setOpen((current) => !current)}
         className={label ? "min-w-0 max-w-40 shrink" : "flex-none"}
       >
-        <span className="truncate">{label ?? t("changes.workspace.menu")}</span>
+        <span className={cx("truncate", label && "@max-[26rem]/composer:hidden")}>{label ?? t("changes.workspace.menu")}</span>
       </GuildButton>
       <GuildMenu
         open={open}

@@ -64,6 +64,32 @@ async fn set_wall_persists_validates_and_undoes_in_order() {
 }
 
 #[tokio::test]
+async fn an_undo_returns_the_entry_of_the_edit_with_the_coins_it_refunds() {
+    let store = SqliteStore::open(Path::new(":memory:"), true).await.unwrap();
+    let balance = || async { store.load_coin_ledgers().await.unwrap().balance };
+    let start = balance().await;
+    let paid = store
+        .apply_build_edit(BuildEditRequest::SetWall {
+            wall: wall(WallSide::Ne, 1, "wall_garden"),
+        })
+        .await
+        .unwrap();
+    let free = store
+        .apply_build_edit(BuildEditRequest::SetWall {
+            wall: wall(WallSide::Nw, 1, "wall_wood"),
+        })
+        .await
+        .unwrap();
+    assert_eq!((paid.coins_spent, free.coins_spent), (Some(150), None));
+    assert_eq!(balance().await, start - 150);
+
+    assert_eq!(store.undo_last_build_edit().await.unwrap(), Some(free));
+    assert_eq!(balance().await, start - 150, "a free edit refunds nothing");
+    assert_eq!(store.undo_last_build_edit().await.unwrap(), Some(paid));
+    assert_eq!(balance().await, start);
+}
+
+#[tokio::test]
 async fn layout_export_round_trips_walls_and_import_is_undoable() {
     let store = SqliteStore::open(Path::new(":memory:"), true).await.unwrap();
     let plain = store.export_campus_layout().await.unwrap();

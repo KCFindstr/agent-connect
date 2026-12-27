@@ -10,7 +10,7 @@ import type {
   CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
-  GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
+  GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, CancelQuotaResumeResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy,
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
   WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
@@ -199,6 +199,9 @@ export const isCommandInvokeResponse: Guard<CommandInvokeResponse> = (v): v is C
 
 export const isInterruptResponse: Guard<InterruptTurnResponse> = (v): v is InterruptTurnResponse =>
   isRecord(v) && isBool(v.interrupted);
+
+export const isCancelQuotaResumeResponse: Guard<CancelQuotaResumeResponse> = (v): v is CancelQuotaResumeResponse =>
+  isRecord(v) && isBool(v.cancelled);
 
 export const isApprovalModeOutcome: Guard<ApprovalModeOutcome> = (v): v is ApprovalModeOutcome =>
   isRecord(v) && (v.appliesFrom === "now" || v.appliesFrom === "next_turn" || v.appliesFrom === "turn_interrupted");
@@ -429,11 +432,12 @@ export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
     (v.kind === "activity" && (v.activity === "compacting" || v.activity === "compacted" || v.activity === "compaction_failed" || v.activity === "retrying") &&
       (v.attempt === undefined || isCount(v.attempt)) && (v.maxAttempts === undefined || isCount(v.maxAttempts))) ||
     (v.kind === "scheduled_wake" && (v.promptKey === undefined || v.promptKey === null || isStr(v.promptKey))) ||
+    v.kind === "quota_resume" ||
     (v.kind === "agent_exchange" &&
       (v.direction === "to" || v.direction === "from") &&
       isNeStr(v.fromSeatId) && isNeStr(v.toSeatId) && isStr(v.peerLabel) &&
       (v.mode === "ask" || v.mode === "handoff" || v.mode === "answer" || v.mode === "notify") &&
-      isStr(v.text)) ||
+      isStr(v.text) && (v.postId === undefined || isStr(v.postId))) ||
     (v.kind === "diff" && isStr(v.summary))
   );
 
@@ -468,7 +472,14 @@ export const isStoppedChains: Guard<StoppedChains> = (v): v is StoppedChains => 
 // ── Companion history endpoints ─────────────────────────────────────────────
 
 export const isUsagePage = pageOf<UsageRow>(
-  (v): v is UsageRow => isRecord(v) && isRecord(v.keys) && isCount(v.turns) && isCount(v.input) && isCount(v.output),
+  (v): v is UsageRow =>
+    isRecord(v) &&
+    isRecord(v.keys) &&
+    isCount(v.turns) &&
+    isCount(v.input) &&
+    isCount(v.output) &&
+    isCount(v.cacheRead) &&
+    isCount(v.cacheWrite),
 );
 export const isActivityPage = pageOf(isActivityEntry);
 export const isQuotaHistoryPage = pageOf<AccountQuotaRecord>(

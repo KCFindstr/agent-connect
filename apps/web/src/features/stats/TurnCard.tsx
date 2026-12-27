@@ -9,6 +9,7 @@ import { CharacterPortraitFrame, GuildBadge, GuildButton, cx, seatVisualFamily }
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { formatDuration, formatUsd, useFormatters } from "../shared/format";
 import { OUTCOME_VISUALS, outcomeOf, principalName } from "./turnMath";
+import { totalInputTokens } from "./usageMath";
 
 function Fact({ icon, children }: { icon?: ReactNode; children: ReactNode }): ReactElement {
   return (
@@ -63,7 +64,7 @@ export function TurnCard({ turn, seatsById, onRead }: TurnCardProps): ReactEleme
             {turn.durationMs === null ? null : <Fact icon={<Timer size={12} aria-hidden="true" />}>{formatDuration(locale, turn.durationMs)}</Fact>}
             {turn.queuedMs !== null && turn.queuedMs >= 1000 ? <Fact icon={<Hourglass size={12} aria-hidden="true" />}>{t("history.waited", { time: formatDuration(locale, turn.queuedMs) })}</Fact> : null}
             {model ? <span className="max-w-[15rem] truncate font-mono text-[11.5px]" title={model}>{model}</span> : null}
-            {turn.tokens ? <Fact>{t("history.tokens", { input: compact(turn.tokens.input), output: compact(turn.tokens.output) })}</Fact> : null}
+            {turn.tokens ? <Fact>{t("history.tokens", { input: compact(totalInputTokens(turn.tokens)), output: compact(turn.tokens.output) })}</Fact> : null}
             {turn.costUsd === null ? null : <Fact>{formatUsd(locale, turn.costUsd)}</Fact>}
             {calls > 0 ? <Fact icon={<Wrench size={12} aria-hidden="true" />}>{t(calls === 1 ? "history.toolCalls.one" : "history.toolCalls", { count: calls })}</Fact> : null}
             {turn.approvals.count > 0 ? <Fact icon={<ShieldCheck size={12} aria-hidden="true" />}>{t(turn.approvals.count === 1 ? "history.approvals.one" : "history.approvals", { count: turn.approvals.count })}</Fact> : null}

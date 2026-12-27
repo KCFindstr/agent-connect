@@ -86,7 +86,10 @@ fn same_window(bucket: &str, window: &HarnessQuotaWindow) -> bool {
     if !matches!(limit, "" | "codex") {
         return false;
     }
-    if slot == window.label {
+    // Codex names no window when it refuses a turn before its first report. That covers its main limit.
+    if slot == window.label
+        || bucket == "codex" && matches!(window.label.as_str(), "primary" | "secondary")
+    {
         return true;
     }
     let minutes = match slot {
@@ -1467,6 +1470,7 @@ mod tests {
             ("codex:seven_day", "secondary", Some(10080)),
             ("codex:60m", "primary", Some(60)),
             ("codex:primary", "primary", None),
+            ("codex", "secondary", Some(10080)),
         ] {
             let below = health(HarnessAuth::SignedIn, &[(label, Some(42.0), minutes, 60)]);
             assert_eq!(

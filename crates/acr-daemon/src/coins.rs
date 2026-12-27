@@ -70,12 +70,15 @@ pub(crate) enum CoinSignal {
     TurnCompleted { seat_id: SeatId, turn_key: String },
 }
 
-/// Chat entries that are the agent's own output. Prompts, check-in markers and peer exchange
-/// cards are not.
+/// Chat entries that are the agent's own output. Prompts, markers of automatic turns and peer
+/// exchange cards are not.
 fn is_agent_output(content: &ChatContent) -> bool {
     !matches!(
         content,
-        ChatContent::User { .. } | ChatContent::ScheduledWake { .. } | ChatContent::AgentExchange { .. }
+        ChatContent::User { .. }
+            | ChatContent::ScheduledWake { .. }
+            | ChatContent::QuotaResume {}
+            | ChatContent::AgentExchange { .. }
     )
 }
 

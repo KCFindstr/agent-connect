@@ -71,6 +71,7 @@ export function exchangeEntry(
   text: string,
   createdAt?: string,
   id?: string,
+  postId?: string,
 ): ChatAgentExchangeEntry {
   return {
     kind: "agent_exchange",
@@ -82,6 +83,7 @@ export function exchangeEntry(
     peerLabel,
     mode,
     text,
+    postId,
   };
 }
 

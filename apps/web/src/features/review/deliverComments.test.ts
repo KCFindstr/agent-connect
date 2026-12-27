@@ -36,7 +36,6 @@ export function runDeliverCommentsTests(): { passed: number } {
   const key = artifactReviewKey("review-chart");
   const draft = draftKey("panel", firstAgent.target);
   const talkDraft = draftKey("panel", talk.target);
-  const phoneDraft = draftKey("quick", firstAgent.target);
   const previous = useUiStore.getState();
   try {
     useUiStore.setState({ workbenchHosted: true, workbench: createInitialWorkbenchState() });
@@ -61,15 +60,17 @@ export function runDeliverCommentsTests(): { passed: number } {
     addViewerComment(key, { id: "phone", targetKind: "artifact", artifactId: "review-chart", title: "Chart", startLine: 1, endLine: 1, body: "From the phone" });
     deliverReviewToRecipient(key, firstAgent, { focusComposer: false });
     const chat = usePocketStore.getState().chatTarget;
-    assert(readDraft(phoneDraft).lineComments[0]?.body === "From the phone" && readDraft(draft).lineComments.length === 1,
+    assert(readDraft(draft).lineComments.some((comment) => comment.body === "From the phone"),
       "phone delivery fills the message box the phone shows");
     assert(chat?.kind === "seat" && chat.seatId === firstAgent.seatId && useUiStore.getState().mobileTab === "chat", "phone delivery opens the recipient's chat");
+    useUiStore.getState().openInspector(firstAgent.seatId, { tab: "profile" });
+    useUiStore.getState().openInspector(firstAgent.seatId, { tab: "artifacts" });
+    assert(useUiStore.getState().pocketViewers.map((viewer) => viewer.kind).join() === "changes", "the phone shows one agent section at a time");
   } finally {
     useUiStore.setState(previous);
     clearViewerReview(key);
     writeDraft(draft, { text: "", artifactMentions: [], lineComments: [], imageAnnotations: [] });
     writeDraft(talkDraft, { artifactMentions: [] });
-    writeDraft(phoneDraft, { artifactMentions: [], lineComments: [] });
     usePocketStore.setState({ chatTarget: null });
   }
   return { passed: 4 };

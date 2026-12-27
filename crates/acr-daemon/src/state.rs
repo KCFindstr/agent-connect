@@ -1053,6 +1053,7 @@ impl DaemonHandle {
                 s.prompt_options = runtime.prompt_options;
                 s.model_change = runtime.model_change;
                 s.next_scheduled_wake_at = runtime.next_scheduled_wake_at;
+                s.quota_resume = runtime.quota_resume;
             }
             s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
@@ -1611,7 +1612,7 @@ impl DaemonHandle {
         principal: &Principal,
         seat_id: &SeatId,
         thread_scope: acr_core::runtime::ThreadScope,
-        expected_turn_id: Option<String>,
+        expected: impl Into<acr_core::runtime::ExpectedTurn>,
         client_request_id: Option<String>,
     ) -> CoreResult<bool> {
         // Verify seat exists and remote principal is active/in-scope before signaling driver.
@@ -1641,7 +1642,7 @@ impl DaemonHandle {
                 principal,
                 seat_id,
                 thread_scope,
-                expected_turn_id,
+                expected,
                 client_request_id,
             )
             .await

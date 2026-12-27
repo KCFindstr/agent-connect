@@ -743,7 +743,7 @@ async fn stopped_seat_holds_waiting_agent_message_until_a_human_prompt() {
     .await;
     assert_eq!(queued.len(), 1);
     assert!(store
-        .request_user_stop(&Principal::Desktop, &fence, &turn, "stop-request")
+        .request_user_stop(&Principal::Desktop, &fence, &op, &turn, "stop-request")
         .await
         .unwrap());
 
@@ -913,11 +913,16 @@ async fn a_stop_before_acceptance_and_a_retry_keep_the_first_request() {
     let mut stale = fence.clone();
     stale.daemon_epoch -= 1;
     assert!(!store
-        .request_user_stop(&Principal::Desktop, &stale, "turn", "stale")
+        .request_user_stop(&Principal::Desktop, &stale, &op, "turn", "stale")
         .await
         .unwrap());
+    assert!(!store
+        .request_user_stop(&Principal::Desktop, &fence, "another-prompt", "turn", "late")
+        .await
+        .unwrap());
+    assert!(!store.get_seat(A).await.unwrap().user_paused);
     assert!(store
-        .request_user_stop(&Principal::Desktop, &fence, "turn", "first")
+        .request_user_stop(&Principal::Desktop, &fence, &op, "turn", "first")
         .await
         .unwrap());
     assert!(store.get_seat(A).await.unwrap().user_paused);
@@ -935,7 +940,7 @@ async fn a_stop_before_acceptance_and_a_retry_keep_the_first_request() {
         .await
         .unwrap();
     assert!(store
-        .request_user_stop(&Principal::Desktop, &fence, "turn", "retry")
+        .request_user_stop(&Principal::Desktop, &fence, &op, "turn", "retry")
         .await
         .unwrap());
     let request: String =
@@ -946,9 +951,40 @@ async fn a_stop_before_acceptance_and_a_retry_keep_the_first_request() {
             .unwrap();
     assert_eq!(request, "first");
     assert!(!store
-        .request_user_stop(&Principal::Desktop, &fence, "different-turn", "other")
+        .request_user_stop(&Principal::Desktop, &fence, &op, "different-turn", "other")
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn a_stop_without_a_turn_is_kept_only_for_that_dispatching_prompt() {
+    let store = store().await;
+    let op = human_turn(&store, A, "early-stop").await;
+    let stop = |seat: &'static str, op: String| {
+        let store = &store;
+        async move {
+            store
+                .request_dispatching_stop(&Principal::Desktop, seat, &op, "early")
+                .await
+                .unwrap()
+        }
+    };
+
+    assert!(!stop(A, "another-prompt".into()).await);
+    assert!(!stop(B, op.clone()).await);
+    assert_eq!(store.stop_request(&op).await.unwrap(), None);
+    assert!(!store.get_seat(A).await.unwrap().user_paused);
+
+    assert!(stop(A, op.clone()).await);
+    assert_eq!(
+        store.stop_request(&op).await.unwrap().as_deref(),
+        Some("early")
+    );
+    assert!(store.get_seat(A).await.unwrap().user_paused);
+
+    // Once its turn is accepted, only a stop that knows the turn may touch it.
+    attach_turn(&store, &op, A, "early-stop-connection").await;
+    assert!(!stop(A, op).await);
 }
 
 #[tokio::test]
@@ -1412,7 +1448,9 @@ async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
             peer_label,
             mode,
             text,
+            post_id,
         } => {
+            assert_eq!(post_id.as_deref(), Some("post-peer-persist-1"));
             assert_eq!(direction, "to");
             assert_eq!(from_seat_id, A);
             assert_eq!(to_seat_id, B);
@@ -1449,7 +1487,9 @@ async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
             peer_label,
             mode,
             text,
+            post_id,
         } => {
+            assert_eq!(post_id.as_deref(), Some("post-peer-persist-1"));
             assert_eq!(direction, "from");
             assert_eq!(from_seat_id, A);
             assert_eq!(to_seat_id, B);
@@ -1459,6 +1499,46 @@ async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
         }
         other => panic!("expected AgentExchange, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn cards_stored_without_a_post_id_get_it_from_their_inbox_message() {
+    use crate::sqlite::chat::ChatContent;
+
+    let store = store().await;
+    let post = "post-to-both";
+    let kind = InboxKind::Notify;
+    let items = message(&store, None, &[A, B], post, kind, "Hello both", 10).await;
+    let gone = message(&store, Some(A), &[B], "post-gone", kind, "Hi", 11).await[0].id.clone();
+    sqlx::query(
+        "UPDATE messages SET content_md = json_remove(content_md, '$.postId')
+         WHERE role = 'agent_exchange'",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM agent_inbox WHERE id = ?")
+        .bind(&gone)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let post_id = |id: String| {
+        let store = &store;
+        async move {
+            match store.chat_user_entry(&id).await.unwrap().unwrap().content {
+                ChatContent::AgentExchange { post_id, .. } => post_id,
+                other => panic!("expected AgentExchange, got {other:?}"),
+            }
+        }
+    };
+    assert_eq!(items.len(), 2);
+    for item in &items {
+        let id = format!("xchg:{}:from", item.id);
+        assert_eq!(post_id(id).await.as_deref(), Some(post));
+    }
+    // Without the inbox message there is nothing to go by, so the card stays on its own.
+    assert_eq!(post_id(format!("xchg:{gone}:to")).await, None);
 }
 
 #[tokio::test]

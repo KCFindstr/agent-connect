@@ -1,25 +1,14 @@
-/** Pocket Companion chat target, shared by the Squad, Campus, and Chat tabs. */
-import type { DispatchTarget, ProjectId, SeatId } from "@acr/shared-types";
-import { create } from "zustand";
+/** Pocket Companion navigation, shared by the Squad, Campus, and Chat tabs. */
+import type { DispatchTarget } from "@acr/shared-types";
 
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";
 import type { MobileTab } from "../../stores";
 import { useUiStore } from "../../stores";
+import type { PocketChatTarget } from "../../stores/pocketChatStore";
+import { usePocketStore } from "../../stores/pocketChatStore";
 
-export type PocketChatTarget =
-  | { kind: "seat"; seatId: SeatId }
-  | { kind: "child"; seatId: SeatId; childId: string }
-  | { kind: "pod"; projectId: ProjectId };
-
-interface PocketStore {
-  chatTarget: PocketChatTarget | null;
-  setChatTarget: (target: PocketChatTarget | null) => void;
-}
-
-export const usePocketStore = create<PocketStore>()((set) => ({
-  chatTarget: null,
-  setChatTarget: (target) => set({ chatTarget: target }),
-}));
+export { usePocketStore };
+export type { PocketChatTarget };
 
 export function chatTargetKey(target: PocketChatTarget): string {
   switch (target.kind) {

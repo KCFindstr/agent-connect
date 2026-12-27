@@ -373,18 +373,11 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
 
     interruptSeat: async (seatId, child) => {
       if (!capable("interruptTurn", translateCurrent("inspector.interrupt"))) return;
-      let expectedTurnId: string | null = null;
-      if (!child) {
-        const runtime = findRuntime(get().snapshot, seatId);
-        const target = resolveLeadStopTarget(runtime);
-        if (get().capabilities.runtimeDetail === "full") {
-          if (target === null) return;
-          expectedTurnId = target.expectedTurnId;
-        } else {
-          expectedTurnId = target?.expectedTurnId ?? null;
-        }
-      }
-      const retryKey = `interrupt|${seatId}|${child?.childId ?? ""}|${expectedTurnId ?? ""}`;
+      const target = child ? null : resolveLeadStopTarget(findRuntime(get().snapshot, seatId));
+      if (!child && target === null && get().capabilities.runtimeDetail === "full") return;
+      const expectedOperationId = target?.expectedOperationId ?? null;
+      const expectedTurnId = target?.expectedTurnId ?? null;
+      const retryKey = `interrupt|${seatId}|${child?.childId ?? ""}|${expectedOperationId ?? ""}|${expectedTurnId ?? ""}`;
       if (submitting.has(retryKey)) return;
       submitting.add(retryKey);
       const clientRequestId = retryIds.get(retryKey) ?? newClientRequestId();
@@ -393,6 +386,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
         await getClient().interruptTurn({
           seatId,
           threadScope: child ? { kind: "child", childId: child.childId, nativeThreadId: child.nativeThreadId } : { kind: "lead" },
+          expectedOperationId,
           expectedTurnId,
           clientRequestId,
         });
@@ -410,6 +404,17 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
         reportError(typed);
       } finally {
         submitting.delete(retryKey);
+      }
+    },
+
+    cancelQuotaResume: async (seatId, operationId) => {
+      try {
+        const { cancelled } = await getClient().cancelQuotaResume(seatId, operationId);
+        void refreshAuthoritative();
+        return cancelled;
+      } catch (error) {
+        reportError(error);
+        return false;
       }
     },
 

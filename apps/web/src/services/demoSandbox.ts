@@ -1521,12 +1521,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     createSeatPreset: (draft) => respond(() => management.savePreset(null, draft)),
     updateSeatPreset: (presetId, draft) => respond(() => management.savePreset(presetId, draft)),
     deleteSeatPreset: (presetId) => respond(() => management.deletePreset(presetId)),
-    interruptTurn: ({ seatId, expectedTurnId, threadScope }) =>
+    interruptTurn: ({ seatId, expectedOperationId, expectedTurnId, threadScope }) =>
       respond(() => {
         if (threadScope?.kind === "child") return { interrupted: false };
         requireSeat(ctx, seatId);
         const running = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.activeOperation ?? null;
-        if (expectedTurnId && running?.harnessTurnId !== expectedTurnId) throw new DaemonClientError("CONFLICT", "The turn is no longer running");
+        if ((expectedOperationId && running?.opId !== expectedOperationId) || (expectedTurnId && running?.harnessTurnId !== expectedTurnId)) throw new DaemonClientError("CONFLICT", "The turn is no longer running");
         if (!running) return { interrupted: false };
         setStopped(seatId, true);
         stopDemoTurn(seatId, running.opId);
@@ -1544,6 +1544,15 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           });
         }
         return { interrupted: running !== null };
+      }),
+    cancelQuotaResume: (seatId, operationId) =>
+      respond(() => {
+        const cancelled = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.quotaResume?.operationId === operationId;
+        if (cancelled) {
+          world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, quotaResume: null }));
+          scheduler.emitSnapshot();
+        }
+        return { cancelled };
       }),
     startBtwQuestion: (seatId, prompt) =>
       respond(() => {

@@ -30,7 +30,8 @@ pub enum WakeAdmission {
 }
 
 /// Shared eligibility predicate for both inbox-triggered wakes (`enqueue_inbox_wake`) and
-/// scheduled auto wakes (`enqueue_scheduled_wake`), so the two never drift apart.
+/// scheduled auto wakes (`enqueue_scheduled_wake`), so the two never drift apart. A seat that waits
+/// to continue a stopped turn does that first, with its waiting messages.
 macro_rules! wake_eligible_seat_sql {
     () => {
         "s.lifecycle_state = 'active' AND s.user_paused = 0 AND s.user_asleep = 0
@@ -39,6 +40,7 @@ macro_rules! wake_eligible_seat_sql {
          AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM operations pending_wake WHERE pending_wake.project_id = p.id
            AND pending_wake.kind IN ('agent_wake', 'scheduled_wake') AND pending_wake.state = 'dispatching')
+         AND NOT EXISTS (SELECT 1 FROM quota_resumes q WHERE q.seat_id = s.seat_id AND q.continued_by IS NULL)
          AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.seat_id = s.seat_id
            AND (o.state IN ('queued', 'dispatching', 'accepted', 'cancelling')
              OR (o.state = 'indeterminate' AND o.process_ended = 0)))"
@@ -446,6 +448,7 @@ async fn persist_exchange_chat_entries_tx(
                         peer_label: target_display_name.clone(),
                         mode: mode.clone(),
                         text: safe_text.clone(),
+                        post_id: Some(item.post_id.clone()),
                     },
                 };
                 write_chat_entry_with_session(
@@ -486,6 +489,7 @@ async fn persist_exchange_chat_entries_tx(
                 peer_label: sender_label,
                 mode,
                 text: safe_text,
+                post_id: Some(item.post_id.clone()),
             },
         };
         write_chat_entry_with_session(

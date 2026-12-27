@@ -174,6 +174,7 @@ pub fn run() {
             ipc_commands::list_queued_prompts,
             ipc_commands::update_queued_prompt,
             ipc_commands::cancel_queued_prompt,
+            ipc_commands::cancel_quota_resume,
             ipc_commands::steer_queued_prompt,
             ipc_commands::list_rewind_points,
             ipc_commands::rewind_seat,

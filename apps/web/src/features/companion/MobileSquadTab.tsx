@@ -1,11 +1,11 @@
 /**
- * Touch-first squad: Pod cards (with a Project Showcase shortcut) → seat cards (portrait + live halo,
- * Approve / Chat / Wake / Interrupt) → subagent chips. Controls follow `capabilities`; on a
+ * Touch-first squad: Pod cards (with a Project Showcase shortcut) → seat cards (portrait + live halo that
+ * opens the profile, model, account limits, Approve / Chat / Wake / Interrupt) → subagent chips. Controls follow `capabilities`; on a
  * summary-only transport the runtime state is shown as unknown instead of being guessed. Disabled
  * seat actions share one theme-crafted `pcr-btn--soft-disabled` treatment (legible, flat, clearly off).
  */
 import type { ProjectPod, SeatInstance } from "@acr/shared-types";
-import { AlarmClock, BellRing, FolderKanban, MessagesSquare, OctagonX, ScrollText } from "lucide-react";
+import { AlarmClock, BellRing, ChevronRight, FolderKanban, MessagesSquare, OctagonX, ScrollText } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
@@ -13,7 +13,9 @@ import { useI18n } from "../../i18n";
 import { findRuntime, liveSeats, useChatUnreadStore, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph, seatVisualFamily } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
+import { SeatModelButton } from "../agents";
 import { canInterrupt } from "../inspector/useSeatControls";
+import { QuotaRows, useSeatQuota } from "../shared/AgentHoverCard";
 import { goToPocketTab } from "./pocketStore";
 
 function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
@@ -23,6 +25,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
   const interruptSeat = useGuildStore((state) => state.interruptSeat);
   const capabilities = useGuildStore((state) => state.capabilities);
   const approvals = useSeatApprovals(seat.seatId, null);
+  const quota = useSeatQuota(seat).filter((entry) => entry.percentText !== null);
   const seatUnread = useChatUnreadStore((state) => state.unreadBySeat[seat.seatId] ?? 0);
   const known = capabilities.runtimeDetail === "full";
   const asleep = runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
@@ -35,25 +38,34 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
 
   return (
     <li className="pcr-pocket-seat-card flex flex-col gap-2 p-3">
-      <div className="flex items-center gap-3">
+      <button
+        type="button"
+        aria-label={t("inspector.openProfile", { name: seat.displayName })}
+        onClick={() => useUiStore.getState().openInspector(seat.seatId, { childId: null, tab: "profile" })}
+        className="flex items-center gap-3 rounded-xl text-start focus-visible:outline-2 focus-visible:outline-sky"
+      >
         <CharacterPortraitFrame
+          as="span"
           family={seatVisualFamily(seat)}
           name={seat.displayName}
           seatRole={seat.seatRole}
-          roleMonogram={seat.roleMonogram}
+          harness={seat.harness}
           animationState={runtime?.derivedAnimation ?? null}
           unreadCount={seatUnread}
           size="sm"
         />
-        <div className="min-w-0 flex-1">
-          <p className="pcr-display truncate text-[15px] text-ink">
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="pcr-display truncate text-[15px] text-ink">
             <IsolatedLabel text={seat.displayName} />
-          </p>
-          <p className="truncate text-[12px] text-ink-soft">
+          </span>
+          <span className="truncate text-[12px] text-ink-soft">
             <span className="font-bold">{statusLabel}</span> · {t(`seat.role.${seat.seatRole}`)}
-          </p>
-        </div>
-      </div>
+          </span>
+        </span>
+        <ChevronRight size={18} aria-hidden="true" className="flex-none text-ink-muted rtl:-scale-x-100" />
+      </button>
+      <SeatModelButton seat={seat} className="max-w-full self-start" />
+      {quota.length > 0 ? <QuotaRows rows={quota} className="text-[12px]" /> : null}
       <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
         <GuildButton
           size="md"

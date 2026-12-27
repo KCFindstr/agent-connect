@@ -361,10 +361,7 @@ impl ChatCapture {
     }
 
     pub(crate) fn matches_fence(&self, event: &FencedDriverEvent) -> bool {
-        event.fence.daemon_epoch == self.fence.daemon_epoch
-            && event.fence.seat_id == self.fence.seat_id
-            && event.fence.connection_id == self.fence.connection_id
-            && event.fence.conn_gen == self.fence.conn_gen
+        event.belongs_to(&self.fence)
     }
 
     pub(crate) fn name_child(&mut self, child_id: &str, nickname: &str) {
@@ -412,19 +409,8 @@ impl ChatCapture {
         {
             return;
         }
-        let turn_id = match &envelope.event {
-            DriverEvent::AssistantDelta { turn_id, .. }
-            | DriverEvent::AssistantSnapshot { turn_id, .. }
-            | DriverEvent::Thinking { turn_id, .. }
-            | DriverEvent::TurnActivity { turn_id, .. }
-            | DriverEvent::TaskSummary { turn_id, .. }
-            | DriverEvent::ChildPrompt { turn_id, .. }
-            | DriverEvent::ToolStarted { turn_id, .. }
-            | DriverEvent::ToolCompleted { turn_id, .. }
-            | DriverEvent::DiffUpdated { turn_id, .. }
-            | DriverEvent::FileEdited { turn_id, .. }
-            | DriverEvent::PlanUpdated { turn_id, .. } => turn_id.clone(),
-            _ => return,
+        let Some(turn_id) = envelope.event.chat_turn_id().map(str::to_owned) else {
+            return;
         };
         if !valid_id(&turn_id)
             || matches!(&envelope.thread_scope, ThreadScope::Child { child_id, .. } if !valid_id(child_id))

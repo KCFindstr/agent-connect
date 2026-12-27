@@ -1,8 +1,9 @@
 import type { ActivityEntry, ProjectId, SeatInstance, UsageSample } from "@acr/shared-types";
 
+import { podUsageWindow } from "../../services";
 import { chimeFor, parseSoundChoices } from "../../stores";
 import { searchActivityEntries } from "../activity/activityUtils";
-import { niceMax, rangeStart, reportedCost, samplesBetween, usageColumns, usageCsv, usageSlices } from "./usageMath";
+import { cacheHitRatioOf, niceMax, rangeStart, reportedCost, samplesBetween, totalInputTokens, totalUsageTokens, usageColumns, usageCsv, usageSlices } from "./usageMath";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`usageMath: ${message}`);
@@ -50,10 +51,52 @@ export function runUsageMathTests(): { passed: number } {
   assert(reportedCost([]) === null, "nothing has no price");
   passed += 1;
 
-  // Axis and CSV
+  // Axis and CSV (CSV keeps raw disjoint input / cache_read / cache_write columns)
   assert([0, 1, 1.2, 2.2, 301, 5e6].map(niceMax).join() === "1,1,2,2.5,500,5000000", "round axis tops");
-  const csv = usageCsv([sample({ modelSlug: "=cmd()", childId: 'a"b' })], [seat("s1", "p1", "Claude, lead")], new Map<ProjectId, string>([["p1", "Pod"]]));
-  assert(csv.startsWith("\ufefftime,") && csv.includes('"Claude, lead",Pod,codex,\'=cmd(),t1,"a""b",100,50,0,0,\r\n'), "quoted and never a formula");
+  const csv = usageCsv([sample({ modelSlug: "=cmd()", childId: 'a"b', inputTokens: 2246, outputTokens: 1_112_251, cacheReadTokens: 196_973_754, cacheWriteTokens: 7_782_347, estimatedCostUsd: 48.25 })], [seat("s1", "p1", "Claude, lead")], new Map<ProjectId, string>([["p1", "Pod"]]));
+  assert(csv.startsWith("\ufefftime,") && csv.includes('"Claude, lead",Pod,codex,\'=cmd(),t1,"a""b",2246,1112251,196973754,7782347,48.25\r\n'), "quoted, never a formula, and preserves raw input/cache/cost columns");
+  passed += 1;
+
+  // Cached input accounting: total input = net + cacheRead + cacheWrite; hit ratio = cacheRead / totalInput
+  {
+    const claude = sample({
+      id: "claude-real",
+      seatId: "s1",
+      harness: "claude_code",
+      inputTokens: 2246,
+      outputTokens: 1_112_251,
+      cacheReadTokens: 196_973_754,
+      cacheWriteTokens: 7_782_347,
+      estimatedCostUsd: 48.25,
+      observedAt: at(new Date(now - 5 * 60_000)),
+    });
+    const peer = sample({
+      id: "peer-heavy",
+      seatId: "s2",
+      harness: "codex",
+      inputTokens: 100_000_000,
+      outputTokens: 1_000_000,
+      cacheReadTokens: 100_000_000,
+      cacheWriteTokens: 0,
+      observedAt: at(new Date(now - 5 * 60_000)),
+    });
+    const totals = { input: 2246, output: 1_112_251, cacheRead: 196_973_754, cacheWrite: 7_782_347 };
+    assert(totalInputTokens(totals) === 204_758_347, "total input sums net + cacheRead + cacheWrite");
+    assert(totalUsageTokens(totals) === 205_870_598, "total tokens sums total input + output");
+    assert(Math.abs((cacheHitRatioOf(totals) ?? 0) - 196_973_754 / 204_758_347) < 1e-9, "cache hit denominator includes cacheWrite");
+    assert(cacheHitRatioOf({ input: 50, cacheRead: 0, cacheWrite: 50_000, output: 200 }) === 0, "cold cache write has 0 hit ratio");
+    assert(cacheHitRatioOf({ input: 0, cacheRead: 0, cacheWrite: 0, output: 200 }) === null, "zero prompt input has null hit ratio");
+
+    const split = usageSlices([claude, peer], "seat", seats);
+    assert(split[0]?.key === "s1" && split[0].share > 0.5, "Claude share reflects cached tokens instead of collapsing to 0%");
+    assert(Math.round((split[0]?.cacheHitRatio ?? 0) * 100) === 96, "Claude hit ratio rounds to 96% with cacheWrite in denominator");
+
+    const dayCols = usageColumns([claude], "day", rangeStart("day", now, [claude]), now);
+    assert(dayCols.columns.reduce((sum, { tokens }) => sum + tokens, 0) === 205_870_598, "chart columns count cached tokens");
+
+    const podWin = podUsageWindow([claude], new Set(["s1"]), now);
+    assert(podWin.tokensLastHour === 205_870_598 && podWin.spendUsdToday === 48.25, "pod hourly tokens include cached tokens while spend stays untouched");
+  }
   passed += 1;
 
   // Sounds

@@ -85,7 +85,7 @@ async fn bootstrap_test_daemon(tag: &str) -> (DaemonHandle, PathBuf) {
         acp as Arc<dyn acr_drivers::AgentDriver>,
     ] {
         let health = driver.probe_health().await;
-        daemon.runtime().update_inbox_readiness(&health).await;
+        daemon.runtime().apply_probe(&health).await;
     }
     (daemon, root)
 }

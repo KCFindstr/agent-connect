@@ -1,7 +1,8 @@
 /** Formats chat timeline entries as Markdown, loads full paginated threads, and downloads `.md` files. */
-import type { ChatEntry, ChatMessageEntry, ChatThreadKey, ChatThreads } from "../../services";
+import type { ChatAgentExchangeEntry, ChatEntry, ChatMessageEntry, ChatThreadKey, ChatThreads } from "../../services";
 import { chatEntryKey, compareChatEntries, reconcileChatEntry } from "../../services/chatHistory";
 import { downloadText } from "./download";
+import { exchangeCopies } from "./workSummary";
 
 export const DEFAULT_EXPORT_PAGE_LIMIT = 64;
 
@@ -153,7 +154,7 @@ function longestBacktickRun(text: string): number {
   return max;
 }
 
-function formatEntryMarkdown(entry: ChatEntry, userName: string | undefined): string | null {
+function formatEntryMarkdown(entry: ChatEntry, userName: string | undefined, copies: readonly ChatAgentExchangeEntry[]): string | null {
   switch (entry.kind) {
     case "status":
       return null;
@@ -161,6 +162,8 @@ function formatEntryMarkdown(entry: ChatEntry, userName: string | undefined): st
       const label = entry.promptKey ? entry.promptKey.replace(/_/g, " ") : "custom";
       return `*Check-in · ${label} (${entry.createdAt})*`;
     }
+    case "quota_resume":
+      return `*Quota recovered · continuing automatically (${entry.createdAt})*`;
     case "message": {
       const header = `### ${messageAuthorLabel(entry, userName)} (${entry.createdAt})`;
       const bodyParts: string[] = [];
@@ -195,7 +198,7 @@ function formatEntryMarkdown(entry: ChatEntry, userName: string | undefined): st
     case "agent_exchange": {
       const outgoing = entry.direction === "to";
       const peer = (outgoing ? entry.toSeatId : entry.fromSeatId) === "human" && userName ? userName : `@${entry.peerLabel}`;
-      const heading = outgoing ? `Message to ${peer}` : `Message from ${peer}`;
+      const heading = outgoing ? `Message to ${[peer, ...copies.map((copy) => `@${copy.peerLabel}`)].join(", ")}` : `Message from ${peer}`;
       return `### ${heading} (${entry.createdAt})\n\n${entry.text.trimEnd()}`;
     }
     case "command_result":
@@ -211,8 +214,11 @@ export function formatConversationMarkdown(options: FormatConversationMarkdownOp
   if (subtitle !== "") {
     sections.push(`*${subtitle}*`);
   }
+  const copies = exchangeCopies(options.entries);
+  const copyIds = new Set([...copies.values()].flat().map((entry) => entry.id));
   for (const entry of options.entries) {
-    const formatted = formatEntryMarkdown(entry, options.userName);
+    if (copyIds.has(entry.id)) continue;
+    const formatted = formatEntryMarkdown(entry, options.userName, copies.get(entry.id) ?? []);
     if (formatted !== null) {
       sections.push(formatted);
     }

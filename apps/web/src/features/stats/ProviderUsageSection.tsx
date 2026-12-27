@@ -12,6 +12,7 @@ import { useClientQuery } from "../shared/useClientQuery";
 import { QueryNote } from "./QueryNote";
 import { UsageColumnsChart } from "./UsageColumnsChart";
 import type { UsageColumn } from "./usageMath";
+import { totalInputTokens } from "./usageMath";
 
 const DAYS_SHOWN = 30;
 
@@ -85,7 +86,7 @@ export function ProviderUsageSection({ harness }: { harness: HarnessKind }): Rea
               {models.map(([model, row]) => (
                 <tr key={model} className="border-t border-gold/20">
                   <th scope="row" className="px-2 py-1 text-start font-mono text-[12px] font-semibold text-ink">{model}</th>
-                  <td className="px-2 py-1 text-end">{t("history.tokens", { input: compact(row.input ?? 0), output: compact(row.output ?? 0) })}</td>
+                  <td className="px-2 py-1 text-end">{t("history.tokens", { input: compact(totalInputTokens(row)), output: compact(row.output ?? 0) })}</td>
                   <td className="px-2 py-1 text-end">{formatUsd(locale, row.costUsd)}</td>
                 </tr>
               ))}

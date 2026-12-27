@@ -85,7 +85,7 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
               family: seatVisualFamily(seat),
               name: seat.displayName,
               seatRole: seat.seatRole,
-              roleMonogram: seat.roleMonogram,
+              harness: seat.harness,
               animationState: animation,
               size: "md",
             }}
@@ -95,7 +95,7 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
             family={seatVisualFamily(seat)}
             name={child ? child.nickname : seat.displayName}
             seatRole={child ? "worker" : seat.seatRole}
-            roleMonogram={child ? null : seat.roleMonogram}
+            harness={child ? null : seat.harness}
             animationState={animation}
             size={child ? "sm" : "md"}
           />

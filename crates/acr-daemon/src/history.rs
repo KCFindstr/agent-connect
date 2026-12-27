@@ -141,6 +141,16 @@ fn safe_quota_bucket_name(bucket: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_:.".contains(&byte))
 }
 
+pub(crate) fn quota_source(harness: HarnessKind) -> Option<(&'static str, &'static str)> {
+    Some(match harness {
+        HarnessKind::Codex => ("openai-codex", "codex.account.rate_limits"),
+        HarnessKind::ClaudeCode => ("anthropic", "claude.control.get_usage"),
+        HarnessKind::Acp => ("google", "agy.usage"),
+        HarnessKind::Grok => ("xai", "grok.acp.usage"),
+        HarnessKind::Byok => return None,
+    })
+}
+
 /// Persists bounded, validated provider usage windows into `account_quotas` and broadcasts
 /// `LedgerUpdated` when at least one row is written. Shared by manual usage reads, startup health
 /// probes, and post-turn Agy refreshes.
@@ -150,12 +160,8 @@ pub(crate) async fn record_provider_usage_windows(
     harness: HarnessKind,
     snapshot: &ProviderUsage,
 ) -> CoreResult<bool> {
-    let (provider, source) = match harness {
-        HarnessKind::Codex => ("openai-codex", "codex.account.rate_limits"),
-        HarnessKind::ClaudeCode => ("anthropic", "claude.control.get_usage"),
-        HarnessKind::Acp => ("google", "agy.usage"),
-        HarnessKind::Grok => ("xai", "grok.acp.usage"),
-        HarnessKind::Byok => return Ok(false),
+    let Some((provider, source)) = quota_source(harness) else {
+        return Ok(false);
     };
     let mut wrote_any = false;
     for window in snapshot

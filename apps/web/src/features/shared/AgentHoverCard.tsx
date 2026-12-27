@@ -7,6 +7,7 @@
  */
 import type {
   DerivedAnimationState,
+  HarnessKind,
   QuotaConfidence,
   SeatInstance,
   SeatRuntimeSnapshot,
@@ -17,9 +18,10 @@ import type { ReactElement } from "react";
 import type { NameplateHoverStats, NameplateQuotaRow, OverlayStateTone } from "../../campus/types";
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
-import { dedupeUsage, usageTotals, type FourLedgersSnapshot } from "../../services";
+import { dedupeUsage, totalUsageTokens, usageTotals, type FourLedgersSnapshot } from "../../services";
+import { useGuildStore } from "../../stores/guildStore";
 import { liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "../../stores/selectors";
-import { GuildAssetIcon, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
+import { CliLogo, GuildAssetIcon, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
 import { formatQuotaPercent, windowName } from "../stats/quotaMath";
 import { formatCompact, formatUsd } from "./format";
 import { splitCountdownDays, useNow } from "./useNow";
@@ -68,45 +70,8 @@ function validUtilization(confidence: QuotaConfidence, utilization: number | nul
   return clampUnit(1 - clampUnit(utilization));
 }
 
-/** Shared live telemetry builder for both campus character hover and bottom PartyStrip hover. */
-export function buildAgentHoverStats(
-  seat: SeatInstance,
-  allSeats: readonly SeatInstance[],
-  runtime: SeatRuntimeSnapshot | undefined,
-  state: DerivedAnimationState,
-  ledgers: FourLedgersSnapshot | null,
-  liveTimestampsKnown: boolean,
-): NameplateHoverStats {
-  const pendingApprovals = (runtime?.pendingApprovals ?? []).filter((approval) => approval.state === "pending");
-  const earliestApproval = pendingApprovals.reduce<string | null>(
-    (earliest, approval) => (earliest === null || approval.createdAt < earliest ? approval.createdAt : earliest),
-    null,
-  );
-  // Companion summary snapshots (`schemaVersion === 0`) synthesize `createdAt`/`updatedAt` from `generatedAt`; omit elapsed timers there.
-  const sinceIso = !liveTimestampsKnown
-    ? null
-    : state === "running_turn"
-      ? (runtime?.activeOperation?.createdAt ?? runtime?.updatedAt ?? null)
-      : state === "awaiting_approval"
-        ? (earliestApproval ?? runtime?.updatedAt ?? null)
-        : (runtime?.updatedAt ?? null);
-
-  const quotaMatch = quotaForSeat(ledgers, seat, allSeats);
-  const quota =
-    quotaMatch.kind === "matched"
-      ? (() => {
-          const rec = quotaMatch.record;
-          const remaining = validUtilization(rec.confidence, rec.utilization);
-          return {
-            bucket: formatQuotaBucketShort(rec.limitBucket),
-            remainingPct: remaining !== null ? Math.max(0, Math.min(100, remaining * 100)) : null,
-            resetsAt: rec.resetsAt,
-            observedAt: rec.observedAt ?? null,
-            confidence: remaining !== null ? rec.confidence : ("unavailable" as const),
-          };
-        })()
-      : null;
-
+/** The seat's account limits, one row per window its CLI reports. */
+function seatQuotaRows(ledgers: FourLedgersSnapshot | null, seat: SeatInstance, allSeats: readonly SeatInstance[]): NameplateQuotaRow[] {
   const windowsMatch = seatQuotaWindows(ledgers, seat, allSeats);
   const quotaRows: NameplateQuotaRow[] = [];
   if (windowsMatch.kind === "matched") {
@@ -149,6 +114,49 @@ export function buildAgentHoverStats(
       });
     }
   }
+  return quotaRows;
+}
+
+/** Shared live telemetry builder for both campus character hover and bottom PartyStrip hover. */
+export function buildAgentHoverStats(
+  seat: SeatInstance,
+  allSeats: readonly SeatInstance[],
+  runtime: SeatRuntimeSnapshot | undefined,
+  state: DerivedAnimationState,
+  ledgers: FourLedgersSnapshot | null,
+  liveTimestampsKnown: boolean,
+): NameplateHoverStats {
+  const pendingApprovals = (runtime?.pendingApprovals ?? []).filter((approval) => approval.state === "pending");
+  const earliestApproval = pendingApprovals.reduce<string | null>(
+    (earliest, approval) => (earliest === null || approval.createdAt < earliest ? approval.createdAt : earliest),
+    null,
+  );
+  // Companion summary snapshots (`schemaVersion === 0`) synthesize `createdAt`/`updatedAt` from `generatedAt`; omit elapsed timers there.
+  const sinceIso = !liveTimestampsKnown
+    ? null
+    : state === "running_turn"
+      ? (runtime?.activeOperation?.createdAt ?? runtime?.updatedAt ?? null)
+      : state === "awaiting_approval"
+        ? (earliestApproval ?? runtime?.updatedAt ?? null)
+        : (runtime?.updatedAt ?? null);
+
+  const quotaMatch = quotaForSeat(ledgers, seat, allSeats);
+  const quota =
+    quotaMatch.kind === "matched"
+      ? (() => {
+          const rec = quotaMatch.record;
+          const remaining = validUtilization(rec.confidence, rec.utilization);
+          return {
+            bucket: formatQuotaBucketShort(rec.limitBucket),
+            remainingPct: remaining !== null ? Math.max(0, Math.min(100, remaining * 100)) : null,
+            resetsAt: rec.resetsAt,
+            observedAt: rec.observedAt ?? null,
+            confidence: remaining !== null ? rec.confidence : ("unavailable" as const),
+          };
+        })()
+      : null;
+
+  const quotaRows = seatQuotaRows(ledgers, seat, allSeats);
 
   // Require a connected, bound live lead-session fence before projecting context so stopped/unbound seats and Companion never show stale context.
   const ctx = liveSessionContextFor(ledgers, seat.seatId, runtime);
@@ -174,7 +182,7 @@ export function buildAgentHoverStats(
     seatSamples.length > 0
       ? (() => {
           const totals = usageTotals(seatSamples);
-          const tokens = totals.input + totals.output;
+          const tokens = totalUsageTokens(totals);
           // Show cost only when every included sample carries a valid non-negative price (never misreport partial sums or `$0.00`).
           const costUsd = totals.unpriced === 0 && Number.isFinite(totals.costUsd) && totals.costUsd >= 0 ? totals.costUsd : null;
           return tokens > 0 || costUsd !== null ? { tokens, costUsd } : null;
@@ -267,7 +275,7 @@ function quotaBarToneClass(remaining: number | null): string {
   return "bg-mint";
 }
 
-function quotaValueToneClass(remaining: number | null): string {
+export function quotaValueToneClass(remaining: number | null): string {
   if (remaining === null) return "text-ink-muted";
   if (remaining <= 0.1) return "text-rose-deep";
   if (remaining <= 0.3) return "text-amber-deep";
@@ -288,10 +296,91 @@ function resolveQuotaRows(stats: NameplateHoverStats): readonly NameplateQuotaRo
   ];
 }
 
+export interface DescribedQuotaRow {
+  row: NameplateQuotaRow;
+  label: string;
+  reset: { text: string | null; expired: boolean };
+  confidenceTag: string | null;
+  percentText: string | null;
+  valueText: string;
+  accessible: string;
+}
+
+/** The words for each limit: its window, what is left, when it resets and how sure the reading is. */
+function describeQuotaRows(t: TranslateFn, locale: string, rows: readonly NameplateQuotaRow[], now: number): DescribedQuotaRow[] {
+  const percent = (left: number): string => t("common.percent", { value: formatQuotaPercent(left, locale) });
+  return rows.map((row) => {
+    const label = localizeQuotaBucket(t, row.bucket);
+    const reset = formatResetShort(t, row.resetsAt, now);
+    const isStale = row.confidence === "stale" || reset.expired;
+    const confidenceTag =
+      row.remaining === null
+        ? null
+        : isStale
+          ? t("ledgers.confidence.stale")
+          : row.confidence === "estimated"
+            ? t("ledgers.confidence.estimated")
+            : null;
+    const percentText = row.remaining === null ? null : percent(row.remaining);
+    const valueText = percentText === null ? "—" : t("hud.party.usage.remaining", { percent: percentText });
+    const accessible =
+      row.remaining === null
+        ? t("campus.nameplate.quotaUnavailable", { bucket: label })
+        : `${t("hud.party.usage.remainingSummary", { bucket: label, percent: percent(row.remaining) })}${reset.text ? ` · ${reset.text}` : ""}${confidenceTag ? ` (${confidenceTag})` : ""}`;
+    return { row, label, reset, confidenceTag, percentText, valueText, accessible };
+  });
+}
+
+/** One agent's limits in words, kept current, for views outside the hover card. */
+export function useSeatQuota(seat: SeatInstance | null): DescribedQuotaRow[] {
+  const { t, locale } = useI18n();
+  const ledgers = useGuildStore((state) => state.ledgers);
+  const seats = useGuildStore((state) => state.snapshot?.seats);
+  const now = useNow(15_000);
+  return seat ? describeQuotaRows(t, locale, seatQuotaRows(ledgers, seat, seats ?? []), now) : [];
+}
+
+/** One labelled bar per limit. */
+export function QuotaRows({ rows, className }: { rows: readonly DescribedQuotaRow[]; className?: string }): ReactElement {
+  return (
+    <span className={cx("flex flex-col gap-1.5", className)}>
+      {rows.map(({ row, label, reset, confidenceTag, valueText }, index) => (
+        <span key={row.key} className="flex flex-col gap-1">
+          <span className="flex items-center gap-1.5">
+            {index === 0 ? (
+              <Gauge aria-hidden="true" size={11} className="flex-none text-sky-deep" />
+            ) : (
+              <span aria-hidden="true" className="w-[11px] flex-none" />
+            )}
+            <span className="min-w-0 truncate text-ink-soft">{label}</span>
+            {reset.text ? (
+              <span className="pcr-tabular flex-none text-[10px] text-ink-muted">· {reset.text}</span>
+            ) : null}
+            {confidenceTag ? (
+              <span className="flex-none rounded-full border border-gold/55 bg-vellum px-1.5 py-0.5 font-display text-[9px] font-extrabold leading-none text-ink-soft">
+                {confidenceTag}
+              </span>
+            ) : null}
+            <span className={cx("pcr-tabular ms-auto flex-none font-extrabold", quotaValueToneClass(row.remaining))}>
+              {valueText}
+            </span>
+          </span>
+          <span className="ms-[17px] block h-1.5 overflow-hidden rounded-full bg-vellum ring-1 ring-gold/40">
+            <span
+              className={cx("block h-full rounded-full transition-[width]", quotaBarToneClass(row.remaining))}
+              style={{ width: row.remaining === null ? "0%" : `${row.remaining * 100}%` }}
+            />
+          </span>
+        </span>
+      ))}
+    </span>
+  );
+}
+
 export interface AgentHoverCardContentProps {
   displayName: string;
   isLead: boolean;
-  roleMonogram: string;
+  harness: HarnessKind;
   podShapeGlyph: string | null;
   podAccentColor: string | null;
   stateTone: OverlayStateTone;
@@ -307,7 +396,7 @@ export interface AgentHoverCardContentProps {
 export function AgentHoverCardContent({
   displayName,
   isLead,
-  roleMonogram,
+  harness,
   podShapeGlyph,
   podAccentColor,
   stateTone,
@@ -318,32 +407,12 @@ export function AgentHoverCardContent({
 }: AgentHoverCardContentProps): ReactElement {
   const { t, locale } = useI18n();
   const now = useNow(15_000);
-  const percent = (left: number): string => t("common.percent", { value: formatQuotaPercent(left, locale) });
   const shape = podShapeGlyph ? (parseShapeGlyph(podShapeGlyph) ?? "circle") : null;
   const stateLabel = stats.paused ? t("seat.paused") : t(`campus.state.${overlayStateKey(stateTone)}`);
   const duration = formatDurationCompact(t, stats.sinceIso, now);
   const statusLine = duration ? `${stateLabel} · ${duration}` : stateLabel;
 
-  const quotaRows = resolveQuotaRows(stats);
-  const renderedQuotaRows = quotaRows.map((row) => {
-    const label = localizeQuotaBucket(t, row.bucket);
-    const reset = formatResetShort(t, row.resetsAt, now);
-    const isStale = row.confidence === "stale" || reset.expired;
-    const confidenceTag =
-      row.remaining === null
-        ? null
-        : isStale
-          ? t("ledgers.confidence.stale")
-          : row.confidence === "estimated"
-            ? t("ledgers.confidence.estimated")
-            : null;
-    const valueText = row.remaining === null ? "—" : t("hud.party.usage.remaining", { percent: percent(row.remaining) });
-    const accessible =
-      row.remaining === null
-        ? t("campus.nameplate.quotaUnavailable", { bucket: label })
-        : `${t("hud.party.usage.remainingSummary", { bucket: label, percent: percent(row.remaining) })}${reset.text ? ` · ${reset.text}` : ""}${confidenceTag ? ` (${confidenceTag})` : ""}`;
-    return { row, label, reset, confidenceTag, valueText, accessible };
-  });
+  const quotaRows = describeQuotaRows(t, locale, resolveQuotaRows(stats), now);
 
   const contextLine = stats.context
     ? t("campus.nameplate.context", {
@@ -385,7 +454,7 @@ export function AgentHoverCardContent({
     modelLabel,
     statusLine,
     ...(stats.activeSummary ? [stats.activeSummary] : []),
-    ...renderedQuotaRows.map((entry) => entry.accessible),
+    ...quotaRows.map((entry) => entry.accessible),
     ...(contextLine ? [contextLine] : []),
     ...(usageLine ? [usageLine] : []),
     ...(subagentLabel ? [subagentLabel] : []),
@@ -405,9 +474,7 @@ export function AgentHoverCardContent({
         {isLead ? (
           <GuildAssetIcon name="crown" size={14} />
         ) : (
-          <span className="grid size-[16px] flex-none place-items-center rounded-full bg-oak font-display text-[9px] font-extrabold leading-none text-parchment-elevated">
-            {roleMonogram}
-          </span>
+          <CliLogo harness={harness} className="size-[14px] flex-none text-ink" />
         )}
         <span className="min-w-0 flex-1 truncate font-display text-[12px] font-extrabold leading-[1.25] text-ink">
           {displayName}
@@ -432,38 +499,8 @@ export function AgentHoverCardContent({
         </span>
 
         {/* Account Quota Remaining (5h / 7d visual bars) */}
-        {renderedQuotaRows.length > 0 ? (
-          <span className="flex flex-col gap-1.5">
-            {renderedQuotaRows.map(({ row, label, reset, confidenceTag, valueText }, index) => (
-              <span key={row.key} className="flex flex-col gap-1">
-                <span className="flex items-center gap-1.5">
-                  {index === 0 ? (
-                    <Gauge aria-hidden="true" size={11} className="flex-none text-sky-deep" />
-                  ) : (
-                    <span aria-hidden="true" className="w-[11px] flex-none" />
-                  )}
-                  <span className="min-w-0 truncate text-ink-soft">{label}</span>
-                  {reset.text ? (
-                    <span className="pcr-tabular flex-none text-[10px] text-ink-muted">· {reset.text}</span>
-                  ) : null}
-                  {confidenceTag ? (
-                    <span className="flex-none rounded-full border border-gold/55 bg-vellum px-1.5 py-0.5 font-display text-[9px] font-extrabold leading-none text-ink-soft">
-                      {confidenceTag}
-                    </span>
-                  ) : null}
-                  <span className={cx("pcr-tabular ms-auto flex-none font-extrabold", quotaValueToneClass(row.remaining))}>
-                    {valueText}
-                  </span>
-                </span>
-                <span className="ms-[17px] block h-1.5 overflow-hidden rounded-full bg-vellum ring-1 ring-gold/40">
-                  <span
-                    className={cx("block h-full rounded-full transition-[width]", quotaBarToneClass(row.remaining))}
-                    style={{ width: row.remaining === null ? "0%" : `${row.remaining * 100}%` }}
-                  />
-                </span>
-              </span>
-            ))}
-          </span>
+        {quotaRows.length > 0 ? (
+          <QuotaRows rows={quotaRows} />
         ) : showUnreportedQuota ? (
           <span className="flex items-center gap-1.5 text-ink-muted">
             <Gauge aria-hidden="true" size={11} className="flex-none text-sky-deep/70" />

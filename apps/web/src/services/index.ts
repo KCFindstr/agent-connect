@@ -91,8 +91,16 @@ export {
   toolCallEntry,
 } from "./chatFactory";
 export { findApproval, patchPod, patchRuntime, patchSeat, removeApproval, restoreApproval } from "./snapshotPatch";
-export { dedupeUsage, podUsageWindow, usageTotals } from "./usageLedger";
-export type { PodUsageWindow, UsageTotals } from "./usageLedger";
+export {
+  cacheHitRatioOf,
+  dedupeUsage,
+  podUsageWindow,
+  sampleTokenBreakdown,
+  totalInputTokens,
+  totalUsageTokens,
+  usageTotals,
+} from "./usageLedger";
+export type { PodUsageWindow, TokenBreakdown, UsageTotals } from "./usageLedger";
 export { deriveProjectWorkspace, isLastProjectAnchor, isProjectAnchorKind, latestArtifactBranch } from "./projectWorkspaces";
 export { projectBuildEdit } from "./buildProjection";
 export {

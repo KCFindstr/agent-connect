@@ -17,8 +17,45 @@ import type {
   WhiteboardArtifact,
 } from "@acr/shared-types";
 
-import type { MentionDirectoryEntry } from "../../../services";
+import { resolveMention, type MentionDirectoryEntry } from "../../../services/mentions";
+import { isAllowedExternalUrl } from "../../../services/externalLinks";
+import { mentionText } from "./attachmentModel";
 import type { ArtifactDraftRef, DraftImageAnnotation, DraftLineComment } from "./drafts";
+
+export type DraftHighlight = { start: number; end: number; kind: "command" | "mention" | "file" | "link" };
+
+/** All offsets are in the original textarea string, including repeated references. */
+export function draftHighlights(
+  text: string,
+  directory: readonly MentionDirectoryEntry[],
+  projectId: string | null,
+  files: readonly string[],
+  hasCommand: boolean,
+): DraftHighlight[] {
+  const spans: DraftHighlight[] = [];
+  const command = hasCommand && leadingCommandToken(text);
+  if (command) {
+    const start = text.length - text.trimStart().length;
+    spans.push({ start, end: start + command.length, kind: "command" });
+  }
+  const paths = new Set(files.map(mentionText));
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"'`，。！？；、（）【】“”]+|@"[^"\n]+"|@[^\s@]+/giu)) {
+    const start = match.index;
+    if (match[0].startsWith("@")) {
+      const token = match[0].replace(/[.,!?;:，。！？；：]+$/u, "");
+      const file = paths.has(token);
+      if (!file && !resolveMention(token.slice(1), directory, projectId)) continue;
+      spans.push({ start, end: start + token.length, kind: file ? "file" : "mention" });
+    } else {
+      let url = match[0].replace(/[.,!?;:\]}]+$/u, "");
+      // Exclude Markdown closing delimiters but keep balanced URL parentheses.
+      const extra = url.split(")").length - url.split("(").length;
+      if (extra > 0) url = url.replace(/\)+$/u, (tail) => tail.slice(extra));
+      if (isAllowedExternalUrl(url)) spans.push({ start, end: start + url.length, kind: "link" });
+    }
+  }
+  return spans;
+}
 
 export type ComposerToken =
   | { kind: "command"; query: string }

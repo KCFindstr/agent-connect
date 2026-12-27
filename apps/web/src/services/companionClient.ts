@@ -103,6 +103,7 @@ import {
   isTreatRecord,
   isTreatRecordList,
   isGuildSettings,
+  isCancelQuotaResumeResponse,
   isInterruptResponse,
   isQuotaHistoryPage,
   isRecord,
@@ -1195,18 +1196,25 @@ export function createCompanionClient(): DaemonClient {
         isNoContent,
       );
     },
-    interruptTurn: ({ seatId, threadScope, expectedTurnId, clientRequestId }) =>
+    interruptTurn: ({ seatId, threadScope, expectedOperationId, expectedTurnId, clientRequestId }) =>
       send(
         "POST /api/v1/seats/:seatId/interrupt",
         {
           params: { seatId },
           body: {
             ...(threadScope ? { threadScope } : {}),
+            ...(expectedOperationId ? { expectedOperationId } : {}),
             ...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
             ...(clientRequestId ? { clientRequestId } : {}),
           },
         },
         isInterruptResponse,
+      ),
+    cancelQuotaResume: (seatId, operationId) =>
+      send(
+        "POST /api/v1/seats/:seatId/quota-resume/cancel",
+        { params: { seatId }, body: { operationId } },
+        isCancelQuotaResumeResponse,
       ),
     startBtwQuestion: (seatId, prompt) =>
       send(

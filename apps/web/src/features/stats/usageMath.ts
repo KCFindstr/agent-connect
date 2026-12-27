@@ -5,9 +5,16 @@
 import type { ProjectId, SeatId, SeatInstance, UsageSample } from "@acr/shared-types";
 
 import type { UsageTotals } from "../../services";
-import { usageTotals } from "../../services";
+import { cacheHitRatioOf, totalUsageTokens, usageTotals } from "../../services";
 
-export { dedupeUsage, usageTotals } from "../../services";
+export {
+  cacheHitRatioOf,
+  dedupeUsage,
+  sampleTokenBreakdown,
+  totalInputTokens,
+  totalUsageTokens,
+  usageTotals,
+} from "../../services";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -121,7 +128,7 @@ export function usageColumns(samples: readonly UsageSample[], range: UsageRange,
   columns.forEach((column, index) => {
     const own = members[index] ?? [];
     const totals = usageTotals(own);
-    column.tokens = totals.input + totals.output;
+    column.tokens = totalUsageTokens(totals);
     column.turns = totals.turns;
     column.costUsd = reportedCost(own);
   });
@@ -158,7 +165,6 @@ export function usageSlices(samples: readonly UsageSample[], group: UsageGroup, 
   }
   const slices = [...groups.entries()].map(([key, own]): UsageSlice => {
     const totals = usageTotals(own);
-    const prompt = totals.input + totals.cacheRead;
     const seatIds = new Set(own.map(({ seatId }) => seatId));
     return {
       key,
@@ -166,7 +172,7 @@ export function usageSlices(samples: readonly UsageSample[], group: UsageGroup, 
       seatId: seatIds.size === 1 ? own[0]?.seatId ?? null : null,
       models: [...new Set(own.map(({ modelSlug }) => modelSlug).filter(Boolean))],
       share: 0,
-      cacheHitRatio: prompt > 0 ? totals.cacheRead / prompt : null,
+      cacheHitRatio: cacheHitRatioOf(totals),
       costUsd: reportedCost(own),
     };
   });
@@ -175,7 +181,7 @@ export function usageSlices(samples: readonly UsageSample[], group: UsageGroup, 
 
 /** Sorts slices by size and fills in each one's share of all tokens. */
 export function shareOut(slices: UsageSlice[]): UsageSlice[] {
-  const size = ({ totals }: UsageSlice): number => totals.input + totals.output;
+  const size = ({ totals }: UsageSlice): number => totalUsageTokens(totals);
   const all = slices.reduce((sum, slice) => sum + size(slice), 0);
   for (const slice of slices) slice.share = all > 0 ? size(slice) / all : 0;
   return slices.sort((a, b) => size(b) - size(a) || a.key.localeCompare(b.key));

@@ -110,6 +110,13 @@ export function runExportConversationTests(): number {
       maxAttempts: null,
     },
     {
+      kind: "quota_resume",
+      id: "resume-1",
+      seatId: "seat-1",
+      turnId: "turn-2",
+      createdAt: time,
+    },
+    {
       kind: "message",
       id: "msg-2",
       author: "agent",
@@ -137,8 +144,19 @@ export function runExportConversationTests(): number {
   check(md.includes("### Plan\n\n1. Update timeout\n2. Run tests"), "renders plan section");
   check(md.includes("```diff\n--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1 +1 @@\n-old\n+new\n```"), "renders fenced diff block");
   check(md.includes("*compacted*"), "renders activity line");
+  check(md.includes(`*Quota recovered · continuing automatically (${time})*`), "renders quota_resume marker");
   check(md.includes(`### Archivist (${time})\n\nUpdated the timeout.`), "renders agent message");
   check(!md.includes("\u2014"), "never uses em-dashes");
+
+  const toBoth = ["Claude", "Gemini"].map((peerLabel): ChatEntry => ({
+    kind: "agent_exchange", id: peerLabel, createdAt: time, direction: "to", fromSeatId: "seat-1", toSeatId: peerLabel,
+    peerLabel, mode: "notify", text: "Please read the design.", postId: "post-1",
+  }));
+  const postMd = formatConversationMarkdown({ title: "Archivist", entries: toBoth });
+  check(
+    postMd === `# Archivist\n\n### Message to @Claude, @Gemini (${time})\n\nPlease read the design.\n`,
+    "writes one post to two agents once",
+  );
 
   const nestedFenceMd = formatConversationMarkdown({
     title: "Fence Test",

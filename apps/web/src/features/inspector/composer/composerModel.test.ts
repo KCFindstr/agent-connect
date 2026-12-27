@@ -17,6 +17,7 @@ import {
   firstReviewBatch,
   reviewContextFits,
   detectToken,
+  draftHighlights,
   filterArtifacts,
   filterCommands,
   insertArtifactChipReference,
@@ -45,6 +46,11 @@ function makeArtifact(overrides: Partial<WhiteboardArtifact> & { artifactId: str
 
 export async function runComposerModelTests(): Promise<{ passed: number }> {
   let passed = 0;
+
+  const draft = ' /plan @"a b.ts" [文档](https://example.org/a_(b))，https://example.org/a_(b)。\nhttp://localhost:8080/?q=1&x=2！ https://user:secret@example.org/ javascript:alert(1)';
+  const tokens = draftHighlights(draft, [], null, ["a b.ts"], true).map(({ start, end }) => draft.slice(start, end));
+  assert(tokens.join(" ") === '/plan @"a b.ts" https://example.org/a_(b) https://example.org/a_(b) http://localhost:8080/?q=1&x=2', "inline ranges preserve offsets, links and quoted paths");
+  passed++;
 
   // 1. detectToken: #query vs # Heading, ## Heading, inline #, @query, /command.
   const bareHash = detectToken("#", 1);

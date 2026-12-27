@@ -104,6 +104,7 @@ export function scriptPromptReply(ctx: ReplyContext): TurnStep[] {
 function scriptMentionHandoff(from: SeatInstance, to: SeatInstance, text: string, locale: Locale): TurnStep[] {
   const ask = quoteOf(text);
   return [
+    { delayMs: 0, entries: [exchangeEntry("to", from.seatId, to.seatId, to.displayName, "ask", ask)] },
     {
       delayMs: 700,
       seatId: to.seatId,

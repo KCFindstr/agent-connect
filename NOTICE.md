@@ -19,6 +19,7 @@
 | DeepSeek chibi character sheet | [codex-deepseek-pet](https://github.com/YunYueSama/codex-deepseek-pet) by `YunYueSama`, Copyright (c) 2026 YunYueSama | 大肥鱼项目署名许可 1.0 (Dafeiyu Project Attribution License 1.0), [full text](#yunyuesama-attribution-license-10) | It reached us through xiaoweigen's six-view adaptation. This license covers only YunYueSama's own contributions. |
 | Claude and Gemini concepts | [Community sources identified by CrossPet](https://github.com/lokicorvus/crosspet#致谢与授权) | Community designs | CrossPet identifies no single original designer for these two concepts. |
 | CrossPet character references | [CrossPet](https://github.com/lokicorvus/crosspet) by `lokicorvus` | [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md) | We adapted the references into portraits and layered character rigs for Gemini, Claude, GPT, Grok, and DeepSeek. The same license covers our adaptations. CrossPet limits its grant to rights it holds. |
+| CLI logos (Codex, Claude, Antigravity, Grok) | [Lobe Icons](https://github.com/lobehub/lobe-icons) by LobeHub, Copyright (c) 2023 LobeHub | MIT, [full text](#lobe-icons-mit-license) | The paths in `apps/web/src/ui/primitives/CliLogo.tsx` show which CLI an agent runs on. The logos are trademarks of their owners (OpenAI, Anthropic, Google and xAI), who do not endorse this project. |
 
 ### DeepSeek License Layers
 
@@ -437,4 +438,30 @@ Copyright (c) 2026 YunYueSama
 5. 免责声明
 
 材料按“现状”提供，不作任何明示或默示保证，包括适销性、特定用途适用性或不侵权的保证。在适用法律允许的范围内，作者或版权持有人不对因使用材料或与材料有关的行为所产生的任何索赔、损害或其他责任负责。
+```
+
+### Lobe Icons MIT License
+
+```text
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

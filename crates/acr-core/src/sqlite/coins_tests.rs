@@ -86,17 +86,16 @@ async fn migration_v5_to_v6_replaces_rewards_with_coins_and_keeps_placed_furnitu
     let dir = TempDir(std::env::temp_dir().join(format!("acr-coins-{}", Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let db = dir.0.join("guild.sqlite");
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
+    let open_pool = || {
+        SqlitePoolOptions::new().max_connections(1).connect_with(
             SqliteConnectOptions::new()
                 .filename(&db)
                 .create_if_missing(true)
                 .foreign_keys(true),
         )
-        .await
-        .unwrap();
-    prepare_schema(&pool, Some(&db), &MIGRATIONS[..5], APP_VERSION)
+    };
+    let pool = open_pool().await.unwrap();
+    prepare_schema(&pool, Some(&db), &MIGRATIONS[..5], "0.1.2")
         .await
         .unwrap();
     sqlx::raw_sql(
@@ -121,36 +120,64 @@ async fn migration_v5_to_v6_replaces_rewards_with_coins_and_keeps_placed_furnitu
     .unwrap();
     pool.close().await;
 
-    let store = SqliteStore::open(&db, false).await.unwrap();
+    // Step 1: upgrade v5 -> v6 directly and assert the exact v6 compatibility boundary (`0.1.3`),
+    // pre-migration backup, and legacy reward cleanup independent of later migrations.
+    let pool = open_pool().await.unwrap();
+    prepare_schema(&pool, Some(&db), &MIGRATIONS[..6], "0.1.3")
+        .await
+        .unwrap();
     let backups: Vec<String> = std::fs::read_dir(&dir.0)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with("guild.sqlite.bak-v5-"))
         .collect();
     assert_eq!(backups.len(), 1, "{backups:?}");
+    let user_version: i64 = sqlx::query_scalar("PRAGMA user_version;")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(user_version, 6);
+    assert_eq!(stored_meta(&pool, "schema_version").await.as_deref(), Some("6"));
+    assert_eq!(
+        stored_meta(&pool, MIN_APP_VERSION_KEY).await.as_deref(),
+        Some("0.1.3")
+    );
     for gone in ["reward_events", "model_career_view"] {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = ?")
-                .bind(gone)
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = ?")
+            .bind(gone)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(count, 0, "{gone}");
     }
     let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM activity_log ORDER BY id")
-        .fetch_all(store.pool())
+        .fetch_all(&pool)
         .await
         .unwrap();
     assert_eq!(kinds, ["turn_completed"]);
+    // 0.1.2 cannot open a v6 database once rewards were replaced by coins.
+    let err = prepare_schema(&pool, Some(&db), &MIGRATIONS[..5], "0.1.2")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NewerDatabase(_)), "{err:?}");
+    pool.close().await;
+
+    // Step 2: opening with the current store upgrades cleanly through all subsequent migrations
+    // while keeping the migrated coin balance and grandfathered furniture ownership intact.
+    let store = SqliteStore::open(&db, false).await.unwrap();
+    assert_eq!(
+        stored_meta(store.pool(), "schema_version").await.as_deref(),
+        Some(crate::store::SCHEMA_VERSION.to_string().as_str())
+    );
+    assert_eq!(
+        stored_meta(store.pool(), MIN_APP_VERSION_KEY).await.as_deref(),
+        Some(MIGRATIONS.last().unwrap().min_app_version)
+    );
     assert_eq!(balance(&store).await, 3600);
     assert_eq!(ownership(&store, "prop_cafe").await, (2, 2, 0));
     assert_eq!(ownership(&store, "prop_lantern").await, (1, 1, 0));
     assert_eq!(ownership(&store, "research_nook").await, (1, 1, 0));
     assert_eq!(ownership(&store, "prop_arcade").await, (0, 0, 0));
-    assert_eq!(
-        stored_meta(store.pool(), MIN_APP_VERSION_KEY).await.as_deref(),
-        Some("0.1.3")
-    );
     // Placed before this release, so moving them around never charges.
     store.apply_build_edit(remove("cafe-1")).await.unwrap();
     store

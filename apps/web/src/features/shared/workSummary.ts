@@ -6,7 +6,7 @@ import type { CampusSnapshot, SeatId, SeatRuntimeSnapshot } from "@acr/shared-ty
 
 import type { SeatActivityHint } from "../../campus/types";
 import type { TranslationKey, TranslationParams } from "../../i18n";
-import type { ChatActivityEntry, ChatEntry, ChatThinkingEntry, ChatToolCallEntry, ChatThreads } from "../../services";
+import type { ChatActivityEntry, ChatAgentExchangeEntry, ChatEntry, ChatThinkingEntry, ChatToolCallEntry, ChatThreads } from "../../services";
 import { isNonActiveUserEntry } from "../../services/chatHistory";
 import { podThreadKey, seatThreadKey } from "../../services/threadKeys";
 
@@ -350,6 +350,22 @@ export function suppressedPeerMessageToolIds(entries: readonly ChatEntry[]): Rea
   }
 
   return suppressed;
+}
+
+/**
+ * A Whiteboard post to several agents leaves one outgoing card per recipient. Returns the later copies
+ * by the ID of the first card, which shows them all. Equal text alone never joins two messages.
+ */
+export function exchangeCopies(entries: readonly ChatEntry[]): ReadonlyMap<string, readonly ChatAgentExchangeEntry[]> {
+  const firstByPost = new Map<string, string>();
+  const copies = new Map<string, ChatAgentExchangeEntry[]>();
+  for (const entry of entries) {
+    if (entry.kind !== "agent_exchange" || entry.direction !== "to" || !entry.postId) continue;
+    const first = firstByPost.get(entry.postId);
+    if (first === undefined) firstByPost.set(entry.postId, entry.id);
+    else copies.set(first, [...(copies.get(first) ?? []), entry]);
+  }
+  return copies;
 }
 
 export function countWork(entries: readonly ChatEntry[], suppressedIds?: ReadonlySet<string>): WorkCounts {
@@ -710,7 +726,7 @@ export function formatElapsed(ms: number): string {
 }
 
 export type TimelineItem =
-  | { kind: "entry"; entry: ChatEntry; endedAt: string | null; live: boolean }
+  | { kind: "entry"; entry: ChatEntry; copies: readonly ChatAgentExchangeEntry[]; endedAt: string | null; live: boolean }
   | { kind: "work"; key: string; entries: WorkEntry[]; endedAt: string | null; live: boolean; summary: string | null };
 
 /**
@@ -722,7 +738,9 @@ export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatE
   // The CLI's own live summary only feeds the live status line; `world_message_agent` calls are
   // suppressed when a matching outgoing `agent_exchange` card is present (or while still running).
   const suppressedIds = suppressedPeerMessageToolIds(all);
-  const entries = all.filter((entry) => entry.kind !== "status" && !suppressedIds.has(entry.id));
+  const copies = exchangeCopies(all);
+  const copyIds = new Set([...copies.values()].flat().map((entry) => entry.id));
+  const entries = all.filter((entry) => entry.kind !== "status" && !suppressedIds.has(entry.id) && !copyIds.has(entry.id));
   // Trailing non-active human prompts (queued/canceled/failed/unconfirmed) never took over the
   // running turn and must not mark its active tail as finished.
   let activeEnd = entries.length;
@@ -752,7 +770,7 @@ export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatE
       run.forEach((item, offset) => {
         const following = entries[index + offset + 1];
         const itemEnd = following && following.turnId === item.turnId ? following.createdAt : null;
-        items.push({ kind: "entry", entry: item, endedAt: itemEnd, live: live && offset === run.length - 1 });
+        items.push({ kind: "entry", entry: item, copies: copies.get(item.id) ?? [], endedAt: itemEnd, live: live && offset === run.length - 1 });
       });
     }
     index = end;

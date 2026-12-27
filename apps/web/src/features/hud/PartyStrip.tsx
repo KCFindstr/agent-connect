@@ -31,7 +31,6 @@ import {
   GuildTooltip,
   cssVars,
   cx,
-  monogramOf,
   seatVisualFamily,
 } from "../../ui";
 import { clampRightDrawerWidth } from "../../ui/lib/drawerBounds";
@@ -344,7 +343,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
       <AgentHoverCardContent
         displayName={seat.displayName}
         isLead={seat.seatRole === "lead"}
-        roleMonogram={seat.roleMonogram ?? monogramOf(seat.displayName)}
+        harness={seat.harness}
         podShapeGlyph={pod?.shapeGlyph ?? null}
         podAccentColor={pod?.accentColor ?? null}
         stateTone={AGENT_TONE_BY_ANIMATION[animation]}
@@ -495,7 +494,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
             family={seatVisualFamily(seat)}
             name={seat.displayName}
             seatRole={seat.seatRole}
-            roleMonogram={seat.roleMonogram}
+            harness={seat.harness}
             animationState={portraitAnimation}
             size={LEAD_SIZE}
             utilization={usage}
@@ -554,9 +553,9 @@ export function PartyStrip({ canvasRef }: { canvasRef: RefObject<CampusCanvasHan
       innerBorder={false}
       className="pointer-events-auto max-w-full rounded-full shadow-lg"
       style={cssVars({ "--panel-radius": "999px" })}
-      bodyClassName="p-0"
+      bodyClassName="rounded-[inherit] p-0"
     >
-      <ul aria-label={t("hud.party")} className="pcr-no-scrollbar flex items-end gap-2.5 overflow-x-auto px-4 pt-3 pb-2">
+      <ul aria-label={t("hud.party")} className="pcr-party-list pcr-no-scrollbar flex items-end gap-2.5 overflow-x-auto overflow-y-hidden rounded-[inherit] px-4 pt-3 pb-2">
         {seats.map((seat) => (
           <PartyMember key={seat.seatId} seat={seat} runtime={findRuntime(snapshot, seat.seatId)} allSeats={seats} canvasRef={canvasRef} />
         ))}

@@ -7,18 +7,19 @@
  * a running turn.
  */
 import type { DispatchTarget, QuickPromptTemplate, SeatId } from "@acr/shared-types";
-import { ArchiveRestore, AtSign, ListPlus, MessageCircleQuestion, Paperclip, SendHorizontal, Sparkles, Square, Type, X } from "lucide-react";
+import { ArchiveRestore, ListPlus, MessageCircleQuestion, Paperclip, SendHorizontal, Sparkles, Square, Type, X } from "lucide-react";
 import type { DragEvent, ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useSeat, useUiStore } from "../../stores";
-import { GuildBadge, GuildButton, cx } from "../../ui";
+import { GuildButton, cx } from "../../ui";
 import { ArtifactSuggestions } from "./composer/ArtifactSuggestions";
 import { DraftFiles } from "./composer/AttachmentStrip";
 import { CommandSuggestions } from "./composer/CommandSuggestions";
 import { CompletionSuggestions } from "./composer/CompletionSuggestions";
 import { ComposerToolbar } from "./composer/ComposerToolbar";
+import { DraftHighlights } from "./composer/DraftHighlights";
 import { DraftContextStrip } from "./composer/DraftContextStrip";
 import { MentionSuggestions } from "./composer/MentionSuggestions";
 import { QueuedPrompts, useQueuedPrompts } from "./composer/QueuedPrompts";
@@ -152,16 +153,7 @@ export function ComposerBar({
           onPickFile={composer.acceptFile}
         />
       ) : null}
-      {compact || (!modeLabel && !composer.leadingAgentMention) ? null : (
-        <div className="flex min-w-0 items-center gap-1.5">
-          {modeLabel}
-          {composer.leadingAgentMention ? (
-            <GuildBadge size="sm" tone="lavender" icon={<AtSign size={11} strokeWidth={3} />}>
-              {t("composer.mentions", { name: composer.leadingAgentMention.handle })}
-            </GuildBadge>
-          ) : null}
-        </div>
-      )}
+      {!compact && modeLabel ? <div className="flex min-w-0 items-center gap-1.5">{modeLabel}</div> : null}
       {starters.length > 0 ? (
         <div role="group" aria-label={t("composer.starters")} className="flex min-w-0 flex-wrap items-center gap-1.5 px-0.5">
           <Sparkles size={14} strokeWidth={2.2} aria-hidden="true" className="flex-none text-gold-deep" />
@@ -233,24 +225,29 @@ export function ComposerBar({
             <Paperclip />
           </GuildButton>
         ) : null}
-        <textarea
-          ref={composer.textareaRef}
-          {...composer.inputProps}
-          rows={compact ? 1 : 2}
-          autoFocus={autoFocus}
-          placeholder={placeholder}
-          aria-label={t("composer.label")}
-          aria-autocomplete="list"
-          aria-expanded={open}
-          aria-controls={open ? listId : undefined}
-          aria-activedescendant={composer.suggestionCount > 0 ? `${listId}-${activeIndex}` : undefined}
-          className={cx(
-            "pcr-scroll min-w-0 flex-1 resize-none rounded-2xl border-2 border-gold bg-parchment-elevated px-3 py-2 text-[14px] leading-normal text-ink shadow-xs outline-none",
-            "placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40",
-            compact ? "max-h-[6.5rem]" : "min-h-[3.75rem] max-h-[10.5rem]",
-            dragging && "border-sky ring-[3px] ring-sky/40",
+        <div className="relative min-w-0 flex-1">
+          <textarea
+            ref={composer.textareaRef}
+            {...composer.inputProps}
+            rows={compact ? 1 : 2}
+            autoFocus={autoFocus}
+            placeholder={placeholder}
+            aria-label={t("composer.label")}
+            aria-autocomplete="list"
+            aria-expanded={open}
+            aria-controls={open ? listId : undefined}
+            aria-activedescendant={composer.suggestionCount > 0 ? `${listId}-${activeIndex}` : undefined}
+            className={cx(
+              "pcr-scroll block w-full resize-none rounded-2xl border-2 border-gold bg-parchment-elevated px-3 py-2 text-[14px] leading-normal text-ink shadow-xs outline-none",
+              "placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40",
+              compact ? "max-h-[6.5rem]" : "min-h-[3.75rem] max-h-[10.5rem]",
+              dragging && "border-sky ring-[3px] ring-sky/40",
+            )}
+          />
+          {composer.highlights.length > 0 && (
+            <DraftHighlights input={composer.textareaRef} text={composer.value} highlights={composer.highlights} />
           )}
-        />
+        </div>
         <GuildButton
           variant={stopping ? "rose" : "sky"}
           size={compact ? "sm" : "md"}
@@ -272,6 +269,7 @@ export function ComposerBar({
       {compact ? null : (
         <ComposerToolbar
           seat={seat}
+          hasInput={!composer.empty || composer.draftContext.artifactMentions.length > 0}
           onPickFiles={attachments.supported ? attachments.pick : null}
           onPrefillCompact={seat ? () => composer.prefill("/compact") : null}
         />

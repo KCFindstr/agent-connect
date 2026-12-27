@@ -95,6 +95,10 @@
     transform: scale(1.14) translateY(5%);
     transition: filter 400ms ease;
   }
+  /* Grok's portrait includes wider twin-tails and shoulders; nudge scale up so her face matches the squad. */
+  .pcr-portrait[data-portrait-family="grok"] .pcr-portrait-img {
+    transform: scale(1.36) translateY(4%);
+  }
   .pcr-portrait-fallback {
     display: grid;
     place-items: center;
@@ -153,23 +157,23 @@
   }
 
   /* Badges & bubbles. */
-  .pcr-portrait-monogram {
+  .pcr-portrait-cli {
     position: absolute;
     right: -2%;
     bottom: -2%;
     display: grid;
     place-items: center;
-    min-width: max(18px, calc(var(--pf-size) * 0.32));
+    width: max(18px, calc(var(--pf-size) * 0.32));
     height: max(18px, calc(var(--pf-size) * 0.32));
-    padding-inline: 3px;
     border-radius: 999px;
     border: 2px solid var(--color-parchment-elevated);
     background: linear-gradient(180deg, var(--tone-hi), var(--tone) 60%, var(--tone-deep));
-    font-family: var(--font-display);
-    font-size: max(10px, calc(var(--pf-size) * 0.15));
-    font-weight: 800;
-    line-height: 1;
+    color: var(--tone-on);
     box-shadow: 0 2px 0 rgb(74 53 40 / 0.35);
+  }
+  .pcr-portrait-cli svg {
+    width: 76%;
+    height: 76%;
   }
   .pcr-portrait-crown {
     position: absolute;

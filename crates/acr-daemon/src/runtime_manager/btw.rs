@@ -1000,6 +1000,7 @@ mod tests {
             LiveSessionHandle {
                 session: session.into(),
                 fence: live_fence.clone(),
+                operation_id: None,
                 canonical_cwd: current_cwd.clone(),
                 trust_profile: acr_core::domain::TrustProfile::Untrusted,
                 active_turn_id: Arc::new(RwLock::new(None)),

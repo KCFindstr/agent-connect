@@ -124,6 +124,8 @@ export type ChatWireEntry = ChatWireEntryBase & (
   | { kind: "status"; text: string }
   /** System marker for an automated scheduled check-in turn. */
   | { kind: "scheduled_wake"; promptKey?: BuiltinWakePrompt | null }
+  /** Starts a turn that continues the work a usage limit stopped. */
+  | { kind: "quota_resume" }
   /** Persisted inter-agent or Guild Master peer exchange card shown in both seat timelines. */
   | {
       kind: "agent_exchange";
@@ -133,6 +135,8 @@ export type ChatWireEntry = ChatWireEntryBase & (
       peerLabel: string;
       mode: "ask" | "handoff" | "answer" | "notify";
       text: string;
+      /** The Whiteboard post it came from: a post to several agents has one card per recipient. */
+      postId?: string;
     }
 );
 

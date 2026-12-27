@@ -320,7 +320,11 @@ async fn grok_1_0_116_live_capture_full_e2e_turn_tools_usage_and_close() {
 
     let usage = turn1_usage.expect("must extract _meta.usage from session/prompt response");
     assert_eq!(usage.harness, HarnessKind::Grok);
-    assert_eq!(usage.input_tokens, 38_958);
+    assert_eq!(usage.input_tokens, 18_478);
+    assert_eq!(
+        usage.input_tokens + usage.cache_read_tokens + usage.output_tokens,
+        39_184
+    );
     assert_eq!(usage.output_tokens, 226);
     assert_eq!(usage.cache_read_tokens, 20_480);
     assert_eq!(usage.cost_source, UsageCostSource::Reported);
@@ -1281,7 +1285,7 @@ async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
     let mut child_tools_started: Vec<(Option<String>, String, Option<String>)> = Vec::new();
     let mut child_tools_completed: Vec<(Option<String>, Option<String>, Option<ParsedToolOutput>)> = Vec::new();
     let mut child_snapshot_text: Option<String> = None;
-    let mut usage_samples: Vec<i64> = Vec::new();
+    let mut usage_samples = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         tokio::select! {
@@ -1295,7 +1299,12 @@ async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
                         completed_summary = summary;
                     }
                     DriverEvent::UsageReported { sample } => {
-                        usage_samples.push(sample.input_tokens);
+                        usage_samples.push((
+                            sample.input_tokens,
+                            sample.cache_read_tokens,
+                            sample.cache_write_tokens,
+                            sample.output_tokens,
+                        ));
                     }
                     DriverEvent::TurnTerminal { outcome, .. } => {
                         assert_eq!(outcome, TurnOutcome::Completed);
@@ -1393,7 +1402,7 @@ async fn grok_1_0_116_subagent_live_child_stream_and_single_usage_e2e() {
     assert_eq!(child_snapshot_text.as_deref(), Some("2"));
     assert_eq!(
         usage_samples,
-        vec![64_121],
+        vec![(64_121 - 52_480, 52_480, 0, 595)],
         "UsageReported must fire exactly once from parent session/prompt (no child double-count)"
     );
 

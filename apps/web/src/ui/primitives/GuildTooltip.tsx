@@ -1,8 +1,11 @@
-import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactElement, ReactNode } from "react";
+import type { CSSProperties, FocusEvent as ReactFocusEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactElement, ReactNode } from "react";
 import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { isTouchMenuRequest } from "../../hooks/touchMenu";
+
 export type TooltipSide = "top" | "bottom" | "left" | "right";
+export type TooltipTouchTrigger = "enter" | "longPress";
 
 interface TooltipTriggerProps {
   "aria-describedby"?: string | undefined;
@@ -65,6 +68,11 @@ export interface GuildTooltipProps {
   disabled?: boolean;
   /** `"card"` renders a frameless viewport-clamped portal so rich hover cards own their own chrome. */
   variant?: "tooltip" | "card";
+  /**
+   * Opt-in touch long-press hover (delegated to `hooks/touchMenu.ts` via `data-touch-menu`).
+   * Default `"enter"` leaves all other tooltips untouched.
+   */
+  touchTrigger?: TooltipTouchTrigger;
 }
 
 /** Lightweight warm parchment tooltip (hover + keyboard focus, Esc to dismiss, clamped to viewport). */
@@ -75,13 +83,16 @@ export function GuildTooltip({
   delayMs = 350,
   disabled = false,
   variant = "tooltip",
+  touchTrigger = "enter",
 }: GuildTooltipProps): ReactElement {
   const tooltipId = useId();
   const anchorRef = useRef<HTMLSpanElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
   const timerRef = useRef<number | null>(null);
+  const touchOpenRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [layout, setLayout] = useState<TooltipLayout>({ left: VIEWPORT_GUTTER_PX, top: VIEWPORT_GUTTER_PX, side, arrowOffsetPx: null });
+  const longPressTouch = touchTrigger === "longPress";
 
   const clearTimer = useCallback((): void => {
     if (timerRef.current !== null) {
@@ -92,6 +103,7 @@ export function GuildTooltip({
 
   const hide = useCallback((): void => {
     clearTimer();
+    touchOpenRef.current = false;
     setOpen(false);
   }, [clearTimer]);
 
@@ -104,12 +116,42 @@ export function GuildTooltip({
   }, [clearTimer, delayMs, disabled]);
 
   const onPointerEnter = (event: ReactPointerEvent<HTMLSpanElement>): void => {
+    if (longPressTouch) {
+      if (event.pointerType === "mouse") show();
+      return;
+    }
     // A long press on a control with its own menu opens that menu; a hint would only flash under it.
     if (event.pointerType !== "mouse" && anchorRef.current?.querySelector("[data-touch-menu]")) return;
     show();
   };
 
+  const onPointerLeave = (event: ReactPointerEvent<HTMLSpanElement>): void => {
+    if (longPressTouch && event.pointerType !== "mouse") return;
+    hide();
+  };
+
+  const onContextMenu = (event: ReactMouseEvent<HTMLSpanElement>): void => {
+    if (!longPressTouch || !isTouchMenuRequest(event.nativeEvent)) return;
+    // Claim the touch long press so `touchMenu.ts` suppresses the follow-up click on finger lift.
+    event.preventDefault();
+    if (disabled) return;
+    clearTimer();
+    touchOpenRef.current = true;
+    setOpen(true);
+  };
+
+  const onFocus = (event: ReactFocusEvent<HTMLSpanElement>): void => {
+    if (longPressTouch && typeof (event.target as Partial<Element>).matches === "function" && !(event.target as Element).matches(":focus-visible")) {
+      return;
+    }
+    show();
+  };
+
   useEffect(() => clearTimer, [clearTimer]);
+
+  useEffect(() => {
+    if (disabled) hide();
+  }, [disabled, hide]);
 
   const reposition = useCallback((): void => {
     const anchor = anchorRef.current;
@@ -126,12 +168,12 @@ export function GuildTooltip({
       anchorRect.right < 0 ||
       anchorRect.left > vw
     ) {
-      setOpen(false);
+      hide();
       return;
     }
     const tipRect = tip.getBoundingClientRect();
     setLayout(computeTooltipLayout(anchorRect, tipRect.width || tip.offsetWidth, tipRect.height || tip.offsetHeight, side));
-  }, [side]);
+  }, [side, hide]);
 
   // Measure the mounted tooltip with fractional bounds and clamp to an 8px viewport gutter.
   useLayoutEffect(() => {
@@ -144,15 +186,23 @@ export function GuildTooltip({
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === "Escape") hide();
     };
+    const handleOutsidePress = (event: PointerEvent): void => {
+      if (!longPressTouch || !touchOpenRef.current) return;
+      const target = event.target;
+      if (target instanceof Node && (anchorRef.current?.contains(target) || tooltipRef.current?.contains(target))) return;
+      hide();
+    };
     window.addEventListener("scroll", reposition, true);
     window.addEventListener("resize", reposition);
     window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handleOutsidePress, true);
     return () => {
       window.removeEventListener("scroll", reposition, true);
       window.removeEventListener("resize", reposition);
       window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handleOutsidePress, true);
     };
-  }, [open, hide, reposition]);
+  }, [open, hide, reposition, longPressTouch]);
 
   const visible = open && !disabled;
   const describedBy =
@@ -170,11 +220,14 @@ export function GuildTooltip({
   return (
     <span
       ref={anchorRef}
-      data-touch-hover=""
+      data-touch-hover={longPressTouch ? undefined : ""}
+      data-touch-menu={longPressTouch ? "" : undefined}
       className="inline-flex"
       onPointerEnter={onPointerEnter}
-      onPointerLeave={hide}
-      onFocus={show}
+      onPointerLeave={onPointerLeave}
+      onContextMenu={longPressTouch ? onContextMenu : undefined}
+      onClick={longPressTouch ? hide : undefined}
+      onFocus={onFocus}
       onBlur={hide}
     >
       {cloneElement(children, { "aria-describedby": describedBy })}

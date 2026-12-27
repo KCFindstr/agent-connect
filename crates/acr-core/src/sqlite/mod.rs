@@ -15,6 +15,16 @@ macro_rules! chain_not_stopped_sql {
     };
 }
 
+/// True when a turn in chain `c` may still continue by itself for seat `s` of project `p`.
+macro_rules! quota_resume_allowed_sql {
+    () => {
+        concat!(
+            chain_not_stopped_sql!("c"),
+            " AND s.lifecycle_state = 'active' AND p.orphaned_at IS NULL"
+        )
+    };
+}
+
 /// True when inbox row `$i` (linked to target root `$c`) is not stopped on its own root,
 /// on its origin root, or on a cross-project sender's root in the same chain family.
 macro_rules! inbox_item_not_stopped_sql {
@@ -135,6 +145,7 @@ pub mod personas;
 pub mod project_actions;
 pub mod prompt_attachments;
 pub mod prompt_queue;
+pub mod quota_resume;
 pub mod retention;
 pub mod review;
 pub mod room_events;
@@ -735,6 +746,14 @@ const MIGRATIONS: &[MigrationStep] = &[
         version: 10,
         name: "0010_room_events",
         sql: include_str!("../../migrations/0010_room_events.sql"),
+        min_app_version: "0.2.0",
+    },
+    // Additive: a new table. Its turns use the operation and chat kind `quota_resume`, which only
+    // 0.2.0 and newer can read, and step 10 already asks for that.
+    MigrationStep {
+        version: 11,
+        name: "0011_quota_resumes",
+        sql: include_str!("../../migrations/0011_quota_resumes.sql"),
         min_app_version: "0.2.0",
     },
 ];
@@ -2099,15 +2118,34 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("guild.sqlite");
         {
-            // Seed a clean v1 database, then mutate it backward to mimic a pre-0.1.0 dev database
-            // (legacy columns, `claude_rewind_resume`, `agy_executable`, missing `schema_migrations` / `custom_personas`).
-            let store = SqliteStore::open(&db, false).await.unwrap();
+            // Seed directly from the frozen v1 schema (`MIGRATIONS[..1]`) so later migrations
+            // (v2..vN) never exist prematurely, then mutate only the pre-0.1.0 v1 dev artifacts
+            // (`claude_rewind_resume`, `agy_executable`, legacy columns, missing `schema_migrations`
+            // / `custom_personas`, and `PRAGMA user_version = 0`).
+            let pool = open_raw_sqlite_pool(&db).await;
+            prepare_schema(&pool, Some(&db), &MIGRATIONS[..1], "0.1.0")
+                .await
+                .unwrap();
             let now = Utc::now().to_rfc3339();
             let now_ms = Utc::now().timestamp_millis();
-            store.seed_starter_campus_if_empty().await.unwrap();
             sqlx::raw_sql(
-                "INSERT INTO messages (id, seat_id, turn_id, seq, daemon_epoch, role, content_md, created_at, created_at_ms)
+                "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, created_at, created_at_ms)
+                   VALUES ('proj-starter-guild', 'Starter Guild', '#3366ff', '*', 'guild_swarm', '2026-01-01T00:00:00Z', 1);
+                 INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug)
+                   VALUES ('seat-claude-lead', 'proj-starter-guild', 'preset-claude', 'Claude', 'claude_code', 'claude', '');
+                 INSERT INTO messages (id, seat_id, turn_id, seq, daemon_epoch, role, content_md, created_at, created_at_ms)
                    VALUES ('msg-1', 'seat-claude-lead', 'turn-1', 1, 1, 'assistant', 'preserved reply', '2026-01-01T00:00:00Z', 1);
+                 INSERT INTO whiteboard_artifacts (
+                     artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind,
+                     source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id,
+                     created_at, created_at_ms
+                 ) VALUES (
+                     'art-1', 'proj-starter-guild', 'Design',
+                     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                     4, 'text/plain', 'repository',
+                     'main', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'README.md',
+                     'seat-claude-lead', '2026-01-01T00:00:00Z', 1
+                 );
                  DROP TABLE custom_personas;
                  DROP TABLE schema_migrations;
                  DROP TABLE seat_rewind_resume;
@@ -2125,40 +2163,9 @@ mod tests {
                  ALTER TABLE tool_calls ADD COLUMN parent_tool_use_id TEXT;
                  DROP TRIGGER IF EXISTS trg_whiteboard_artifacts_immutable;
                  ALTER TABLE whiteboard_artifacts ADD COLUMN blob_path TEXT NOT NULL DEFAULT '';
-                 ALTER TABLE seat_instances DROP COLUMN avatar_family;
-                 ALTER TABLE seat_instances DROP COLUMN auto_wake_config_json;
-                 ALTER TABLE agent_delivery_seats DROP COLUMN last_cron_occurrence_ms;
-                 DROP TABLE agent_mailbox_items;
-                 DROP INDEX idx_whiteboard_posts_notice;
-                 DROP INDEX idx_whiteboard_posts_notice_source;
-                 ALTER TABLE whiteboard_posts DROP COLUMN notice_json;
-                 ALTER TABLE whiteboard_posts DROP COLUMN notice_kind;
-                 ALTER TABLE whiteboard_posts DROP COLUMN from_user;
-                 ALTER TABLE agent_inbox DROP COLUMN from_user;
-                 DROP TRIGGER trg_seat_instances_return_purse;
-                 DROP TABLE coin_accounts;
-                 DROP TABLE coin_entries;
-                 DROP TABLE coin_mint_tray;
-                 DROP TABLE furniture_ownership;
-                 DROP TABLE treats;
-                 DROP TABLE arcade_scores;
-                 CREATE TABLE reward_events (
-                     reward_id TEXT PRIMARY KEY NOT NULL,
-                     harness TEXT NOT NULL,
-                     model_slug TEXT NOT NULL,
-                     canonical_model_family TEXT NOT NULL,
-                     seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
-                     amount INTEGER NOT NULL,
-                     snack_type TEXT NOT NULL,
-                     rating INTEGER,
-                     note TEXT,
-                     created_at TEXT NOT NULL,
-                     created_at_ms INTEGER NOT NULL
-                 );
-                 DELETE FROM daemon_meta WHERE key = 'acp_executable';
-                 UPDATE daemon_meta SET value = '1' WHERE key = 'schema_version';",
+                 DELETE FROM daemon_meta WHERE key IN ('acp_executable', 'min_app_version');",
             )
-            .execute(store.pool())
+            .execute(&pool)
             .await
             .unwrap();
             sqlx::query(
@@ -2166,18 +2173,23 @@ mod tests {
             )
             .bind(&now)
             .bind(now_ms)
-            .execute(store.pool())
+            .execute(&pool)
             .await
             .unwrap();
             sqlx::raw_sql("PRAGMA user_version = 0;")
-                .execute(store.pool())
+                .execute(&pool)
                 .await
                 .unwrap();
-            store.close().await;
+            pool.close().await;
         }
 
-        // Reopen: lightweight self-check must seamlessly migrate every legacy artifact losslessly.
+        // Reopen: v1 reconciliation + all sequential migrations must upgrade losslessly to SCHEMA_VERSION.
         let store = SqliteStore::open(&db, false).await.unwrap();
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check;")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
         let user_version: i64 = sqlx::query_scalar("PRAGMA user_version;")
             .fetch_one(store.pool())
             .await
@@ -2213,11 +2225,30 @@ mod tests {
                 .unwrap();
         assert!(legacy_agy.is_none());
 
-        let mig_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 1")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(mig_count, 1);
+        assert!(
+            !column_exists(store.pool(), "whiteboard_artifacts", "blob_path")
+                .await
+                .unwrap()
+        );
+        assert!(
+            trigger_sql(store.pool(), "trg_whiteboard_artifacts_immutable")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let recorded: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version ASC")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(recorded, (1..=i64::from(SCHEMA_VERSION)).collect::<Vec<_>>());
+        let v1_name: String =
+            sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version = 1")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(v1_name, V1_RECONCILED_MIGRATION_NAME);
 
         store.close().await;
         let _ = std::fs::remove_dir_all(&dir);

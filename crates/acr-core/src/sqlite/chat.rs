@@ -150,6 +150,8 @@ pub enum ChatContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_key: Option<crate::auto_wake::BuiltinWakePrompt>,
     },
+    /// Starts a turn that continues the work a usage limit stopped.
+    QuotaResume {},
     /// Persisted inter-agent or Guild Master peer exchange card shown in both sender ("to")
     /// and recipient ("from") seat timelines across reloads and remote Companion sessions.
     AgentExchange {
@@ -159,6 +161,10 @@ pub enum ChatContent {
         peer_label: String,
         mode: String,
         text: String,
+        /// The Whiteboard post this came from. A post to several agents has one card per recipient,
+        /// each with its own delivery and visibility, and this shows that they belong together.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_id: Option<String>,
     },
 }
 
@@ -350,6 +356,9 @@ pub(super) async fn write_chat_entry_with_session(
             let body = serde_json::to_string(&entry.content)?;
             write_message(conn, epoch, seq, entry, "scheduled_wake", &body).await?;
         }
+        ChatContent::QuotaResume {} => {
+            write_message(conn, epoch, seq, entry, "quota_resume", "").await?;
+        }
         ChatContent::AgentExchange { .. } => {
             let body = serde_json::to_string(&entry.content)?;
             write_message(conn, epoch, seq, entry, "agent_exchange", &body).await?;
@@ -533,7 +542,8 @@ async fn write_message(
 static CHAT_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let attachments = super::prompt_attachments::ATTACHMENTS_JSON_SQL;
     format!("SELECT c.*, CASE WHEN m.role = 'user' THEN {attachments} ELSE '[]' END AS attachments, m.role, m.content_md, t.tool_name, t.status AS tool_status, t.input_json, t.output_summary,
-            o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.kind AS operation_kind, o.error_code, o.client_request_id, o.terminal_at, o.rewound_at
+            o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.kind AS operation_kind, o.error_code, o.client_request_id, o.terminal_at, o.rewound_at,
+            CASE WHEN m.role = 'agent_exchange' THEN (SELECT i.post_id FROM agent_inbox i WHERE i.id = substr(c.turn_id, length('xchg:') + 1)) END AS inbox_post_id
      FROM chat_entries c
      LEFT JOIN messages m ON m.id = c.id
      LEFT JOIN tool_calls t ON t.tool_call_id = c.id
@@ -631,11 +641,20 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 .filter(|content| matches!(content, ChatContent::ScheduledWake { .. }))
                 .ok_or_else(|| CoreError::Storage("invalid scheduled wake chat entry".into()))?
         }
+        Some("quota_resume") => ChatContent::QuotaResume {},
         Some("agent_exchange") => {
-            serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
-                .ok()
-                .filter(|content| matches!(content, ChatContent::AgentExchange { .. }))
-                .ok_or_else(|| CoreError::Storage("invalid agent exchange chat entry".into()))?
+            let mut content =
+                serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
+                    .ok()
+                    .filter(|content| matches!(content, ChatContent::AgentExchange { .. }))
+                    .ok_or_else(|| CoreError::Storage("invalid agent exchange chat entry".into()))?;
+            // Cards from before the post ID was stored still have it on their inbox message.
+            if let ChatContent::AgentExchange { post_id, .. } = &mut content {
+                if post_id.is_none() {
+                    *post_id = row.try_get("inbox_post_id").map_err(storage)?;
+                }
+            }
+            content
         }
         None => {
             let meta: ChatEntryMetadata = row
@@ -1118,6 +1137,7 @@ impl SqliteStore {
                 ChatContent::Activity { .. }
                 | ChatContent::Status { .. }
                 | ChatContent::ScheduledWake { .. }
+                | ChatContent::QuotaResume {}
                 | ChatContent::AgentExchange { .. } => continue,
                 ChatContent::Diff { summary } => TranscriptItem::FileChange {
                     path: None,

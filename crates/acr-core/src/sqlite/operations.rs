@@ -52,6 +52,19 @@ macro_rules! deliverable_scheduled_wake {
     };
 }
 
+macro_rules! deliverable_quota_resume {
+    () => {
+        concat!(
+            "EXISTS (SELECT 1 FROM causal_roots c
+                  JOIN seat_instances s ON s.seat_id = operations.seat_id
+                  JOIN projects p ON p.id = s.project_id
+                  WHERE c.root_id = operations.root_causal_id AND ",
+            quota_resume_allowed_sql!(),
+            ")"
+        )
+    };
+}
+
 // Model the claim's preliminary cleanup for the read-only caller. The claim still performs
 // the cleanup in its write transaction before selecting the next operation.
 macro_rules! ready_queued_operations {
@@ -68,6 +81,9 @@ macro_rules! ready_queued_operations {
                   AND (kind != 'scheduled_wake' OR (daemon_epoch = ?2 AND ",
             deliverable_scheduled_wake!(),
             "))
+                  AND (kind != 'quota_resume' OR ",
+            deliverable_quota_resume!(),
+            ")
              ), ready_queued_operations AS (
                 SELECT o.op_id, o.queue_priority, o.kind, o.created_at_ms, o.queue_rowid
                 FROM queued_after_cleanup o
@@ -81,7 +97,8 @@ macro_rules! ready_queued_operations {
                         AND (live.state IN ('dispatching', 'accepted', 'cancelling')
                              OR (live.state = 'indeterminate' AND live.process_ended = 0))
                   ) < p.max_concurrent_turns)
-                  AND (o.kind != 'user_prompt' OR o.seat_id NOT IN (SELECT value FROM json_each(?1)))
+                  AND (o.kind NOT IN ('user_prompt', 'agent_wake', 'scheduled_wake', 'quota_resume')
+                       OR o.seat_id NOT IN (SELECT value FROM json_each(?1)))
                   AND NOT EXISTS (SELECT 1 FROM queued_after_cleanup steer
                                   WHERE steer.seat_id = o.seat_id AND steer.queue_claimed_epoch IS NOT NULL)
                   AND (o.kind NOT IN ('agent_wake', 'scheduled_wake') OR EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id AND p.agent_wakes = 1))
@@ -739,6 +756,17 @@ impl SqliteStore {
         .await
         .map_err(|error| CoreError::Storage(error.to_string()))?;
 
+        sqlx::query(concat!(
+            "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
+             WHERE state = 'queued' AND kind = 'quota_resume' AND NOT ",
+            deliverable_quota_resume!(),
+        ))
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| CoreError::Storage(error.to_string()))?;
+
         let candidate = sqlx::query_scalar::<_, String>(ready_queued_operations!(
             "SELECT op_id FROM ready_queued_operations
              ORDER BY
@@ -825,6 +853,13 @@ impl SqliteStore {
             },
         };
         let op_record = row_to_operation(op_row)?;
+        // Another turn of the agent takes over from the one that waits to continue.
+        if op_record.target_thread == ThreadScope::Lead
+            && op_record.kind != OperationKind::SlashCommand
+        {
+            super::quota_resume::drop_quota_resume_tx(&mut tx, &op_record.seat_id, Some(&op_id))
+                .await?;
+        }
         super::chat::reposition_user_chat_entry_tx(&mut tx, &op_id, Utc::now()).await?;
 
         tx.commit()

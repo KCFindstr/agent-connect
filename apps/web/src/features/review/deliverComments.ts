@@ -86,9 +86,7 @@ export function deliverReviewToRecipient(
   const { target, title, projectId } = recipient;
   const source = options.artifactRef?.projectId ?? options.sourceProjectId;
   if (source != null && source !== projectId) return null;
-  // The phone has one message box per conversation, with a draft of its own.
-  const pocket = useUiStore.getState().pocketHosted;
-  const draft = draftKey(pocket ? "quick" : "panel", target);
+  const draft = draftKey("panel", target);
   const refs = new Map<string, ArtifactDraftRef>();
   for (const { artifactId, title } of regions) refs.set(artifactId, { artifactId, title });
   for (const comment of comments) {
@@ -122,7 +120,7 @@ export function deliverReviewToRecipient(
   clearViewerReview(reviewKey);
 
   const ui = useUiStore.getState();
-  if (pocket) {
+  if (ui.pocketHosted) {
     goToPocketTab("chat", pocketTargetFor(target));
   } else if (target.kind === "project_talk") {
     if (ui.workbenchHosted) ui.openWorkbenchTab({ kind: "project_talk", projectId, title }, { preview: false });

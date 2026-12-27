@@ -1,29 +1,103 @@
+use super::quota::UsageLimit;
 use super::*;
-use acr_core::domain::{AutonomyMode, SeatLifecycleState};
-use acr_core::harness_health::{HarnessAuth, HarnessHealth, HarnessInstallState};
+use acr_core::domain::{AutonomyMode, ProjectPod, SeatLifecycleState};
 use acr_core::inbox::{quote_inbox, ChainWaitReason};
 use acr_core::sqlite::inbox::{DeliveryWindow, InboxSeat, WakeAdmission};
 
-#[derive(Default)]
-pub(super) struct InboxReadiness {
-    ready: Option<bool>,
-    pub(super) checking: bool,
-    failures: u32,
-    pub(super) next_probe: Option<chrono::DateTime<Utc>>,
-}
-
 pub(super) struct InboxLaunchRetry {
-    retry_at: chrono::DateTime<Utc>,
+    pub(super) retry_at: chrono::DateTime<Utc>,
     consecutive_failures: u32,
 }
 
-impl InboxReadiness {
-    pub(super) fn turn_succeeded(&mut self) {
-        self.ready = Some(true);
+/// What keeps a message to a seat waiting, for the receipt its sender gets.
+pub(crate) struct PeerMessageWait {
+    /// `None` when nothing known holds the message back.
+    pub(crate) reason: Option<ChainWaitReason>,
+    pub(crate) detail: Option<&'static str>,
+    pub(crate) usage_limit: Option<UsageLimit>,
+}
+
+/// What holds back a message to this seat, apart from its CLI and the pace of wakes. A message
+/// held as `NextTurn` never wakes the seat, and the second value says why.
+fn inbox_hold(
+    seat: &SeatInstance,
+    project: &ProjectPod,
+    busy: bool,
+) -> Option<(ChainWaitReason, Option<&'static str>)> {
+    use ChainWaitReason::*;
+
+    let untrusted = project
+        .repo_path
+        .as_deref()
+        .is_some_and(|path| !path.is_empty())
+        && !project
+            .repo_trust_hash
+            .as_deref()
+            .is_some_and(acr_core::management::is_workspace_review_hash);
+    if seat.lifecycle_state == SeatLifecycleState::Retired {
+        Some((NextTurn, Some("retired")))
+    } else if seat.autonomy_mode == AutonomyMode::Silent {
+        Some((NextTurn, Some("silent")))
+    } else if project.orphaned_at.is_some() {
+        Some((NextTurn, Some("project_orphaned")))
+    } else if untrusted {
+        Some((NextTurn, Some("project_untrusted")))
+    } else if busy {
+        Some((Busy, None))
+    } else if seat.user_paused {
+        Some((Stopped, None))
+    } else if seat.user_asleep {
+        Some((Asleep, None))
+    } else if !project.agent_wakes {
+        Some((WakesOff, None))
+    } else {
+        None
     }
 }
 
 impl RuntimeManager {
+    /// What keeps a message that was just stored for this seat waiting, as far as the app already
+    /// knows. It neither probes the CLI nor delivers anything.
+    pub(crate) async fn peer_message_wait(
+        &self,
+        seat: &SeatInstance,
+    ) -> CoreResult<PeerMessageWait> {
+        let project = self.store.get_project(&seat.project_id).await?;
+        let busy = self
+            .store
+            .inbox_seats()
+            .await?
+            .iter()
+            .any(|waiting| waiting.seat_id == seat.seat_id && waiting.busy);
+        let usage_limit = self.usage_limit(&seat.seat_id).await;
+        let (reason, detail) = match inbox_hold(seat, &project, busy) {
+            // Prompts that wait for the limit themselves also make a seat busy.
+            Some((ChainWaitReason::Busy, _))
+                if usage_limit.is_some() && !self.has_active_operation(&seat.seat_id).await =>
+            {
+                (Some(ChainWaitReason::CliLimit), None)
+            }
+            Some((reason, detail)) => (Some(reason), detail),
+            None => {
+                let auth = self.seat_auth_state(&seat.seat_id).await;
+                let wait = self.known_cli_wait(seat, &auth, Utc::now()).await;
+                (wait.map(|(reason, _)| reason), None)
+            }
+        };
+        Ok(PeerMessageWait {
+            reason,
+            detail,
+            usage_limit,
+        })
+    }
+
+    async fn has_active_operation(&self, seat_id: &str) -> bool {
+        let seats = self.seats.read().await;
+        seats
+            .get(seat_id)
+            .is_some_and(|runtime| runtime.active_operation.is_some())
+    }
+
     pub(super) async fn sweep_inbox(self: &Arc<Self>) -> CoreResult<Option<i64>> {
         let seats = self.store.inbox_seats().await?;
         let now = Utc::now();
@@ -44,10 +118,11 @@ impl RuntimeManager {
             }
         }
         crate::chains::broadcast_inbox(
+            &self.store,
             &self.events_tx,
-            self.store.daemon_epoch(),
             &self.store.inbox_updates().await?,
-        );
+        )
+        .await;
         for chain in self.store.chain_updates(now).await? {
             let _ = self.events_tx.send(DaemonEvent::CausalChainUpdated {
                 daemon_epoch: self.store.daemon_epoch(),
@@ -83,29 +158,9 @@ impl RuntimeManager {
         };
         let now = window.now.timestamp_millis();
         let wake_at = window.ready_at(candidate.oldest_ms, None);
-        let next_turn = if seat.lifecycle_state == SeatLifecycleState::Retired {
-            Some("retired")
-        } else if seat.autonomy_mode == AutonomyMode::Silent {
-            Some("silent")
-        } else if project.orphaned_at.is_some() {
-            Some("project_orphaned")
-        } else if project
-            .repo_path
-            .as_deref()
-            .is_some_and(|path| !path.is_empty())
-            && !project
-                .repo_trust_hash
-                .as_deref()
-                .is_some_and(acr_core::management::is_workspace_review_hash)
-        {
-            Some("project_untrusted")
-        } else {
-            None
-        };
         let driver = self.drivers.read().await.get(seat.harness);
-        let (reason, next, detail) = if let Some(detail) = next_turn {
-            (NextTurn, None, Some(detail))
-        } else if candidate.busy {
+        let hold = inbox_hold(&seat, &project, candidate.busy);
+        let (reason, next, detail) = if let Some((Busy, _)) = hold {
             let mut reason = (Busy, None, None);
             if let (Some(oldest), Some(driver)) = (candidate.steer_oldest_ms, &driver) {
                 if driver.manifest().capabilities.supports_turn_steer {
@@ -118,15 +173,11 @@ impl RuntimeManager {
                 }
             }
             reason
-        } else if seat.user_paused {
-            (Stopped, None, None)
-        } else if seat.user_asleep {
-            (Asleep, None, None)
-        } else if !project.agent_wakes {
-            (WakesOff, None, None)
+        } else if let Some((reason, detail)) = hold {
+            (reason, None, detail)
         } else if wake_at > now {
             (Debounce, Some(wake_at), None)
-        } else if let Some((reason, next)) = self.inbox_cli_wait(&seat, driver, window.now).await {
+        } else if let Some((reason, next)) = self.cli_wait(&seat, driver, window.now).await {
             (reason, next, None)
         } else {
             match self.store.enqueue_inbox_wake(&seat.seat_id, window).await? {
@@ -224,93 +275,10 @@ impl RuntimeManager {
         Ok(())
     }
 
-    pub(super) async fn inbox_cli_wait(
-        self: &Arc<Self>,
-        seat: &SeatInstance,
-        driver: Option<Arc<dyn AgentDriver>>,
-        now: chrono::DateTime<Utc>,
-    ) -> Option<(ChainWaitReason, Option<i64>)> {
-        let Some(driver) = driver else {
-            return Some((ChainWaitReason::CliNotReady, None));
-        };
-        let auth = self.seat_auth_state(&seat.seat_id).await;
-        let limit = match &auth {
-            AuthState::RateLimited { bucket, reset_at }
-            | AuthState::QuotaExhausted { bucket, reset_at } => {
-                if bucket.starts_with("model/") {
-                    let health = self.provider_smart_health.read().await;
-                    let model = health
-                        .get(&seat.harness)
-                        .and_then(|health| health.quota_model(&seat.model_slug))
-                        .or_else(|| {
-                            (!seat.model_slug.is_empty()).then_some(seat.model_slug.as_str())
-                        });
-                    if model.is_some()
-                        && !acr_core::harness_health::quota_bucket_applies(bucket, model)
-                    {
-                        return None;
-                    }
-                }
-                if reset_at.is_some_and(|at| at <= now) {
-                    return None;
-                }
-                if let Some(at) = reset_at {
-                    return Some((ChainWaitReason::CliLimit, Some(at.timestamp_millis())));
-                }
-                true
-            }
-            _ => false,
-        };
-        if let Some(retry) = self.inbox_launch_retry.lock().await.get(&seat.seat_id) {
-            if retry.retry_at > now {
-                return Some((
-                    ChainWaitReason::CliNotReady,
-                    Some(retry.retry_at.timestamp_millis()),
-                ));
-            }
-        }
-        let mut states = self.inbox_readiness.lock().await;
-        let probe = states.entry(seat.harness).or_default();
-        if !limit
-            && !matches!(auth, AuthState::Expired { .. })
-            && probe.ready.unwrap_or(auth == AuthState::Ok)
-        {
-            return None;
-        }
-        if !probe.checking && probe.next_probe.is_none_or(|at| at <= now) {
-            probe.checking = true;
-            let manager = Arc::downgrade(self);
-            tokio::spawn(async move {
-                let health = driver.probe_health().await;
-                if let Some(manager) = manager.upgrade() {
-                    manager.update_inbox_readiness(&health).await;
-                }
-            });
-        }
-        Some((
-            if limit {
-                ChainWaitReason::CliLimit
-            } else {
-                ChainWaitReason::CliNotReady
-            },
-            probe
-                .next_probe
-                .filter(|at| *at > now)
-                .map(|at| at.timestamp_millis()),
-        ))
-    }
-
-    pub(super) async fn is_inbox_probe_pending(&self, harness: HarnessKind) -> bool {
-        let states = self.inbox_readiness.lock().await;
-        states
-            .get(&harness)
-            .is_some_and(|probe| probe.checking && probe.ready.is_none())
-    }
-
     pub(super) async fn back_off_wake_launch(&self, op: &OperationRecord) {
         if !matches!(
             op.kind,
-            OperationKind::AgentWake | OperationKind::ScheduledWake
+            OperationKind::AgentWake | OperationKind::ScheduledWake | OperationKind::QuotaResume
         ) {
             return;
         }
@@ -325,45 +293,6 @@ impl RuntimeManager {
         retry.consecutive_failures = retry.consecutive_failures.saturating_add(1);
         retry.retry_at =
             now + Duration::seconds((5_i64 << retry.consecutive_failures.min(6)).min(240));
-    }
-
-    pub async fn update_inbox_readiness(&self, health: &HarnessHealth) {
-        self.provider_smart_health
-            .write()
-            .await
-            .insert(health.harness, health.clone());
-        let now = Utc::now();
-        let ready = matches!(
-            health.state,
-            HarnessInstallState::Ready
-                | HarnessInstallState::UntestedVersion
-                | HarnessInstallState::Outdated
-        ) && health.auth != HarnessAuth::SignedOut;
-        {
-            let mut states = self.inbox_readiness.lock().await;
-            let probe = states.entry(health.harness).or_default();
-            probe.ready = Some(ready);
-            probe.checking = false;
-            probe.failures = if ready {
-                0
-            } else {
-                probe.failures.saturating_add(1)
-            };
-            probe.next_probe =
-                Some(now + chrono::Duration::seconds((15_i64 << probe.failures.min(4)).min(240)));
-        }
-        let seats = self.store.list_seats().await.unwrap_or_default();
-        for seat in seats.iter().filter(|seat| seat.harness == health.harness) {
-            let current = self.seat_auth_state(&seat.seat_id).await;
-            if let Some(next) = crate::harness_health::auth_after_probe(
-                &current,
-                health,
-                health.quota_model(&seat.model_slug),
-            ) {
-                self.reflect_auth_state(&seat.seat_id, &next).await;
-            }
-        }
-        self.notify_dispatch();
     }
 
     pub(super) async fn note_agent_wake_started(&self, seat: &SeatInstance, op: &OperationRecord) {

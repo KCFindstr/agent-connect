@@ -11,7 +11,7 @@ use acr_core::activity::ActivityKind;
 use acr_core::commands::{CommandCatalog, PromptInputEnvelope};
 use acr_core::domain::{HarnessKind, SeatInstance, SubagentSummary};
 use acr_core::error::{CoreError, CoreRejection, CoreResult, RejectionCode};
-use acr_core::ids::SeatId;
+use acr_core::ids::{OperationId, SeatId};
 use acr_core::policy::{ApprovalDecisionRequest, Principal};
 use acr_core::prompt_templates::{
     render_crash_recovery_notice, render_project_talk_prompt, render_subagent_steer_relay,
@@ -19,14 +19,15 @@ use acr_core::prompt_templates::{
 };
 use acr_core::runtime::{
     ApprovalChoice, ApprovalDecisionState, ApprovalDeliveryState, ApprovalRecord,
-    ApprovalRiskClass, ApprovalState, AuthState, DerivedAnimationState, OperationKind,
-    OperationRecord, OperationState, PendingRequestPayload, PendingRequestResolution,
-    SeatRuntimeSnapshot, SessionBindingState, SessionFence, ThreadScope, TransportState,
-    VendorResolutionState, WorkspaceWriterLease,
+    ApprovalRiskClass, ApprovalState, AuthState, DerivedAnimationState, ExpectedTurn,
+    OperationKind, OperationRecord, OperationState, PendingRequestPayload,
+    PendingRequestResolution, SeatRuntimeSnapshot, SessionBindingState, SessionFence, ThreadScope,
+    TransportState, VendorResolutionState, WorkspaceWriterLease,
 };
 use acr_core::sqlite::operations::PersistedDispatchIntent;
 use acr_core::sqlite::{OsReapMechanism, SqliteStore, VerifiedProcessTreeDeath};
 use acr_core::store::HealthProblem;
+use acr_drivers::lifecycle::{thread_scope_matches, ManagedTurn};
 use acr_drivers::protocol::{
     DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, EventOrigin, FencedDriverEvent,
     ResumeBinding, SubagentEvent, TurnOutcome,
@@ -49,10 +50,15 @@ mod btw;
 mod forks;
 mod inbox;
 mod pinned;
+mod quota;
+mod session_events;
 
 struct LiveSessionHandle {
     session: Arc<dyn DriverSession>,
     fence: SessionFence,
+    /// The operation whose turn runs here. `None` between prompts, when only the CLI itself can
+    /// start a turn.
+    operation_id: Option<OperationId>,
     canonical_cwd: String,
     trust_profile: acr_core::domain::TrustProfile,
     active_turn_id: Arc<RwLock<Option<String>>>,
@@ -97,7 +103,7 @@ fn activity_turn_detail(summary: Option<&str>) -> Option<String> {
 struct InterruptResult {
     target: ThreadScope,
     seat_id: SeatId,
-    expected_turn_id: Option<String>,
+    expected: ExpectedTurn,
     attempted_turn_id: Option<String>,
     result: Result<bool, CoreRejection>,
 }
@@ -124,7 +130,7 @@ pub struct RuntimeManager {
     account_auth: RwLock<HashMap<(String, String), AuthState>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     dispatch_notify: Arc<Notify>,
-    inbox_readiness: Mutex<HashMap<HarnessKind, inbox::InboxReadiness>>,
+    cli_readiness: Mutex<HashMap<HarnessKind, quota::CliReadiness>>,
     provider_smart_health: RwLock<HashMap<HarnessKind, acr_core::harness_health::HarnessHealth>>,
     seat_smart_availability:
         RwLock<HashMap<SeatId, (String, acr_core::approval_modes::SmartApproval)>>,
@@ -212,19 +218,6 @@ fn canonical_probe_quota_bucket(
     }
 }
 
-fn quota_holds_at(state: &AuthState, now: chrono::DateTime<Utc>) -> bool {
-    match state {
-        AuthState::RateLimited { reset_at, .. } | AuthState::QuotaExhausted { reset_at, .. } => {
-            reset_at.is_none_or(|at| at > now)
-        }
-        _ => false,
-    }
-}
-
-fn quota_holds(state: &AuthState) -> bool {
-    quota_holds_at(state, Utc::now())
-}
-
 impl RuntimeManager {
     pub fn new(
         store: SqliteStore,
@@ -245,7 +238,7 @@ impl RuntimeManager {
             account_auth: RwLock::new(HashMap::new()),
             events_tx,
             dispatch_notify: Arc::new(Notify::new()),
-            inbox_readiness: Mutex::new(HashMap::new()),
+            cli_readiness: Mutex::new(HashMap::new()),
             provider_smart_health: RwLock::new(HashMap::new()),
             seat_smart_availability: RwLock::new(HashMap::new()),
             inbox_launch_retry: Mutex::new(HashMap::new()),
@@ -976,6 +969,7 @@ impl RuntimeManager {
         let stay_awake = self
             .is_stay_awake_active(&seat.seat_id, seat.user_paused, seat.user_asleep, now)
             .await;
+        let quota_resume = self.seat_quota_resume(&seat.seat_id).await;
         let mut seats = self.seats.write().await;
         let snapshot = seats
             .entry(seat.seat_id.clone())
@@ -1011,8 +1005,10 @@ impl RuntimeManager {
                 updated_at: now,
                 workspace: None,
                 next_scheduled_wake_at: None,
+                quota_resume: None,
             });
         snapshot.user_paused = seat.user_paused;
+        snapshot.quota_resume = quota_resume;
         snapshot.derived_animation = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
             snapshot.transport,
             snapshot.active_operation.as_ref(),
@@ -1285,6 +1281,8 @@ impl RuntimeManager {
         let _guard = lock.lock_owned().await;
         self.retirement_signals.lock().await.remove(seat_id);
         let _policy_guard = self.lock_project_policy(&existing.project_id).await;
+        // A queue refresh that read the agent before this must not bring its snapshot back after it.
+        let _publication = self.queue_publication.lock().await;
         let (seat, promoted) = self.store.finish_managed_seat_retirement(seat_id).await?;
         self.cancel_btws_for_seat(seat_id).await;
         drop(_policy_guard);
@@ -1293,6 +1291,7 @@ impl RuntimeManager {
         if let Some(promoted) = promoted {
             self.reflect_managed_seat(&promoted).await;
         }
+        drop(_publication);
         self.refresh_peer_read_access().await;
         Ok(seat)
     }
@@ -1342,16 +1341,17 @@ impl RuntimeManager {
     }
 
     /// Sends a fenced `InterruptTurn` signal to a seat's currently active live session, verifying
-    /// `expected_turn_id` and deduplicating `client_request_id` retries so delayed retries can
+    /// the `expected` turn and deduplicating `client_request_id` retries so delayed retries can
     /// never cancel a newer turn (FE-P0-07).
     pub async fn interrupt_seat_turn(
         &self,
         principal: &acr_core::policy::Principal,
         seat_id: &SeatId,
         target_thread: acr_core::runtime::ThreadScope,
-        expected_turn_id: Option<String>,
+        expected: impl Into<ExpectedTurn>,
         client_request_id: Option<String>,
     ) -> CoreResult<bool> {
+        let expected = expected.into();
         let dedup_key = client_request_id
             .as_deref()
             .map(str::trim)
@@ -1363,7 +1363,7 @@ impl RuntimeManager {
                     principal,
                     seat_id,
                     target_thread,
-                    expected_turn_id,
+                    expected,
                     None,
                     &mut None,
                 )
@@ -1387,17 +1387,17 @@ impl RuntimeManager {
         };
         let _req_guard = gate.lock().await;
         let mut attempted_turn_id = None;
-        let mut target_turn_id = expected_turn_id.clone();
+        let mut target = expected.clone();
         {
             let cache = self.recent_interrupts.lock().await;
             if let Some(previous) = cache.get(&cache_key).and_then(|entry| entry.last.as_ref()) {
                 if &previous.seat_id != seat_id
                     || previous.target != target_thread
-                    || previous.expected_turn_id != expected_turn_id
+                    || previous.expected != expected
                 {
                     return Err(CoreError::rejected(
                         RejectionCode::IdempotencyConflict,
-                        "interrupt clientRequestId already used for a different seat or expectedTurnId",
+                        "interrupt clientRequestId already used for a different seat or turn",
                     ));
                 }
                 if previous.attempted_turn_id.is_none() || previous.result.is_ok() {
@@ -1407,7 +1407,7 @@ impl RuntimeManager {
                         .map_err(|err| CoreError::rejected(err.code, err.message));
                 }
                 attempted_turn_id.clone_from(&previous.attempted_turn_id);
-                target_turn_id.clone_from(&attempted_turn_id);
+                target.turn_id.clone_from(&attempted_turn_id);
             }
         }
         let result = self
@@ -1415,7 +1415,7 @@ impl RuntimeManager {
                 principal,
                 seat_id,
                 target_thread.clone(),
-                target_turn_id,
+                target,
                 Some(key.clone()),
                 &mut attempted_turn_id,
             )
@@ -1434,7 +1434,7 @@ impl RuntimeManager {
             entry.last = Some(InterruptResult {
                 target: target_thread,
                 seat_id: seat_id.clone(),
-                expected_turn_id,
+                expected,
                 attempted_turn_id,
                 result: result
                     .as_ref()
@@ -1445,37 +1445,91 @@ impl RuntimeManager {
         result
     }
 
+    /// Leaves a stop for the dispatcher if the request names a prompt that is still on its way to
+    /// its turn. The caller holds the lock that the dispatcher needs before its next check, so the
+    /// stop cannot land behind that check.
+    async fn record_early_stop(
+        &self,
+        principal: &acr_core::policy::Principal,
+        seat_id: &SeatId,
+        expected: &ExpectedTurn,
+        request_id: &str,
+    ) -> CoreResult<bool> {
+        let (Some(op_id), None) = (&expected.operation_id, &expected.turn_id) else {
+            return Ok(false);
+        };
+        self.store
+            .request_dispatching_stop(principal, seat_id, op_id, request_id)
+            .await
+    }
+
+    /// Answers a stop request with nothing left to stop. An expected turn that is over is a
+    /// conflict. A prompt that is just ending, or no expectation, is `false`.
+    async fn nothing_to_interrupt(
+        &self,
+        seat_id: &SeatId,
+        expected: &ExpectedTurn,
+    ) -> CoreResult<bool> {
+        let open = match &expected.operation_id {
+            _ if expected.turn_id.is_some() => false,
+            None => true,
+            Some(op_id) => match self.store.get_operation(op_id).await {
+                Ok(op) => &op.seat_id == seat_id && !op.state.is_terminal(),
+                Err(CoreError::NotFound(_)) => false,
+                Err(error) => return Err(error),
+            },
+        };
+        if open {
+            return Ok(false);
+        }
+        Err(CoreError::rejected(
+            RejectionCode::Conflict,
+            "the expected turn is no longer active on this seat",
+        ))
+    }
+
     async fn interrupt_once(
         &self,
         principal: &acr_core::policy::Principal,
         seat_id: &SeatId,
         target_thread: ThreadScope,
-        expected_turn_id: Option<String>,
+        expected: ExpectedTurn,
         client_request_id: Option<String>,
         attempted_turn_id: &mut Option<String>,
     ) -> CoreResult<bool> {
-        let maybe_live = {
+        let correlation_id =
+            client_request_id.unwrap_or_else(|| format!("int-{}", Uuid::new_v4().simple()));
+        let for_child = matches!(target_thread, ThreadScope::Child { .. });
+        let (maybe_live, stopped_early) = {
             let guard = self.live_sessions.read().await;
-            guard.get(seat_id).map(|h| {
+            let live = guard.get(seat_id);
+            // The prompt has no session yet, or a wake still holds it. Under this lock the prompt
+            // cannot register one, and the dispatcher looks for a stop after it does.
+            let stopped_early = !for_child
+                && live.and_then(|h| h.operation_id.as_ref()) != expected.operation_id.as_ref()
+                && self
+                    .record_early_stop(principal, seat_id, &expected, &correlation_id)
+                    .await?;
+            let live = live.map(|h| {
                 (
                     Arc::clone(&h.session),
                     h.fence.clone(),
+                    h.operation_id.clone(),
                     Arc::clone(&h.active_turn_id),
                 )
-            })
+            });
+            (live, stopped_early)
         };
-        let Some((session, fence, active_turn_lock)) = maybe_live else {
-            if expected_turn_id.is_some() {
-                return Err(CoreError::rejected(
-                    RejectionCode::Conflict,
-                    "expected turn is no longer active on this seat",
-                ));
-            }
-            return Ok(false);
+        if stopped_early {
+            self.refresh_prompt_queue(seat_id).await;
+            return Ok(true);
+        }
+        let Some((session, fence, live_operation_id, active_turn_lock)) = maybe_live else {
+            return self.nothing_to_interrupt(seat_id, &expected).await;
         };
 
         // Child work may outlive the lead. Never read or mark the lead operation for it.
-        if matches!(target_thread, ThreadScope::Child { .. }) {
+        if for_child {
             self.store.authorize_child_stop(principal, seat_id).await?;
             let Some(turn_id) = session
                 .child_turn_id(&target_thread)
@@ -1484,7 +1538,8 @@ impl RuntimeManager {
             else {
                 return Ok(false);
             };
-            if expected_turn_id
+            if expected
+                .turn_id
                 .as_ref()
                 .is_some_and(|expected| expected != &turn_id)
             {
@@ -1499,7 +1554,7 @@ impl RuntimeManager {
                 session.send_fenced(
                     &fence,
                     DriverRequest::InterruptTurn {
-                        correlation_id: client_request_id,
+                        correlation_id: Some(correlation_id),
                         turn_id: Some(turn_id),
                         target_thread,
                         child_thread_lineage: Vec::new(),
@@ -1520,64 +1575,52 @@ impl RuntimeManager {
         }
 
         let live_turn = active_turn_lock.read().await;
-        let live_turn_id = live_turn.clone();
-        if let Some(ref expected) = expected_turn_id {
-            if live_turn_id.as_deref() != Some(expected.as_str()) {
-                return Err(CoreError::rejected(
-                    RejectionCode::Conflict,
-                    "expected_turn_id does not match seat's currently active turn",
-                ));
-            }
-        }
-
-        let correlation_id =
-            client_request_id.unwrap_or_else(|| format!("int-{}", Uuid::new_v4().simple()));
-        let Some(turn_id) = live_turn_id else {
-            return Ok(false);
-        };
-        let mut authorized = self
-            .store
-            .request_user_stop(principal, &fence, &turn_id, &correlation_id)
-            .await?;
-        if !authorized {
-            let is_pinned = self
-                .pinned_sessions
-                .lock()
-                .await
-                .get(seat_id)
-                .is_some_and(|handle| handle.connection_id == fence.connection_id);
-            if is_pinned {
-                authorized = self
-                    .store
-                    .request_pinned_user_stop(principal, &fence)
+        // The turn that runs here may be another prompt's, or a wake that the expected prompt is
+        // still waiting for. Stopping either would stop work the user did not point at.
+        let Some(turn_id) = live_turn.clone().filter(|turn_id| {
+            (expected.operation_id.is_none() || expected.operation_id == live_operation_id)
+                && (expected.turn_id.is_none() || expected.turn_id.as_ref() == Some(turn_id))
+        }) else {
+            // The prompt has its session but no turn. The dispatcher looks for a stop under the
+            // write half of this lock when the turn starts.
+            let stopped_early = live_operation_id == expected.operation_id
+                && self
+                    .record_early_stop(principal, seat_id, &expected, &correlation_id)
                     .await?;
+            drop(live_turn);
+            if stopped_early {
+                self.refresh_prompt_queue(seat_id).await;
+                return Ok(true);
             }
-        }
+            return self.nothing_to_interrupt(seat_id, &expected).await;
+        };
+
+        let authorized = match &live_operation_id {
+            Some(operation_id) => {
+                self.store
+                    .request_user_stop(principal, &fence, operation_id, &turn_id, &correlation_id)
+                    .await?
+            }
+            None => {
+                self.store
+                    .request_pinned_user_stop(principal, &fence)
+                    .await?
+            }
+        };
         if !authorized {
-            return Ok(false);
+            return self.nothing_to_interrupt(seat_id, &expected).await;
         }
         *attempted_turn_id = Some(turn_id.clone());
-        let req = DriverRequest::InterruptTurn {
-            correlation_id: Some(correlation_id),
-            turn_id: Some(turn_id),
-            target_thread,
-            child_thread_lineage: Vec::new(),
-        };
-        let send = tokio::spawn(async move {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                session.send_fenced(&fence, req),
-            )
-            .await
-        });
+        let send = spawn_interrupt(session, fence, turn_id, target_thread, correlation_id);
         drop(live_turn);
         self.refresh_prompt_queue(seat_id).await;
-        match send.await {
-            Ok(Ok(Ok(()))) => Ok(true),
-            _ => Err(CoreError::rejected(
+        if send.await.unwrap_or(false) {
+            Ok(true)
+        } else {
+            Err(CoreError::rejected(
                 RejectionCode::ServiceUnavailable,
                 "failed sending fenced interrupt to live driver session",
-            )),
+            ))
         }
     }
 
@@ -1975,159 +2018,6 @@ impl RuntimeManager {
         }
     }
 
-    async fn seat_quota_applies(
-        &self,
-        seat_id: &str,
-        auth: &AuthState,
-        now: chrono::DateTime<Utc>,
-    ) -> bool {
-        if !quota_holds_at(auth, now) {
-            return false;
-        }
-        let (AuthState::RateLimited { bucket, .. } | AuthState::QuotaExhausted { bucket, .. }) =
-            auth
-        else {
-            return false;
-        };
-        if !bucket.starts_with("model/") {
-            return true;
-        }
-        let Ok(seat) = self.store.get_seat(seat_id).await else {
-            return true;
-        };
-        let health = self.provider_smart_health.read().await;
-        let model = health
-            .get(&seat.harness)
-            .and_then(|h| h.quota_model(&seat.model_slug))
-            .or_else(|| (!seat.model_slug.is_empty()).then_some(seat.model_slug.as_str()));
-        model.is_none_or(|m| acr_core::harness_health::quota_bucket_applies(bucket, Some(m)))
-    }
-
-    pub(crate) async fn is_seat_quota_held(&self, seat_id: &str) -> bool {
-        let auth = self.seat_auth_state(seat_id).await;
-        self.seat_quota_applies(seat_id, &auth, Utc::now()).await
-    }
-
-    pub(crate) async fn quota_held_seats(&self) -> Vec<SeatId> {
-        let now = Utc::now();
-        let candidates: Vec<(SeatId, AuthState)> = self
-            .seats
-            .read()
-            .await
-            .values()
-            .filter(|runtime| quota_holds_at(&runtime.auth_state, now))
-            .map(|runtime| (runtime.seat_id.clone(), runtime.auth_state.clone()))
-            .collect();
-        let mut held = Vec::with_capacity(candidates.len());
-        for (seat_id, auth) in candidates {
-            if self.seat_quota_applies(&seat_id, &auth, now).await {
-                held.push(seat_id);
-            }
-        }
-        held
-    }
-
-    pub(crate) async fn sweep_expired_quota_holds_for_seat(&self, seat_id: &str) {
-        let now = Utc::now();
-        let expired = matches!(
-            self.seat_auth_state(seat_id).await,
-            AuthState::RateLimited {
-                reset_at: Some(at),
-                ..
-            } | AuthState::QuotaExhausted {
-                reset_at: Some(at),
-                ..
-            } if at <= now
-        );
-        if expired {
-            self.reflect_auth_state(seat_id, &AuthState::Ok).await;
-        }
-    }
-
-    pub(crate) async fn reconcile_seat_model_auth(&self, seat_id: &str) {
-        let auth = self.seat_auth_state(seat_id).await;
-        if let AuthState::RateLimited { bucket, .. } | AuthState::QuotaExhausted { bucket, .. } =
-            &auth
-        {
-            if bucket.starts_with("model/")
-                && !self.seat_quota_applies(seat_id, &auth, Utc::now()).await
-            {
-                self.reflect_auth_state(seat_id, &AuthState::Ok).await;
-            }
-        }
-    }
-
-    /// Clears seats whose `RateLimited` / `QuotaExhausted` `reset_at` has elapsed, schedules a
-    /// backed-off health probe for any queued seat held without a known reset timestamp, and
-    /// returns the earliest upcoming quota wake deadline in epoch milliseconds.
-    async fn sweep_expired_quota_holds(self: &Arc<Self>) -> Option<i64> {
-        let now = Utc::now();
-        let mut expired = Vec::new();
-        let mut unbounded = Vec::new();
-        let mut next_due: Option<i64> = None;
-        {
-            let snapshots = self.seats.read().await;
-            for runtime in snapshots.values() {
-                match &runtime.auth_state {
-                    AuthState::RateLimited {
-                        reset_at: Some(at), ..
-                    }
-                    | AuthState::QuotaExhausted {
-                        reset_at: Some(at), ..
-                    } => {
-                        if *at <= now {
-                            expired.push(runtime.seat_id.clone());
-                        } else {
-                            let ms = at.timestamp_millis();
-                            next_due = Some(next_due.map_or(ms, |old| old.min(ms)));
-                        }
-                    }
-                    AuthState::RateLimited { reset_at: None, .. }
-                    | AuthState::QuotaExhausted { reset_at: None, .. } => {
-                        unbounded.push(runtime.seat_id.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for seat_id in expired {
-            self.reflect_auth_state(&seat_id, &AuthState::Ok).await;
-        }
-        for seat_id in unbounded {
-            let has_queued = self
-                .store
-                .list_queued_prompts(&acr_core::policy::Principal::Desktop, &seat_id)
-                .await
-                .is_ok_and(|prompts| !prompts.is_empty());
-            if !has_queued {
-                continue;
-            }
-            let Ok(seat) = self.store.get_seat(&seat_id).await else {
-                continue;
-            };
-            let Some(driver) = self.drivers.read().await.get(seat.harness) else {
-                continue;
-            };
-            let mut states = self.inbox_readiness.lock().await;
-            let probe = states.entry(seat.harness).or_default();
-            if !probe.checking && probe.next_probe.is_none_or(|at| at <= now) {
-                probe.checking = true;
-                let manager = Arc::downgrade(self);
-                tokio::spawn(async move {
-                    let health = driver.probe_health().await;
-                    if let Some(manager) = manager.upgrade() {
-                        manager.update_inbox_readiness(&health).await;
-                    }
-                });
-            }
-            if let Some(at) = probe.next_probe.filter(|at| *at > now) {
-                let ms = at.timestamp_millis();
-                next_due = Some(next_due.map_or(ms, |old| old.min(ms)));
-            }
-        }
-        next_due
-    }
-
     /// Spawns the supervised durable dispatch coordinator that claims committed `queued` operations
     /// from SQLite (both at startup recovery and on live admission wakes) and dispatches each seat's
     /// turn concurrently in a supervised `JoinSet`, awaiting all in-flight tasks on shutdown (P0-01, P1-17).
@@ -2149,9 +2039,16 @@ impl RuntimeManager {
                     }
                 }
 
-                // Clear any elapsed quota holds before claiming runnable queued prompts so prompts
-                // waiting on a reset resume immediately.
+                // Lift ended limits before claiming, so work that waited for one starts at once.
+                // A stopped turn continues first and takes the waiting messages along.
                 let next_quota = manager.sweep_expired_quota_holds().await;
+                let next_resume = match manager.sweep_quota_resumes().await {
+                    Ok(next) => next,
+                    Err(error) => {
+                        tracing::warn!(%error, "quota resume sweep failed");
+                        None
+                    }
+                };
 
                 // Drain all currently runnable durable queued operations concurrently across seats.
                 loop {
@@ -2212,7 +2109,7 @@ impl RuntimeManager {
                         None
                     }
                 };
-                let next_due = [next_quota, next_inbox, next_scheduled]
+                let next_due = [next_quota, next_resume, next_inbox, next_scheduled]
                     .into_iter()
                     .flatten()
                     .min();
@@ -2723,6 +2620,23 @@ impl RuntimeManager {
                 }
             }
 
+            // A stopped turn continues only in its own conversation, never in a new or forked one.
+            if op.kind == OperationKind::QuotaResume
+                && !prior_resume.as_ref().is_some_and(|binding| {
+                    binding.claude_fork.is_none()
+                        && !binding.fork_session
+                        && op.harness_session_id.as_ref() == Some(&binding.harness_session_id)
+                })
+            {
+                self.settle_pre_send_rejection(
+                    &op.op_id,
+                    "The conversation of the stopped turn is gone",
+                    RejectionCode::Conflict,
+                )
+                .await;
+                return;
+            }
+
             // Issue a real per-session seat MCP bootstrap nonce + owner-only config file (P0-08)
             // and localized out-of-repo World Skill directory (`world_prompt.txt`).
             let (mcp_config_path, session_policy_revision) = self
@@ -3150,6 +3064,7 @@ impl RuntimeManager {
             LiveSessionHandle {
                 session: Arc::clone(&session),
                 fence: fence.clone(),
+                operation_id: Some(op.op_id.clone()),
                 canonical_cwd: cwd.clone(),
                 trust_profile,
                 active_turn_id: Arc::clone(&live_turn_id),
@@ -3198,7 +3113,10 @@ impl RuntimeManager {
         let starts_turn = op.kind != OperationKind::SlashCommand
             && intent.expected_turn_id.is_none()
             && op.target_thread == ThreadScope::Lead;
-        if starts_turn {
+        // The user can stop the prompt while its CLI starts or a wake gives way to it. It is then
+        // never sent, and messages from other agents stay in the inbox.
+        let stopped_unsent = matches!(self.store.stop_request(&op.op_id).await, Ok(Some(_)));
+        if starts_turn && !stopped_unsent {
             let claimed = if scheduled_wake {
                 match self
                     .store
@@ -3407,7 +3325,11 @@ impl RuntimeManager {
         };
 
         let mut current_state = OperationState::Dispatching;
-        let mut active_turn_id: Option<String> = intent.expected_turn_id.clone();
+        let mut turn = ManagedTurn::new(
+            &op.target_thread,
+            &op.client_request_id,
+            intent.expected_turn_id.clone(),
+        );
         let mut pre_ack_task_list: Option<acr_core::runtime::LiveTaskList> = None;
         let mut final_target_state: Option<OperationState> = None;
         let mut terminal_error_detail: Option<String> = None;
@@ -3437,7 +3359,11 @@ impl RuntimeManager {
         // Poll `send_fenced`, `channels.control.recv()`, AND the persistent out-of-band `channels.fault`
         // signal concurrently so startup bursts drain cleanly while `send_fenced` is in flight AND
         // a saturated control queue can NEVER mask a publisher/transport fault (R6/R8 P1 #1, #2).
-        {
+        'turn: {
+            if stopped_unsent {
+                final_target_state = Some(OperationState::Interrupted);
+                break 'turn;
+            }
             let mut send_fut = Box::pin(session.send_prompt_with_files(
                 &fence,
                 driver_req,
@@ -3488,7 +3414,7 @@ impl RuntimeManager {
                                 chat.record_turn_error(
                                     &op.target_thread,
                                     EventOrigin::LiveTurn,
-                                    active_turn_id.as_deref(),
+                                    turn.id(),
                                     acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
                                     &safe_reason,
                                 );
@@ -3529,7 +3455,7 @@ impl RuntimeManager {
                                     chat.record_turn_error(
                                         &op.target_thread,
                                         EventOrigin::LiveTurn,
-                                        active_turn_id.as_deref(),
+                                        turn.id(),
                                         acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
                                         &safe_err,
                                     );
@@ -3542,7 +3468,7 @@ impl RuntimeManager {
                     }
                     delta = channels.deltas.recv(), if deltas_open => {
                         match delta {
-                            Some(delta) => chat.ingest(delta, active_turn_id.as_deref()),
+                            Some(delta) => chat.ingest(delta, turn.id()),
                             None => deltas_open = false,
                         }
                         continue;
@@ -3550,21 +3476,21 @@ impl RuntimeManager {
                     snapshot = channels.snapshots.recv(), if snapshots_open => {
                         match snapshot {
                             Some(snapshot) => {
-                                drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
-                                chat.ingest(snapshot, active_turn_id.as_deref());
+                                drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
+                                chat.ingest(snapshot, turn.id());
                             }
                             None => snapshots_open = false,
                         }
                         continue;
                     }
                     Some(ack_tx) = steer_boundary_rx.recv() => {
-                        drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
+                        drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
                         drain_chat_lane(
                             &mut chat,
                             &mut channels.snapshots,
-                            active_turn_id.as_deref(),
+                            turn.id(),
                         );
-                        chat.flush_and_seal_for_steer(active_turn_id.as_deref()).await;
+                        chat.flush_and_seal_for_steer(turn.id()).await;
                         let _ = ack_tx.send(());
                         continue;
                     }
@@ -3579,40 +3505,27 @@ impl RuntimeManager {
                     }
                 };
 
-                if envelope.fence.daemon_epoch != fence.daemon_epoch
-                    || envelope.fence.seat_id != fence.seat_id
-                    || envelope.fence.connection_id != fence.connection_id
-                    || envelope.fence.conn_gen != fence.conn_gen
-                {
+                let Some(envelope) = self
+                    .route_session_event(&seat, &fence, &session, envelope, Some(&mut chat), None)
+                    .await
+                else {
                     continue;
-                }
+                };
 
                 if matches!(
                     envelope.event,
                     DriverEvent::AssistantSnapshot { .. } | DriverEvent::TurnTerminal { .. }
                 ) {
                     // Drain the bounded display backlog preceding terminal control.
-                    drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
+                    drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
                     drain_chat_lane(
                         &mut chat,
                         &mut channels.snapshots,
-                        active_turn_id.as_deref(),
+                        turn.id(),
                     );
                 }
-                if matches!(
-                    envelope.event,
-                    DriverEvent::AssistantSnapshot { .. }
-                        | DriverEvent::Thinking { .. }
-                        | DriverEvent::TurnActivity { .. }
-                        | DriverEvent::TaskSummary { .. }
-                        | DriverEvent::ChildPrompt { .. }
-                        | DriverEvent::ToolStarted { .. }
-                        | DriverEvent::ToolCompleted { .. }
-                        | DriverEvent::DiffUpdated { .. }
-                        | DriverEvent::FileEdited { .. }
-                        | DriverEvent::PlanUpdated { .. }
-                ) {
-                    chat.ingest(envelope, active_turn_id.as_deref());
+                if envelope.event.chat_turn_id().is_some() {
+                    chat.ingest(envelope, turn.id());
                     continue;
                 }
 
@@ -3675,7 +3588,7 @@ impl RuntimeManager {
                     }
                     DriverEvent::CheckpointRecorded { turn_id } => {
                         if seat.harness == HarnessKind::ClaudeCode
-                            && active_turn_id.as_deref() == Some(turn_id.as_str())
+                            && turn.owns(&envelope.thread_scope, envelope.origin, &turn_id)
                         {
                             let _ = self
                                 .store
@@ -3688,24 +3601,11 @@ impl RuntimeManager {
                     | DriverEvent::UserInputRequested { .. }) => {
                         self.apply_approval_event(&seat, &fence, event).await;
                     }
-                    DriverEvent::TurnAcknowledged {
-                        client_request_id,
-                        turn_id,
-                        queued,
-                    } => {
-                        // R8 P1 #1: Correlate strictly by target thread AND `client_request_id`
-                        // (or pre-established `expected_turn_id` on steer) so unrelated/stale turns
-                        // on a resumed session or child thread can NEVER hijack this operation!
-                        let req_matches = client_request_id.as_deref()
-                            == Some(op.client_request_id.as_str())
-                            || (client_request_id.is_none()
-                                && active_turn_id.as_deref() == Some(turn_id.as_str()));
-                        if !thread_scope_matches(&op.target_thread, &envelope.thread_scope)
-                            || !req_matches
-                        {
-                            continue;
-                        }
-                        active_turn_id = Some(turn_id.clone());
+                    event if turn.admit(&envelope.thread_scope, envelope.origin, &event) => {
+                        // Both ACK and native start can establish acceptance. Commit it once,
+                        // keeping the queued ACK separate from the actual start timestamp.
+                        let turn_id = turn.id().expect("admission binds a turn").to_owned();
+                        let queued = matches!(event, DriverEvent::TurnAcknowledged { queued: true, .. });
                         chat.acknowledge(&turn_id);
                         if let Some(list) = pre_ack_task_list
                             .take()
@@ -3713,7 +3613,27 @@ impl RuntimeManager {
                         {
                             self.update_live_task_list(&seat, list).await;
                         }
-                        *live_turn_id.write().await = Some(turn_id.clone());
+                        // Read under the lock: a user stop either came before the turn and is found
+                        // here, or sees the turn and interrupts it itself.
+                        let stop_request = {
+                            let mut live_turn = live_turn_id.write().await;
+                            *live_turn = Some(turn_id.clone());
+                            if current_state == OperationState::Dispatching {
+                                self.store.stop_request(&op.op_id).await.ok().flatten()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(request_id) = stop_request {
+                            // Not awaited: the driver settles it through events this loop reads.
+                            drop(spawn_interrupt(
+                                Arc::clone(&session),
+                                fence.clone(),
+                                turn_id.clone(),
+                                op.target_thread.clone(),
+                                request_id,
+                            ));
+                        }
                         self.notify_dispatch();
                         if current_state == OperationState::Dispatching {
                             if let Ok(updated) = self
@@ -3748,6 +3668,8 @@ impl RuntimeManager {
                                         intent.wake_prompt_key,
                                     )
                                     .await;
+                                } else if op.kind == OperationKind::QuotaResume {
+                                    self.note_quota_resume_started(&seat, &updated).await;
                                 }
                                 record_and_broadcast_activity(
                                     &self.store,
@@ -3791,68 +3713,6 @@ impl RuntimeManager {
                                 .await;
                         }
                     }
-                    DriverEvent::TurnStarted { turn_id } => {
-                        if !thread_scope_matches(&op.target_thread, &envelope.thread_scope)
-                            || active_turn_id.as_deref() != Some(turn_id.as_str())
-                        {
-                            continue;
-                        }
-                        *live_turn_id.write().await = Some(turn_id.clone());
-                        if current_state == OperationState::Dispatching {
-                            if let Ok(updated) = self
-                                .store
-                                .transition_operation(
-                                    &op.op_id,
-                                    Some(OperationState::Dispatching),
-                                    OperationState::Accepted,
-                                    Some(&fence.connection_id),
-                                    Some(fence.conn_gen),
-                                    fence.harness_session_id.as_deref(),
-                                    Some(&turn_id),
-                                )
-                                .await
-                            {
-                                current_state = OperationState::Accepted;
-                                record_and_broadcast_activity(
-                                    &self.store,
-                                    &self.events_tx,
-                                    ActivityKind::TurnStarted,
-                                    Some(&seat.project_id),
-                                    Some(&seat.seat_id),
-                                    "Turn started",
-                                    activity_turn_detail(op.summary.as_deref()),
-                                )
-                                .await;
-                                self.notify_coin_turn_started(&seat.seat_id);
-                                let pending = self
-                                    .store
-                                    .list_pending_approvals(Some(&seat.seat_id))
-                                    .await
-                                    .unwrap_or_default();
-                                self.update_seat_axes_with_fence(
-                                    &seat.seat_id,
-                                    TransportState::Connected,
-                                    SessionBindingState::Bound,
-                                    Some(fence.clone()),
-                                    Some(updated),
-                                    pending,
-                                    held_lease_snapshot.clone(),
-                                    Vec::new(),
-                                )
-                                .await;
-                            }
-                        }
-                        let _ = self
-                            .store
-                            .note_turn_started(
-                                &op.op_id,
-                                &fence,
-                                &envelope.thread_scope,
-                                &turn_id,
-                                envelope.emitted_at,
-                            )
-                            .await;
-                    }
                     DriverEvent::TaskListUpdated {
                         turn_id,
                         source_label,
@@ -3868,9 +3728,9 @@ impl RuntimeManager {
                                 items,
                                 updated_at: envelope.emitted_at,
                             };
-                            if active_turn_id.as_deref() == Some(list.turn_id.as_str()) {
+                            if turn.id() == Some(list.turn_id.as_str()) {
                                 self.update_live_task_list(&seat, list).await;
-                            } else if active_turn_id.is_none() {
+                            } else if turn.id().is_none() {
                                 pre_ack_task_list = Some(list);
                             }
                         }
@@ -3882,10 +3742,7 @@ impl RuntimeManager {
                             &turn_id,
                             &outcome,
                         );
-                        // R8 P1 #1: Ignore unrelated child or stale/pre-dispatch turn completions!
-                        if !thread_scope_matches(&op.target_thread, &envelope.thread_scope)
-                            || active_turn_id.as_deref() != Some(turn_id.as_str())
-                        {
+                        if !turn.owns(&envelope.thread_scope, envelope.origin, &turn_id) {
                             continue;
                         }
                         *live_turn_id.write().await = None;
@@ -3927,7 +3784,10 @@ impl RuntimeManager {
                             TurnOutcome::Interrupted | TurnOutcome::Cancelled => {
                                 OperationState::Interrupted
                             }
-                            TurnOutcome::Failed { .. } => OperationState::Failed,
+                            TurnOutcome::Failed { .. } => {
+                                self.note_quota_stop(&op, &turn_id).await;
+                                OperationState::Failed
+                            }
                         };
                         if let TurnOutcome::Failed { ref error_message } = outcome {
                             tracing::warn!(op_id = %op.op_id, error = %error_message, "turn failed");
@@ -3940,89 +3800,12 @@ impl RuntimeManager {
                         final_target_state = Some(target);
                         break;
                     }
-                    DriverEvent::BackgroundTaskStarted {
-                        task_id,
-                        task_kind,
-                        title,
-                        detail,
-                        schedule,
-                    } => {
-                        self.apply_background_task_started(
-                            &seat.seat_id,
-                            task_id,
-                            task_kind,
-                            title,
-                            detail,
-                            schedule,
-                            envelope.emitted_at,
-                        )
-                        .await;
-                    }
-                    DriverEvent::BackgroundTaskUpdated {
-                        task_id,
-                        title,
-                        detail,
-                        status,
-                    } => {
-                        self.apply_background_task_updated(
-                            &seat.seat_id,
-                            &task_id,
-                            title,
-                            detail,
-                            status,
-                            envelope.emitted_at,
-                        )
-                        .await;
-                    }
-                    DriverEvent::BackgroundTaskEnded {
-                        task_id,
-                        status,
-                        detail,
-                    } => {
-                        self.apply_background_task_ended(
-                            &seat.seat_id,
-                            &task_id,
-                            status,
-                            detail,
-                            envelope.emitted_at,
-                        )
-                        .await;
-                    }
-                    DriverEvent::Subagent { event } => {
-                        self.apply_subagent_event(&seat.seat_id, &event).await;
-                        if let SubagentEvent::Spawned {
-                            child_id, nickname, ..
-                        } = &event
-                        {
-                            chat.name_child(child_id, nickname);
-                        }
-                        let (kind, title) = match event {
-                            SubagentEvent::Spawned { .. } => {
-                                (ActivityKind::SubagentSpawned, "Subagent spawned")
-                            }
-                            SubagentEvent::Completed { .. } => {
-                                (ActivityKind::SubagentFinished, "Subagent finished")
-                            }
-                            SubagentEvent::Updated { .. } => continue,
-                        };
-                        // Never persist external harness-supplied child_id/task_id into activity_log.
-                        record_and_broadcast_activity(
-                            &self.store,
-                            &self.events_tx,
-                            kind,
-                            Some(&seat.project_id),
-                            Some(&seat.seat_id),
-                            title,
-                            None,
-                        )
-                        .await;
-                    }
                     DriverEvent::TurnModelReported {
                         turn_id,
                         actual_model,
                     } => {
                         if matches!(envelope.thread_scope, ThreadScope::Lead)
-                            && active_turn_id.as_deref() == Some(turn_id.as_str())
+                            && turn.owns(&envelope.thread_scope, envelope.origin, &turn_id)
                         {
                             if let Some(handle) =
                                 self.live_sessions.write().await.get_mut(&seat.seat_id)
@@ -4043,52 +3826,6 @@ impl RuntimeManager {
                             )
                             .await;
                     }
-                    DriverEvent::UsageReported { mut sample } => {
-                        // Enforce owning seat_id fence before persisting usage into Ledger 2 (#4).
-                        sample.seat_id = seat.seat_id.clone();
-                        if self
-                            .store
-                            .record_usage_sample_before_deadline(
-                                &sample,
-                                Some(&fence.connection_id),
-                                None,
-                                None,
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
-                                ledger: "usage".to_string(),
-                            });
-                        }
-                    }
-                    DriverEvent::ContextMetricsUpdated { mut metrics } => {
-                        metrics.seat_id = seat.seat_id.clone();
-                        metrics.daemon_epoch = fence.daemon_epoch;
-                        metrics.conn_gen = fence.conn_gen;
-                        if self.store.upsert_session_context(&metrics).await.is_ok() {
-                            let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
-                                ledger: "context".to_string(),
-                            });
-                        }
-                    }
-                    DriverEvent::AuthStateChanged {
-                        provider,
-                        account_id,
-                        auth_state,
-                    } => {
-                        self.apply_auth_state_event(
-                            &seat,
-                            &session,
-                            provider,
-                            account_id,
-                            auth_state,
-                        )
-                        .await;
-                    }
-                    DriverEvent::AccountQuotaUpdated { quota } => {
-                        self.apply_account_quota_event(quota).await;
-                    }
                     DriverEvent::CommandCatalogDiscovered { entries } => {
                         self.update_cli_catalog(&seat.seat_id, trust_profile, &cwd, entries)
                             .await;
@@ -4103,7 +3840,7 @@ impl RuntimeManager {
                             chat.record_turn_error(
                                 &op.target_thread,
                                 EventOrigin::LiveTurn,
-                                active_turn_id.as_deref(),
+                                turn.id(),
                                 acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
                                 &safe_reason,
                             );
@@ -4125,22 +3862,22 @@ impl RuntimeManager {
                 None
             }
         });
-        drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
+        drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
         drain_chat_lane(
             &mut chat,
             &mut channels.snapshots,
-            active_turn_id.as_deref(),
+            turn.id(),
         );
         if channels.delta_loss.swap(false, Ordering::AcqRel) {
             chat.note_loss();
         }
         chat.finish(
             target.unwrap_or(OperationState::Indeterminate).into(),
-            active_turn_id.as_deref(),
+            turn.id(),
         )
         .await;
         if matches!(op.target_thread, ThreadScope::Lead) {
-            self.clear_live_task_list(&seat.seat_id, active_turn_id.as_deref())
+            self.clear_live_task_list(&seat.seat_id, turn.id())
                 .await;
         }
         let keep_pinned = target == Some(OperationState::Completed)
@@ -4159,7 +3896,7 @@ impl RuntimeManager {
                         Some(&fence.connection_id),
                         Some(fence.conn_gen),
                         fence.harness_session_id.as_deref(),
-                        active_turn_id.as_deref(),
+                        turn.id(),
                     )
                     .await
                     .is_ok()
@@ -4176,7 +3913,7 @@ impl RuntimeManager {
                     Some(&fence.connection_id),
                     Some(fence.conn_gen),
                     fence.harness_session_id.as_deref(),
-                    active_turn_id.as_deref(),
+                    turn.id(),
                 )
                 .await
                 .is_ok()
@@ -4196,7 +3933,7 @@ impl RuntimeManager {
             if let Some(binding) = self.resume_bindings.read().await.get(&seat.seat_id) {
                 crate::file_mentions::invalidate(std::path::Path::new(&binding.canonical_cwd));
             }
-            if seat.harness == HarnessKind::ClaudeCode && active_turn_id.is_some() {
+            if seat.harness == HarnessKind::ClaudeCode && turn.id().is_some() {
                 if let Some(session_id) = conversation.as_deref() {
                     let _ = self
                         .store
@@ -4214,7 +3951,7 @@ impl RuntimeManager {
             if matches!(op.target_thread, ThreadScope::Lead) {
                 self.notify_coin_turn_completed(
                     &seat.seat_id,
-                    active_turn_id.as_deref().unwrap_or(&op.op_id),
+                    turn.id().unwrap_or(&op.op_id),
                 );
             }
             self.park_pinned_session(
@@ -4249,7 +3986,7 @@ impl RuntimeManager {
                 &op.op_id,
                 current_state,
                 target,
-                active_turn_id.as_deref(),
+                turn.id(),
                 terminal_error_detail.as_deref(),
                 &session,
                 &fence,
@@ -4261,10 +3998,10 @@ impl RuntimeManager {
         if completed && matches!(op.target_thread, ThreadScope::Lead) {
             self.notify_coin_turn_completed(
                 &seat.seat_id,
-                active_turn_id.as_deref().unwrap_or(&op.op_id),
+                turn.id().unwrap_or(&op.op_id),
             );
         }
-        if seat.harness == HarnessKind::ClaudeCode && active_turn_id.is_some() {
+        if seat.harness == HarnessKind::ClaudeCode && turn.id().is_some() {
             if let Some(session_id) = conversation.as_deref() {
                 let _ = self
                     .store
@@ -4480,10 +4217,7 @@ impl RuntimeManager {
         fallback_cwd: &str,
         deadline: tokio::time::Instant,
     ) {
-        if buffered.fence.daemon_epoch != fence.daemon_epoch
-            || buffered.fence.seat_id != fence.seat_id
-            || buffered.fence.connection_id != fence.connection_id
-            || buffered.fence.conn_gen != fence.conn_gen
+        if !buffered.belongs_to(fence)
             || tokio::time::Instant::now() >= deadline
         {
             return;
@@ -5443,7 +5177,7 @@ impl RuntimeManager {
                 None | Some(HarnessAuth::Unknown) => {
                     // `probe_health` verifies `session/new` first and only reads usage when signed in.
                     let probed = driver.probe_health().await;
-                    self.update_inbox_readiness(&probed).await;
+                    self.apply_probe(&probed).await;
                     if probed.auth == HarnessAuth::SignedOut {
                         return acr_core::history::ProviderUsage::empty(
                             harness,
@@ -5482,15 +5216,14 @@ impl RuntimeManager {
     pub(crate) async fn probe_harness_health(
         &self,
     ) -> Vec<acr_core::harness_health::HarnessHealth> {
-        use crate::harness_health::{auth_after_probe, local_auth_key, probe_drivers, HARNESSES};
+        use crate::harness_health::{probe_drivers, HARNESSES};
         let drivers = {
             let registry = self.drivers.read().await;
             HARNESSES.map(|harness| registry.get(harness))
         };
         let health = probe_drivers(drivers).await;
-        let seats = self.store.list_seats().await.unwrap_or_default();
         for item in &health {
-            self.update_inbox_readiness(item).await;
+            self.apply_probe(item).await;
             if !item.quota.is_empty() {
                 let mut usage = acr_core::history::ProviderUsage::empty(item.harness, None);
                 usage.read_at = item.checked_at;
@@ -5524,60 +5257,8 @@ impl RuntimeManager {
                     }
                 }
             }
-            let key = (
-                "local_cli".to_owned(),
-                local_auth_key(item.harness).to_owned(),
-            );
-            let account = {
-                let mut accounts = self.account_auth.write().await;
-                let current = accounts.entry(key).or_default();
-                if let Some(next) = auth_after_probe(current, item, None) {
-                    *current = next;
-                }
-                current.clone()
-            };
-            for seat in seats.iter().filter(|seat| seat.harness == item.harness) {
-                let current = self.seat_auth_state(&seat.seat_id).await;
-                // A seat with no state of its own takes what is known about the CLI account.
-                let next = auth_after_probe(&current, item, item.quota_model(&seat.model_slug))
-                    .or_else(|| {
-                        (current == AuthState::Unknown && account != AuthState::Unknown)
-                            .then(|| account.clone())
-                    });
-                if let Some(next) = next {
-                    self.reflect_auth_state(&seat.seat_id, &next).await;
-                }
-            }
         }
         health
-    }
-
-    pub(super) async fn apply_auth_state_event(
-        &self,
-        seat: &SeatInstance,
-        session: &Arc<dyn DriverSession>,
-        provider: String,
-        account_id: String,
-        auth_state: AuthState,
-    ) {
-        if matches!(auth_state, AuthState::Expired { .. }) {
-            self.record_cli_sign_out(seat).await;
-        }
-        if let AuthState::RateLimited { bucket, .. } | AuthState::QuotaExhausted { bucket, .. } =
-            &auth_state
-        {
-            let active_model = session.reported_model().await;
-            if !acr_core::harness_health::quota_bucket_applies(
-                bucket,
-                active_model.as_deref().or(Some(&seat.model_slug)),
-            ) {
-                return;
-            }
-        }
-        self.set_account_auth_state(provider, account_id, auth_state.clone())
-            .await;
-        self.reflect_auth_state(&seat.seat_id, &auth_state).await;
-        self.notify_dispatch();
     }
 
     pub(super) async fn apply_account_quota_event(
@@ -5589,40 +5270,6 @@ impl RuntimeManager {
                 ledger: "account_quotas".to_string(),
             });
         }
-    }
-
-    async fn reflect_auth_state(&self, seat_id: &str, auth: &AuthState) {
-        let changed = {
-            let mut snapshots = self.seats.write().await;
-            snapshots.get_mut(seat_id).and_then(|snapshot| {
-                if snapshot.auth_state != *auth {
-                    snapshot.auth_state = auth.clone();
-                    snapshot.updated_at = Utc::now();
-                    Some(snapshot.derived_animation)
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(derived_animation) = changed {
-            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
-                seat_id: seat_id.to_owned(),
-                derived_animation,
-            });
-            self.refresh_prompt_queue(seat_id).await;
-            if !quota_holds(auth) {
-                self.notify_dispatch();
-            }
-        }
-    }
-
-    async fn seat_auth_state(&self, seat_id: &str) -> AuthState {
-        self.seats
-            .read()
-            .await
-            .get(seat_id)
-            .map(|snapshot| snapshot.auth_state.clone())
-            .unwrap_or_default()
     }
 
     /// Schedules at most one background poll-based quota refresh (`agy usage --json` or
@@ -5692,67 +5339,6 @@ impl RuntimeManager {
                 }
             }
         });
-    }
-
-    /// A finished turn proves the CLI is signed in, also when the next probe cannot tell. It clears
-    /// the sign-out on this CLI's account and on each of its seats, and no other state.
-    async fn record_cli_turn_completed(&self, seat: &SeatInstance) {
-        if matches!(seat.harness, HarnessKind::Acp | HarnessKind::Grok) {
-            self.schedule_poll_quota_refresh(seat.harness).await;
-        }
-        self.inbox_launch_retry.lock().await.remove(&seat.seat_id);
-        if let Some(probe) = self.inbox_readiness.lock().await.get_mut(&seat.harness) {
-            probe.turn_succeeded();
-        }
-        use crate::harness_health::{is_signed_out, local_auth_key};
-        let now = Utc::now();
-        if matches!(
-            self.seat_auth_state(&seat.seat_id).await,
-            AuthState::Unknown
-                | AuthState::RateLimited { reset_at: None, .. }
-                | AuthState::QuotaExhausted { reset_at: None, .. }
-        ) || matches!(
-            self.seat_auth_state(&seat.seat_id).await,
-            AuthState::RateLimited {
-                reset_at: Some(at),
-                ..
-            } | AuthState::QuotaExhausted {
-                reset_at: Some(at),
-                ..
-            } if at <= now
-        ) {
-            self.reflect_auth_state(&seat.seat_id, &AuthState::Ok).await;
-        }
-        {
-            let mut accounts = self.account_auth.write().await;
-            let key = (
-                "local_cli".to_owned(),
-                local_auth_key(seat.harness).to_owned(),
-            );
-            match accounts.get_mut(&key) {
-                Some(state) if is_signed_out(state) => *state = AuthState::Ok,
-                _ if !is_signed_out(&self.seat_auth_state(&seat.seat_id).await) => return,
-                _ => {}
-            }
-        }
-        let seats = self.store.list_seats().await.unwrap_or_default();
-        for other in seats.iter().filter(|other| other.harness == seat.harness) {
-            if is_signed_out(&self.seat_auth_state(&other.seat_id).await) {
-                self.reflect_auth_state(&other.seat_id, &AuthState::Ok)
-                    .await;
-            }
-        }
-    }
-
-    async fn record_cli_sign_out(&self, seat: &SeatInstance) {
-        let auth = crate::harness_health::signed_out_state();
-        self.set_account_auth_state(
-            "local_cli".into(),
-            crate::harness_health::local_auth_key(seat.harness).into(),
-            auth.clone(),
-        )
-        .await;
-        self.reflect_auth_state(&seat.seat_id, &auth).await;
     }
 
     pub async fn list_driver_manifests(&self) -> Vec<acr_drivers::DriverManifest> {
@@ -5832,6 +5418,7 @@ impl RuntimeManager {
         let now = Utc::now();
 
         let mut resumable_sessions: HashMap<SeatId, String> = HashMap::new();
+        let mut quota_stops = HashMap::new();
         for seat in &seats {
             if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
                 continue;
@@ -5840,6 +5427,9 @@ impl RuntimeManager {
                 if let Some(sid) = self.resumable_session_id_for_seat(seat, project).await {
                     resumable_sessions.insert(seat.seat_id.clone(), sid);
                 }
+            }
+            if let Some(stop) = self.store.quota_resume(&seat.seat_id).await? {
+                quota_stops.insert(seat.seat_id.clone(), stop);
             }
         }
 
@@ -5866,6 +5456,8 @@ impl RuntimeManager {
                     op
                 });
             let stay_awake = !seat.user_paused && !seat.user_asleep && stay_awake_minutes.is_none();
+            // The limit that stopped a turn still holds after a restart.
+            let (quota_resume, auth_state) = quota_stops.remove(&seat.seat_id).unzip();
             let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
                 TransportState::Stopped,
                 active_op.as_ref(),
@@ -5895,12 +5487,13 @@ impl RuntimeManager {
                     active_autonomous_turn_id: None,
                     pending_approvals: seat_approvals,
                     writer_lease: None,
-                    auth_state: AuthState::Unknown,
+                    auth_state: auth_state.unwrap_or_default(),
                     subagents: Vec::new(),
                     derived_animation: derived,
                     updated_at: now,
                     workspace: None,
                     next_scheduled_wake_at: None,
+                    quota_resume,
                 },
             );
         }
@@ -6193,6 +5786,7 @@ impl RuntimeManager {
                 updated_at: Utc::now(),
                 workspace: None,
                 next_scheduled_wake_at: None,
+                quota_resume: None,
             });
         entry.transport = transport;
         entry.binding = binding;
@@ -6214,7 +5808,7 @@ impl RuntimeManager {
             entry.subagents = subagents;
         }
         for subagent in &mut entry.subagents {
-            subagent.pending_approval_count = pinned::pending_approval_count_for_child(
+            subagent.pending_approval_count = session_events::pending_approval_count_for_child(
                 &entry.pending_approvals,
                 &subagent.child_id,
             );
@@ -6332,6 +5926,7 @@ impl RuntimeManager {
                     updated_at: now,
                     workspace: None,
                     next_scheduled_wake_at: None,
+                    quota_resume: None,
                 });
             entry.transport = TransportState::Stopped;
             entry.binding = SessionBindingState::Unbound;
@@ -6502,31 +6097,6 @@ fn resolve_verified_acr_binary() -> Option<PathBuf> {
     resolve_verified_acr_binary_from_candidates(candidates)
 }
 
-/// Strict thread-scope correlation helper ensuring child/unrelated turns can never settle a
-/// lead operation or vice versa (R8 P1 #1).
-fn thread_scope_matches(expected: &ThreadScope, actual: &ThreadScope) -> bool {
-    match (expected, actual) {
-        (ThreadScope::Lead, ThreadScope::Lead) => true,
-        (
-            ThreadScope::Child {
-                child_id: e_id,
-                native_thread_id: e_tid,
-            },
-            ThreadScope::Child {
-                child_id: a_id,
-                native_thread_id: a_tid,
-            },
-        ) => {
-            e_id == a_id
-                && match (e_tid, a_tid) {
-                    (Some(et), Some(at)) => et == at,
-                    _ => true,
-                }
-        }
-        _ => false,
-    }
-}
-
 /// Awaits the persistent out-of-band driver fault channel (`DriverEventChannels.fault`).
 /// Returns immediately if a fault was already published; parks quietly if the sender was dropped
 /// with `None` (for drivers that signal EOF only via `control`), so a full control queue can never
@@ -6540,6 +6110,41 @@ async fn wait_for_channel_fault(rx: &mut tokio::sync::watch::Receiver<Option<Str
             std::future::pending::<()>().await;
         }
     }
+}
+
+/// Interrupts exactly this turn from its own task, so the caller decides whether to wait for the
+/// driver. Resolves to false when the driver did not take the interrupt.
+fn spawn_interrupt(
+    session: Arc<dyn DriverSession>,
+    fence: SessionFence,
+    turn_id: String,
+    target_thread: ThreadScope,
+    request_id: String,
+) -> tokio::task::JoinHandle<bool> {
+    tokio::spawn(async move {
+        let request = DriverRequest::InterruptTurn {
+            correlation_id: Some(request_id),
+            turn_id: Some(turn_id),
+            target_thread,
+            child_thread_lineage: Vec::new(),
+        };
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.send_fenced(&fence, request),
+        )
+        .await;
+        match sent {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the driver refused an interrupt");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("the driver did not take an interrupt in time");
+                false
+            }
+        }
+    })
 }
 
 fn drain_chat_lane(
@@ -7346,21 +6951,25 @@ mod health_tests {
         }
     }
 
-    #[tokio::test]
-    async fn stop_reaches_driver_before_acceptance_and_retries_after_send_failure() {
-        let (daemon, op) = claimed_prompt().await;
-        let store = daemon.store();
+    /// Registers a live session with the turn `acknowledged`, run by `operation_id` or, without one,
+    /// by the CLI itself. Its first interrupt fails to send.
+    async fn live_stop_session(
+        daemon: &crate::DaemonHandle,
+        seat_id: &SeatId,
+        operation_id: Option<OperationId>,
+    ) -> (Arc<StopRaceSession>, Arc<RwLock<Option<String>>>) {
         let fence = SessionFence {
-            seat_id: op.seat_id.clone(),
+            seat_id: seat_id.clone(),
             connection_id: "stop-race".into(),
             daemon_epoch: daemon.daemon_epoch(),
             conn_gen: 1,
             harness_session_id: None,
         };
-        store
+        daemon
+            .store()
             .record_harness_session(
                 &fence.connection_id,
-                &op.seat_id,
+                seat_id,
                 acr_core::domain::HarnessKind::Codex,
                 "1",
                 "fixture",
@@ -7378,16 +6987,13 @@ mod health_tests {
         });
         let runtime = daemon.runtime();
         let active = Arc::new(RwLock::new(Some("acknowledged".into())));
-        let briefing = runtime
-            .seat_briefing(&op.seat_id)
-            .await
-            .unwrap()
-            .next_launch;
+        let briefing = runtime.seat_briefing(seat_id).await.unwrap().next_launch;
         runtime.live_sessions.write().await.insert(
-            op.seat_id.clone(),
+            seat_id.clone(),
             LiveSessionHandle {
                 session: session.clone(),
-                fence: fence.clone(),
+                fence,
+                operation_id,
                 canonical_cwd: String::new(),
                 trust_profile: acr_core::domain::TrustProfile::Untrusted,
                 active_turn_id: active.clone(),
@@ -7398,6 +7004,25 @@ mod health_tests {
                 policy_stop: Arc::new(Notify::new()),
             },
         );
+        (session, active)
+    }
+
+    async fn stop_request(store: &SqliteStore, op_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT stop_request_id FROM operations WHERE op_id = ?")
+            .bind(op_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stop_reaches_driver_before_acceptance_and_retries_after_send_failure() {
+        let (daemon, op) = claimed_prompt().await;
+        let store = daemon.store();
+        let runtime = daemon.runtime();
+        let (session, active) =
+            live_stop_session(&daemon, &op.seat_id, Some(op.op_id.clone())).await;
+        let fence = session.fence.clone();
         assert!(runtime
             .interrupt_seat_turn(
                 &Principal::Desktop,
@@ -7412,13 +7037,7 @@ mod health_tests {
             .await
             .unwrap());
         assert_eq!(active.read().await.as_deref(), Some("acknowledged"));
-        let lead_stop: Option<String> =
-            sqlx::query_scalar("SELECT stop_request_id FROM operations WHERE op_id = ?")
-                .bind(&op.op_id)
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(lead_stop, None);
+        assert_eq!(stop_request(&store, &op.op_id).await, None);
         let stop = || {
             runtime.interrupt_seat_turn(
                 &Principal::Desktop,
@@ -7457,6 +7076,141 @@ mod health_tests {
             .close_harness_session(&fence.connection_id)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_for_one_prompt_never_reaches_another_turn() {
+        let (daemon, op) = claimed_prompt().await;
+        let store = daemon.store();
+        let runtime = daemon.runtime();
+        // The CLI runs a turn it started itself, and the prompt still waits for that to end.
+        let (session, active) = live_stop_session(&daemon, &op.seat_id, None).await;
+        let paused = || async { store.get_seat(&op.seat_id).await.unwrap().user_paused };
+        let unpause = || async {
+            sqlx::query("UPDATE seat_instances SET user_paused = 0 WHERE seat_id = ?")
+                .bind(&op.seat_id)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        };
+        let stop = |expected: ExpectedTurn, request: &str| {
+            runtime.interrupt_seat_turn(
+                &Principal::Desktop,
+                &op.seat_id,
+                ThreadScope::Lead,
+                expected,
+                Some(request.to_owned()),
+            )
+        };
+        let code = |result: CoreResult<bool>| result.unwrap_err().to_wire_rejection().code;
+        let prompt = ExpectedTurn {
+            operation_id: Some(op.op_id.clone()),
+            turn_id: None,
+        };
+
+        // A stop for the CLI's own turn leaves the waiting prompt alone.
+        let wake = || ExpectedTurn::from(Some("acknowledged".to_owned()));
+        assert_eq!(
+            code(stop(wake(), "wake").await),
+            RejectionCode::ServiceUnavailable
+        );
+        assert!(stop(wake(), "wake").await.unwrap());
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(stop_request(&store, &op.op_id).await, None);
+        unpause().await;
+
+        // A stop for the waiting prompt is kept for the dispatcher and leaves the CLI's turn alone.
+        assert!(stop(prompt.clone(), "waiting").await.unwrap());
+        assert!(paused().await);
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            stop_request(&store, &op.op_id).await.as_deref(),
+            Some("waiting")
+        );
+        unpause().await;
+
+        // Now the prompt's own turn runs, although its row has no turn ID yet.
+        let run = |operation_id: OperationId| async {
+            let mut live = runtime.live_sessions.write().await;
+            live.get_mut(&op.seat_id).unwrap().operation_id = Some(operation_id);
+        };
+        run(op.op_id.clone()).await;
+        assert!(stop(prompt.clone(), "own").await.unwrap());
+        assert!(paused().await);
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            code(stop(wake(), "own").await),
+            RejectionCode::IdempotencyConflict
+        );
+
+        // It ended and a later prompt runs on the same session. The old request arrives only now.
+        store
+            .transition_operation(
+                &op.op_id,
+                Some(OperationState::Dispatching),
+                OperationState::Interrupted,
+                Some(&session.fence.connection_id),
+                Some(session.fence.conn_gen),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        run("later-prompt".into()).await;
+        unpause().await;
+        assert_eq!(
+            code(stop(prompt.clone(), "late").await),
+            RejectionCode::Conflict
+        );
+        *active.write().await = None;
+        assert_eq!(
+            code(stop(prompt, "later still").await),
+            RejectionCode::Conflict
+        );
+        assert!(!paused().await);
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 3);
+
+        runtime.live_sessions.write().await.remove(&op.seat_id);
+        store
+            .close_harness_session(&session.fence.connection_id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_prompt_cannot_get_its_session_while_its_stop_is_being_recorded() {
+        let (daemon, op) = claimed_prompt().await;
+        let store = daemon.store();
+        let runtime = daemon.runtime();
+        // First no CLI runs, then one that still works on a turn it started itself.
+        for request in ["no session", "wake"] {
+            if request == "wake" {
+                live_stop_session(&daemon, &op.seat_id, None).await;
+            }
+            let writer = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let mut stop = Box::pin(runtime.interrupt_seat_turn(
+                &Principal::Desktop,
+                &op.seat_id,
+                ThreadScope::Lead,
+                ExpectedTurn {
+                    operation_id: Some(op.op_id.clone()),
+                    turn_id: None,
+                },
+                Some(request.to_owned()),
+            ));
+            let wait = std::time::Duration::from_millis(50);
+            assert!(tokio::time::timeout(wait, &mut stop).await.is_err());
+            assert!(runtime.live_sessions.try_write().is_err(), "{request}");
+            writer.rollback().await.unwrap();
+            assert!(stop.await.unwrap());
+        }
+        assert_eq!(
+            stop_request(&store, &op.op_id).await.as_deref(),
+            Some("no session")
+        );
+
+        runtime.live_sessions.write().await.remove(&op.seat_id);
+        store.close_harness_session(&"stop-race".into()).await.unwrap();
     }
 
     #[test]
@@ -7558,6 +7312,7 @@ mod approval_mode_tests {
                 LiveSessionHandle {
                     session: session.clone(),
                     fence,
+                    operation_id: None,
                     canonical_cwd: String::new(),
                     trust_profile: acr_core::domain::TrustProfile::Untrusted,
                     active_turn_id: Arc::new(RwLock::new(Some("fixture-turn".into()))),

@@ -43,6 +43,7 @@ import {
   btwQuestionFor,
   seatSupportsBtw,
   detectToken,
+  draftHighlights,
   filterArtifacts,
   filterCommands,
   filterMentions,
@@ -177,7 +178,7 @@ export interface ComposerController {
   suggestions: ComposerSuggestions;
   activeIndex: number;
   setActiveIndex: (index: number) => void;
-  leadingAgentMention: MentionDirectoryEntry | null;
+  highlights: ReturnType<typeof draftHighlights>;
   attachments: Attachments;
   /** Everything kept with this draft besides its text: artifact chips, line comments, image regions. */
   draftKey: string;
@@ -379,6 +380,10 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.artifacts.length + suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
   const leadingAgentMention = useMemo(() => leadingMention(value, directory, projectId), [value, directory, projectId]);
+  const highlights = useMemo(
+    () => draftHighlights(value, directory, projectId, picked, invocation !== null),
+    [value, directory, projectId, picked, invocation],
+  );
 
   // Live campus spotlight: hovered / highlighted pick first, then the leading @Target.
   const highlighted = suggestions?.kind === "mention" ? suggestions.items[safeIndex] : undefined;
@@ -817,7 +822,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     suggestions,
     activeIndex: safeIndex,
     setActiveIndex,
-    leadingAgentMention,
+    highlights,
     attachments,
     draftKey: draft,
     draftContext: draftState,

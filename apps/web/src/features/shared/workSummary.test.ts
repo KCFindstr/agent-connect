@@ -388,9 +388,24 @@ export function runWorkSummaryTests(): { passed: number } {
   const ambiguous = suppressedPeerMessageToolIds([dupA, dupB, singlePingCard]);
   expect(!ambiguous.has("peer-dup-a") && !ambiguous.has("peer-dup-b"), "ambiguous 2-to-1 fallback preserves history instead of guessing");
 
+  // One Whiteboard post to two agents shows once with both; the same words sent twice stay two cards.
+  const toAgent = (id: string, toSeatId: string, postId?: string): ChatEntry => ({
+    id, createdAt: at(300), kind: "agent_exchange", direction: "to",
+    fromSeatId: "seat", toSeatId, peerLabel: toSeatId, mode: "notify", text: "please read this", postId,
+  });
+  const between = tool("Read", 300);
+  const postTimeline = timelineItems(
+    [toAgent("p1-b", "seat-b", "p1"), between, toAgent("p1-c", "seat-c", "p1"), toAgent("p2-b", "seat-b", "p2"), toAgent("old-b", "seat-b"), toAgent("old-c", "seat-c")],
+    (entry) => entry.id,
+  );
+  const cards = postTimeline.map((item) => (item.kind === "entry" ? [item.entry, ...item.copies].map((entry) => entry.id).join("+") : item.key));
+  expect(cards.join() === ["p1-b+p1-c", between.id, "p2-b", "old-b", "old-c"].join(), "copies of one post join its first card, and other messages stay apart");
+  const incoming = { ...toAgent("p1-in", "seat-b", "p1"), direction: "from" } as ChatEntry;
+  expect(timelineItems([incoming, toAgent("p1-c", "seat-c", "p1")], (entry) => entry.id).length === 2, "a received card never joins a sent one");
+
   // Legacy history without persisted `agent_exchange` cards keeps settled `world_message_agent` visible.
   const legacyPeerTimeline = timelineItems([peerMcpWithId, peerMcpLegacyAgy], (entry) => entry.id);
   expect(legacyPeerTimeline.length === 1 && legacyPeerTimeline[0]?.kind === "work", "legacy peer MCP calls stay visible when no exchange card exists");
   expect(Object.keys(countWork([peerMcpWithId, peerMcpLegacyAgy])).length === 0, "suppressed peer MCP calls do not inflate tool counts");
-  return { passed: 10 };
+  return { passed: 11 };
 }

@@ -35,7 +35,7 @@ function RosterRow({ seat, onOpen }: { seat: SeatInstance; onOpen: () => void })
           family={seatVisualFamily(seat)}
           name={seat.displayName}
           seatRole={seat.seatRole}
-          roleMonogram={seat.roleMonogram}
+          harness={seat.harness}
           animationState={runtime?.derivedAnimation ?? null}
           size={44}
         />

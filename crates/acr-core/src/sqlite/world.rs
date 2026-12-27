@@ -1457,6 +1457,12 @@ impl StoredBuildUndoPayload {
             }
         }
     }
+
+    /// Coins the edit took from the total; `None` when it bought nothing.
+    fn coins_spent(&self) -> Option<i64> {
+        let coins: i64 = self.purchases().iter().map(|purchase| purchase.coins).sum();
+        (coins > 0).then_some(coins)
+    }
 }
 
 /// Creative Mode and the priced copies placed before a forward build edit.
@@ -2402,11 +2408,7 @@ impl SqliteStore {
         now: chrono::DateTime<Utc>,
     ) -> CoreResult<BuildUndoEntry> {
         let is_wall_log = stored_payload_contains_wall(&stored_payload);
-        let coins_spent: i64 = stored_payload
-            .purchases()
-            .iter()
-            .map(|purchase| purchase.coins)
-            .sum();
+        let coins_spent = stored_payload.coins_spent();
         let max_existing_ms: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(ts) FROM (
                  SELECT MAX(created_at_ms) AS ts FROM build_undo_log
@@ -2482,7 +2484,7 @@ impl SqliteStore {
             description,
             inverse,
             created_at: now,
-            coins_spent: (coins_spent > 0).then_some(coins_spent),
+            coins_spent,
         })
     }
 
@@ -2496,7 +2498,8 @@ impl SqliteStore {
     }
 
     /// `undo_last_build_edit` for `principal`. An undo moves coins (refunds) like the edit it
-    /// reverses, so the same spender grant is rechecked inside the transaction.
+    /// reverses, so the same spender grant is rechecked inside the transaction. The returned
+    /// entry is the one the edit returned, so its `coins_spent` is what the undo refunded.
     pub async fn undo_last_build_edit_authorized(
         &self,
         principal: &Principal,
@@ -2581,6 +2584,7 @@ impl SqliteStore {
                 })
                 .collect();
         let mut policy_bump_projects = std::collections::BTreeSet::<ProjectId>::new();
+        let coins_spent = stored.coins_spent();
         let purchases = stored.purchases().to_vec();
         let (inverse, snapshot) = match stored {
             StoredBuildUndoPayload::WithSnapshot {
@@ -2765,7 +2769,7 @@ impl SqliteStore {
             description,
             inverse,
             created_at,
-            coins_spent: None,
+            coins_spent,
         }))
     }
 
@@ -3946,6 +3950,7 @@ impl SqliteStore {
                     prompt_options: None,
                     model_change: Default::default(),
                     next_scheduled_wake_at: None,
+                    quota_resume: None,
                 }
             })
             .collect();

@@ -133,7 +133,7 @@ export interface SeatAppearanceAvatarProps {
   /** An appearance change is in flight: options are disabled and the badge spins. */
   busy?: boolean;
   onPick: (family: PortraitFamily | null) => void;
-  /** Forwarded to the portrait (family, role, monogram, state, size). */
+  /** Forwarded to the portrait (family, role, CLI, state, size). */
   portrait: Omit<CharacterPortraitFrameProps, "as">;
 }
 
@@ -180,7 +180,7 @@ export function SeatAppearanceAvatar({ seat, busy = false, onPick, portrait }: S
           aria-hidden="true"
           className="pointer-events-none absolute -inset-[3px] rounded-full opacity-0 shadow-[0_0_0_2px_var(--color-gold),0_0_16px_2px_color-mix(in_srgb,var(--color-gold)_55%,transparent)] transition-opacity duration-200 group-hover/avatar:opacity-100 group-aria-expanded/avatar:opacity-100 group-focus-visible/avatar:opacity-100 group-focus-visible/avatar:shadow-[0_0_0_3px_var(--pcr-focus-ring),0_0_16px_2px_color-mix(in_srgb,var(--color-gold)_45%,transparent)]"
         />
-        {/* Swap badge bottom-left: the role monogram sits bottom-right and state bubbles top-right. */}
+        {/* Swap badge bottom-left: the CLI logo sits bottom-right and state bubbles top-right. */}
         <span
           aria-hidden="true"
           className="pointer-events-none absolute -bottom-0.5 -left-0.5 grid size-[22px] place-items-center rounded-full border-2 border-parchment bg-parchment-elevated text-gold-deep opacity-85 shadow-[0_1px_3px_rgb(0_0_0/0.25)] transition-[opacity,transform,background-color,color] duration-200 group-hover/avatar:scale-110 group-hover/avatar:bg-gold group-hover/avatar:text-ink group-hover/avatar:opacity-100 group-focus-visible/avatar:scale-110 group-focus-visible/avatar:bg-gold group-focus-visible/avatar:text-ink group-focus-visible/avatar:opacity-100 group-aria-expanded/avatar:bg-gold group-aria-expanded/avatar:text-ink group-aria-expanded/avatar:opacity-100 motion-reduce:group-hover/avatar:scale-100 motion-reduce:group-focus-visible/avatar:scale-100"

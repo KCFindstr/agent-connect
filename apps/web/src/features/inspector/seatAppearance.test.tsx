@@ -64,12 +64,12 @@ export async function runSeatAppearanceTests(): Promise<{ passed: number }> {
 
   // 2. The portrait is the trigger; the popover menu offers Default (harness) plus five portraits, the active one checked.
   const noop = (): void => undefined;
-  const portrait = { family: seatVisualFamily(codex), name: codex.displayName, seatRole: "lead" as const, roleMonogram: "RS", size: "md" as const };
+  const portrait = { family: seatVisualFamily(codex), name: codex.displayName, seatRole: "lead" as const, harness: codex.harness, size: "md" as const };
   const trigger = renderToStaticMarkup(<SeatAppearanceAvatar seat={codex} portrait={portrait} onPick={noop} />);
   assert(/<button type="button"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"/.test(trigger), "the portrait is a closed popover trigger button");
   assert(trigger.includes('title="Change appearance for Ada"') && trigger.includes('aria-label="Change appearance for Ada"'), "the trigger is labelled");
   assert(trigger.includes("cursor-pointer") && trigger.includes("group-hover/avatar:opacity-100") && trigger.includes("group-focus-visible/avatar:"), "hover and focus indicators");
-  assert(trigger.includes("-left-0.5") && trigger.includes(">RS<"), "the swap badge sits bottom-left, clear of the role monogram");
+  assert(trigger.includes("-left-0.5") && trigger.includes('data-cli-logo="codex"'), "the swap badge sits bottom-left, clear of the CLI logo");
   assert(!trigger.includes('role="radiogroup"') && !trigger.includes('role="dialog"'), "no options render until the popover opens");
   // A span frame inside the button must keep its size: an inline .pcr-portrait collapsed to 0x0 in the browser.
   assert(/<button[^>]*class="group\/avatar relative inline-flex flex-none /.test(trigger), "the trigger wraps its portrait as an inline-flex box");

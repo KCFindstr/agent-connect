@@ -5,6 +5,8 @@
 //! - Tool names (`mcp__acr_world__<name>`) strictly < 64 chars
 //! - Call-time policy enforcement returning structured model-readable JSON denials (never transport errors)
 
+mod peers;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -22,7 +24,7 @@ use acr_core::domain::{
 use acr_core::coins::GiftKind;
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::SeatId;
-use acr_core::inbox::InboxKind;
+use acr_core::inbox::{ChainWaitReason, InboxItem, InboxKind};
 use acr_core::mailbox::{decode_cursor, MailboxKind, MailboxQuery, MAILBOX_MAX_LIMIT};
 use acr_core::policy::Principal;
 use acr_core::redaction::strip_bidi_overrides;
@@ -141,7 +143,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_look",
-            "Return a compact structured spatial summary of this agent's Project Pod, its peers (including read-only workspacePath and sessionPath when available), its stations, and nearby shared furniture it may walk to within `radius` tiles (default 18, clamped 4..=32). scope campus adds nearby neighboring pods (anonymized without paths while the Guild scopes agents to projects).",
+            "Return a compact structured spatial summary of this agent's Project Pod, its peers (including status, cached CLI quotaWindows and read-only workspacePath and sessionPath when available), its stations, and nearby shared furniture it may walk to within `radius` tiles (default 18, clamped 4..=32). scope campus adds nearby neighboring pods (anonymized without paths while the Guild scopes agents to projects).",
             json!({
                 "type": "object",
                 "properties": {
@@ -152,7 +154,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_list_agents",
-            "List agents in this Project Pod, or the whole campus (anonymized without paths for other pods while the Guild scopes agents to projects). Visible peers may have read-only workspacePath and sessionPath: read them to see their files or conversation. Your own entry has self true.",
+            "List agents in this Project Pod, or the whole campus (anonymized without paths for other pods while the Guild scopes agents to projects). Visible peers include status, transport, model, cached local CLI quotaWindows (named buckets, not all apply to every model), usageLimit when held, and read-only workspacePath and sessionPath when available. Your own entry has self true.",
             json!({
                 "type": "object",
                 "properties": {
@@ -594,6 +596,53 @@ impl WorldToolHandler {
         }
     }
 
+    /// The receipt fields that say where a stored message stands and what is known to hold it back.
+    /// The message is already stored, so a failed lookup leaves the reason out and is no error.
+    async fn message_wait_fields(
+        &self,
+        target: &SeatInstance,
+        item: &InboxItem,
+    ) -> Map<String, Value> {
+        use ChainWaitReason::*;
+
+        let mut fields = Map::new();
+        fields.insert("inboxState".into(), json!(item.state));
+        let mut known = match &self.runtime {
+            Some(runtime) => match runtime.peer_message_wait(target).await {
+                Ok(wait) => Some((wait.reason, wait.detail, wait.usage_limit)),
+                Err(error) => {
+                    tracing::warn!(%error, "could not tell what holds a message back");
+                    None
+                }
+            },
+            None => None,
+        };
+        // Only a stopped conversation gives a new message a reason of its own.
+        if let Some(stopped) = item.drop_reason.as_deref() {
+            let limit = known.and_then(|(_, _, limit)| limit);
+            known = Some((Some(NextTurn), None, limit));
+            fields.insert("waitDetail".into(), json!(stopped));
+        }
+        let Some((reason, detail, limit)) = known else {
+            return fields;
+        };
+        fields.insert("waitReason".into(), json!(reason));
+        if let Some(detail) = detail {
+            fields.insert("waitDetail".into(), json!(detail));
+        }
+        if let Some(limit) = limit {
+            fields.insert("usageLimit".into(), json!(limit));
+        }
+        let next = match reason {
+            Some(CliLimit) => "Stored, not read yet: the agent is at its usage limit and gets it after the limit resets. A reply arrives as a new message to you: do not wait, poll or resend.",
+            Some(CliNotReady) => "Stored, not read yet: the agent's CLI is not ready, so the agent gets it once the CLI is. A reply arrives as a new message to you: do not wait, poll or resend.",
+            Some(NextTurn | Stopped | Asleep | WakesOff) => "Stored, not read yet: it does not wake the agent, which gets it with its next turn. A reply arrives as a new message to you: do not wait, poll or resend.",
+            _ => return fields,
+        };
+        fields.insert("next".into(), json!(next));
+        fields
+    }
+
     fn over_room_limit(&self, seat_id: &str, action: RoomAction) -> Option<McpToolOutcome> {
         let wait = self
             .room_limits
@@ -853,26 +902,14 @@ impl WorldToolHandler {
                     .cloned()
                     .map(|p| (p.id.clone(), p))
                     .collect();
-                let peer_paths = self
-                    .resolve_peer_paths(scoped, &seats, &project_map)
+                let directory = self
+                    .peer_directory(scoped, &seats, &project_map)
                     .await?;
                 let objects = self.store.list_objects().await?;
                 let anchor = seat_anchor_tile(&seat, &objects);
                 let peer_entry = |s: &SeatInstance| {
-                    let mut entry = json!({
-                        "seatId": s.seat_id,
-                        "displayName": s.display_name,
-                        "role": s.seat_role,
-                        "stopped": s.user_paused
-                    });
-                    if let Some(paths) = peer_paths.get(&s.seat_id) {
-                        if let Some(ws) = &paths.workspace_path {
-                            entry["workspacePath"] = json!(ws);
-                        }
-                        if let Some(sp) = &paths.session_path {
-                            entry["sessionPath"] = json!(sp);
-                        }
-                    }
+                    let mut entry = directory.entry(s);
+                    entry["stopped"] = json!(s.user_paused);
                     entry
                 };
                 let peers: Vec<Value> = seats
@@ -1001,87 +1038,38 @@ impl WorldToolHandler {
                     .cloned()
                     .map(|p| (p.id.clone(), p))
                     .collect();
-                let peer_paths = self
-                    .resolve_peer_paths(scoped, &seats, &project_map)
+                let directory = self
+                    .peer_directory(scoped, &seats, &project_map)
                     .await?;
-                let finish_entry = |entry: &mut Value, seat_id: &SeatId| {
-                    if *seat_id == seat.seat_id {
-                        entry["self"] = json!(true);
-                    }
-                    if let Some(paths) = peer_paths.get(seat_id) {
-                        if let Some(ws) = &paths.workspace_path {
-                            entry["workspacePath"] = json!(ws);
+                let campus = scope == "campus";
+                let agents: Vec<_> = seats.iter()
+                    .filter(|s| campus || s.project_id == seat.project_id)
+                    .map(|s| {
+                        let same = s.project_id == seat.project_id;
+                        if scoped && !same {
+                            return json!({
+                                "seatId": s.seat_id, "displayName": OTHER_POD_PEER, "sameProject": false
+                            });
                         }
-                        if let Some(sp) = &paths.session_path {
-                            entry["sessionPath"] = json!(sp);
+                        let mut entry = directory.entry(s);
+                        if s.seat_id == seat.seat_id {
+                            entry["self"] = json!(true);
                         }
-                    }
-                };
-                if scope == "campus" && scoped {
-                    // Anonymized availability only for cross-project peers (§6.3): never leak
-                    // `workspacePath` or `sessionPath` for other-pod peers.
-                    let anon: Vec<Value> = seats
-                        .into_iter()
-                        .map(|s| {
-                            if s.project_id == seat.project_id {
-                                let mut entry = json!({
-                                    "seatId": s.seat_id,
-                                    "displayName": s.display_name,
-                                    "sameProject": true
-                                });
-                                finish_entry(&mut entry, &s.seat_id);
-                                entry
-                            } else {
-                                json!({ "seatId": s.seat_id, "displayName": OTHER_POD_PEER, "sameProject": false })
+                        if campus {
+                            entry["sameProject"] = json!(same);
+                            if !scoped {
+                                entry["projectId"] = json!(s.project_id);
+                                entry["projectName"] = json!(project_map.get(&s.project_id).map(|p| &p.name));
                             }
-                        })
-                        .collect();
-                    Ok(McpToolOutcome::ok(
-                        json!({ "scope": "campus", "projectScoped": true, "agents": anon }),
-                    ))
-                } else if scope == "campus" {
-                    let names: HashMap<String, String> = all_projects
-                        .into_iter()
-                        .map(|p| (p.id, p.name))
-                        .collect();
-                    let agents: Vec<Value> = seats
-                        .into_iter()
-                        .map(|s| {
-                            let mut entry = json!({
-                                "seatId": s.seat_id,
-                                "displayName": s.display_name,
-                                "role": s.seat_role,
-                                "modelFamily": s.canonical_model_family,
-                                "projectId": s.project_id,
-                                "projectName": names.get(&s.project_id),
-                                "sameProject": s.project_id == seat.project_id
-                            });
-                            finish_entry(&mut entry, &s.seat_id);
-                            entry
-                        })
-                        .collect();
-                    Ok(McpToolOutcome::ok(
-                        json!({ "scope": "campus", "projectScoped": false, "agents": agents }),
-                    ))
-                } else {
-                    let peers: Vec<Value> = seats
-                        .into_iter()
-                        .filter(|s| s.project_id == seat.project_id)
-                        .map(|s| {
-                            let mut entry = json!({
-                                "seatId": s.seat_id,
-                                "displayName": s.display_name,
-                                "role": s.seat_role,
-                                "modelFamily": s.canonical_model_family
-                            });
-                            finish_entry(&mut entry, &s.seat_id);
-                            entry
-                        })
-                        .collect();
-                    Ok(McpToolOutcome::ok(
-                        json!({ "scope": "project", "projectScoped": scoped, "agents": peers }),
-                    ))
-                }
+                        }
+                        entry
+                    })
+                    .collect();
+                Ok(McpToolOutcome::ok(json!({
+                    "scope": if campus { "campus" } else { "project" },
+                    "projectScoped": scoped,
+                    "agents": agents
+                })))
             }
             "world_speak" => {
                 let text = room_text(args.get("text").and_then(Value::as_str), 240);
@@ -1444,6 +1432,12 @@ impl WorldToolHandler {
                     }
                     Err(error) => return Err(error),
                 };
+                let item = items.first();
+                // Read before the dispatch loop runs: a wake for this message makes the seat busy.
+                let wait = match item {
+                    Some(item) => self.message_wait_fields(&target, item).await,
+                    None => Map::new(),
+                };
                 self.notify_inbox();
                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                     project_id: post.project_id.clone(),
@@ -1455,18 +1449,21 @@ impl WorldToolHandler {
                         target: format!("seat:{}", target.seat_id),
                     });
                 }
-                let inbox_id = items.first().map(|item| item.id.as_str());
-                Ok(McpToolOutcome::ok(json!({
+                let mut receipt = json!({
                     "queued": true,
                     "next": "The agent gets it automatically. A reply arrives as a new message to you: do not wait, poll or resend.",
                     "deliveryPostId": post.post_id,
-                    "inboxId": inbox_id,
+                    "inboxId": item.map(|item| item.id.as_str()),
                     "toSeatId": target.seat_id,
                     "crossProject": cross_project,
                     "mode": mode,
                     "truncated": truncated,
                     "limit": acr_core::sqlite::inbox::PEER_MESSAGE_LIMIT
-                })))
+                });
+                for (key, value) in wait {
+                    receipt[key] = value;
+                }
+                Ok(McpToolOutcome::ok(receipt))
             }
             "board_list_artifacts" => {
                 let limit = args
@@ -3144,6 +3141,16 @@ mod tests {
         .unwrap();
 
         let caller: SeatId = "seat-claude-lead".into();
+        daemon.store().upsert_account_quota(&acr_core::ledgers::AccountQuotaRecord {
+            provider: "openai-codex".into(),
+            account_id: "local".into(),
+            limit_bucket: "codex:five_hour".into(),
+            utilization: Some(0.3125),
+            resets_at: None,
+            source: "test".into(),
+            observed_at: chrono::Utc::now(),
+            confidence: acr_core::ledgers::QuotaConfidence::Authoritative,
+        }).await.unwrap();
         let mut campus_args = Map::new();
         campus_args.insert("scope".into(), json!("campus"));
 
@@ -3168,6 +3175,12 @@ mod tests {
         assert_eq!(other_peer["displayName"], json!(OTHER_POD_PEER));
         assert!(other_peer.get("workspacePath").is_none());
         assert!(other_peer.get("sessionPath").is_none());
+        assert!(other_peer.get("status").is_none());
+        assert!(other_peer.get("quotaWindows").is_none());
+        let codex = agents.iter().find(|a| a["harness"] == "codex").unwrap();
+        assert!(codex["status"].is_string());
+        assert_eq!(codex["quotaWindows"][0]["remainingPercent"], 68.75);
+        assert!(codex["quotaWindows"][0].get("accountId").is_none());
 
         let scoped_look = daemon
             .tools()

@@ -1,5 +1,5 @@
-/** Compact Pocket HUD: Guild Crest, Guild Coins, session action, and the globe language picker. */
-import { LockKeyhole, LogOut, RefreshCw } from "lucide-react";
+/** Compact Pocket HUD: Guild Crest, Guild Coins, history search, session action, and the globe language picker. */
+import { LockKeyhole, LogOut, RefreshCw, Search } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
@@ -20,6 +20,7 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
   const rehydrate = useGuildStore((state) => state.rehydrate);
   const showRetry = connectionState === "offline" || hydration === "error";
   const setStatsOpen = useUiStore((state) => state.setStatsOpen);
+  const canSearch = useGuildStore((state) => state.capabilities.historySearch);
 
   return (
     <header data-campus-hud-obstacle="true" className="pcr-panel pcr-panel--glass flex flex-none flex-row items-center gap-2 rounded-none border-x-0 border-t-0 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2">
@@ -45,6 +46,9 @@ export function PocketTopBar({ live, onSessionAction }: { live: boolean; onSessi
       <GuildButton size="sm" variant="ghost" leadingIcon={<span data-coin-total-icon="" className="inline-flex"><GuildAssetIcon name="coin" size={16} /></span>} aria-label={`${t("hud.guildCoins")}: ${coins}`} onClick={() => setStatsOpen(true, "careers")} className="pcr-tabular" data-coin-total-anchor="">
         {compact(shownCoins)}
       </GuildButton>
+      {canSearch ? (
+        <GuildButton size="sm" variant="wood" iconOnly aria-label={t("search.title")} title={t("search.title")} onClick={() => useUiStore.getState().setSearchOpen(true)}><Search /></GuildButton>
+      ) : null}
       {live ? (
         <GuildButton size="sm" variant="wood" iconOnly aria-label={t("pocket.signOut")} title={t("pocket.signOut")} onClick={onSessionAction}><LogOut /></GuildButton>
       ) : (

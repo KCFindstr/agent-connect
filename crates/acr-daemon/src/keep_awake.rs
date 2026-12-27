@@ -261,10 +261,12 @@ mod readiness_tests {
             "UPDATE projects SET agent_wakes = 1 WHERE id = 'proj-starter-guild'",
         )
         .await;
+        // A wake queued just before its agent met a limit waits like any other turn.
         let quota_held = ["seat-claude-lead".into()];
-        assert!(store.has_runnable_work(&quota_held).await.unwrap());
+        assert!(!store.has_runnable_work(&quota_held).await.unwrap());
+        assert!(store.has_runnable_work(&[]).await.unwrap());
         assert!(store
-            .claim_next_ready_operation(&quota_held)
+            .claim_next_ready_operation(&[])
             .await
             .unwrap()
             .is_some());

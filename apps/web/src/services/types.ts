@@ -60,6 +60,7 @@ import type {
   InlineHtmlPreviewHandle,
   InterruptTurnPayload,
   InterruptTurnResponse,
+  CancelQuotaResumeResponse,
   IsoTimestamp,
   MessageMode,
   OpenPreviewWebviewPayload,
@@ -333,6 +334,8 @@ export interface ChatAgentExchangeEntry extends ChatEntryBase {
   peerLabel: string;
   mode: MessageMode | "answer";
   text: string;
+  /** Shared by the copies of one Whiteboard post, one per recipient. */
+  postId?: string;
 }
 
 export interface ChatCommandResultEntry extends ChatEntryBase {
@@ -373,6 +376,12 @@ export interface ChatScheduledWakeEntry extends ChatEntryBase {
   promptKey: BuiltinWakePrompt | null;
 }
 
+/** System marker for a turn that continues after the usage limit reset. */
+export interface ChatQuotaResumeEntry extends ChatEntryBase {
+  kind: "quota_resume";
+  seatId: SeatId;
+}
+
 export type ChatEntry =
   | ChatMessageEntry
   | ChatToolCallEntry
@@ -381,6 +390,7 @@ export type ChatEntry =
   | ChatActivityEntry
   | ChatStatusEntry
   | ChatScheduledWakeEntry
+  | ChatQuotaResumeEntry
   | (ChatEntryBase & { kind: "plan"; seatId: SeatId; turnId: string; text: string })
   | ChatAgentExchangeEntry
   | ChatCommandResultEntry;
@@ -432,7 +442,7 @@ export type DaemonClientEvent =
   | { kind: "agent_speech"; seatId: SeatId; text: string | null; emotion: string | null }
   | { kind: "agent_emote"; seatId: SeatId; emote: string }
   | { kind: "agent_move"; seatId: SeatId; target: string }
-  | { kind: "agent_message"; fromSeatId: SeatId; toSeatId: SeatId; mode: InboxKind; preview: string; text?: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
+  | { kind: "agent_message"; fromSeatId: SeatId; toSeatId: SeatId; mode: InboxKind; preview: string; text?: string; inboxId?: string; postId?: string; inboxState?: InboxState; rootId?: string }
   | Extract<DaemonEvent, { kind: "causal_chain_updated" | "causal_chain_long" | "turn_policy_interrupted" | "seat_notice" }>
   | { kind: "chime"; chime: "approval" | "complete" | "mention" };
 
@@ -530,6 +540,8 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
 
   /** Stop the seat's in-flight turn (`interrupt_turn` / `POST /seats/:seatId/interrupt`). */
   interruptTurn(payload: InterruptTurnPayload): Promise<InterruptTurnResponse>;
+  /** Do not continue this turn when the usage limit resets. */
+  cancelQuotaResume(seatId: SeatId, operationId: string): Promise<CancelQuotaResumeResponse>;
   /** Start an ephemeral read-only `/btw` side question without touching chat history or active turns. */
   startBtwQuestion(seatId: SeatId, prompt: string): Promise<BtwStartResult>;
   /** Cancel an active `/btw` side question. */

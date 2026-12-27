@@ -617,8 +617,8 @@ impl RuntimeManager {
         }
 
         let driver = self.drivers.read().await.get(seat.harness);
-        if let Some((reason, retry_at)) = self.inbox_cli_wait(seat, driver, now).await {
-            if retry_at.is_none() && self.is_inbox_probe_pending(seat.harness).await {
+        if let Some((reason, retry_at)) = self.cli_wait(seat, driver, now).await {
+            if retry_at.is_none() && self.is_cli_probe_pending(seat.harness).await {
                 // Initial health probe just started; recheck shortly without advancing or logging a skip.
                 return Ok(Some(now_ms.saturating_add(1_000)));
             }
@@ -802,34 +802,13 @@ impl RuntimeManager {
             .store
             .note_seat_scheduled_wake_started(&seat.seat_id, now.timestamp_millis())
             .await;
-        let mut entries = vec![ChatEntry {
-            id: format!("scheduled-wake-{}", op.op_id),
-            seq: 0,
-            seat_id: seat.seat_id.clone(),
-            project_id: seat.project_id.clone(),
-            thread_key: seat.seat_id.clone(),
-            turn_id: op
-                .harness_turn_id
-                .clone()
-                .unwrap_or_else(|| op.op_id.clone()),
-            created_at: now,
-            updated_at: now,
-            rewound_at: None,
-            turn_status: ChatTurnStatus::Completed,
-            truncated: false,
-            content: ChatContent::ScheduledWake { prompt_key },
-            attachments: Vec::new(),
-        }];
-        if self
-            .store
-            .write_chat_batch(&op.op_id, &mut entries)
-            .await
-            .is_ok()
-        {
-            if let Some(entry) = entries.into_iter().next() {
-                broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
-            }
-        }
+        self.write_turn_marker(
+            seat,
+            op,
+            "scheduled-wake",
+            ChatContent::ScheduledWake { prompt_key },
+        )
+        .await;
         let detail = prompt_key
             .map(|key| key.as_str().to_string())
             .unwrap_or_else(|| "custom".to_string());
@@ -843,6 +822,45 @@ impl RuntimeManager {
             Some(detail),
         )
         .await;
+    }
+
+    /// Shows in the chat why a turn that no one asked for just now has started.
+    pub(super) async fn write_turn_marker(
+        &self,
+        seat: &SeatInstance,
+        op: &OperationRecord,
+        id_prefix: &str,
+        content: ChatContent,
+    ) {
+        let now = Utc::now();
+        let mut entries = vec![ChatEntry {
+            id: format!("{id_prefix}-{}", op.op_id),
+            seq: 0,
+            seat_id: seat.seat_id.clone(),
+            project_id: seat.project_id.clone(),
+            thread_key: seat.seat_id.clone(),
+            turn_id: op
+                .harness_turn_id
+                .clone()
+                .unwrap_or_else(|| op.op_id.clone()),
+            created_at: now,
+            updated_at: now,
+            rewound_at: None,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            content,
+            attachments: Vec::new(),
+        }];
+        if self
+            .store
+            .write_chat_batch(&op.op_id, &mut entries)
+            .await
+            .is_ok()
+        {
+            if let Some(entry) = entries.into_iter().next() {
+                broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
+            }
+        }
     }
 
     async fn set_snapshot_next_wake(&self, seat_id: &str, next: Option<DateTime<Utc>>) {

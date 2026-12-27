@@ -6,13 +6,14 @@ import { useI18n } from "../../i18n";
 import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import type { UsageGroup, UsageSlice } from "./usageMath";
+import { sampleTokenBreakdown, totalInputTokens } from "./usageMath";
 
 function Th({ children, end = false }: { children: ReactNode; end?: boolean }): ReactElement {
   return <th scope="col" className={cx("px-2 py-1.5 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase", end ? "text-end" : "text-start")}>{children}</th>;
 }
 
 function Td({ children, end = false, mono = false }: { children: ReactNode; end?: boolean; mono?: boolean }): ReactElement {
-  return <td className={cx("px-2 py-1.5 align-middle text-[12.5px] text-ink", end && "pcr-tabular text-end", mono && "font-mono")}>{children}</td>;
+  return <td className={cx("px-2 py-1.5 align-middle text-[12.5px] text-ink", end && "pcr-tabular text-end whitespace-nowrap", mono && "font-mono")}>{children}</td>;
 }
 
 interface SliceContext {
@@ -70,11 +71,11 @@ export function UsageSliceTable({ slices, ...context }: SliceContext & { slices:
                   <span aria-hidden="true" className="h-2 w-20 flex-none overflow-hidden rounded-full bg-sky/15">
                     <span className="block h-full rounded-full bg-sky-deep" style={{ width: `${slice.share * 100}%` }} />
                   </span>
-                  <span className="pcr-tabular w-9 text-end text-[12px] font-bold text-ink-soft">{percent(slice.share)}</span>
+                  <span className="pcr-tabular min-w-10 whitespace-nowrap text-end text-[12px] font-bold text-ink-soft">{percent(slice.share)}</span>
                 </span>
               </Td>
               <Td end>{slice.totals.turns}</Td>
-              <Td end>{compact(slice.totals.input)}</Td>
+              <Td end>{compact(totalInputTokens(slice.totals))}</Td>
               <Td end>{compact(slice.totals.output)}</Td>
               <Td end>{slice.cacheHitRatio === null ? "-" : percent(slice.cacheHitRatio)}</Td>
               <Td end>{formatUsd(locale, slice.costUsd)}</Td>
@@ -117,7 +118,7 @@ export function UsageSampleTable({ samples, seatsById }: { samples: readonly Usa
               <Td mono>
                 <span title={sample.harnessTurnId}>{sample.harnessTurnId.length > 14 ? `${sample.harnessTurnId.slice(0, 13)}…` : sample.harnessTurnId}</span>
               </Td>
-              <Td end>{compact(sample.inputTokens)}</Td>
+              <Td end>{compact(totalInputTokens(sampleTokenBreakdown(sample)))}</Td>
               <Td end>{compact(sample.outputTokens)}</Td>
               <Td end>{compact(sample.cacheReadTokens)}</Td>
               <Td end>{compact(sample.cacheWriteTokens)}</Td>

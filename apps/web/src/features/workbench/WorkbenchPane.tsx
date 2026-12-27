@@ -58,11 +58,13 @@ function SeatScopedPane({ groupId, tab }: { groupId: string; tab: WorkbenchTab }
   const child = useSubagent(seatId, childId);
   const selectedChildId = useUiStore((state) => (state.selectedSeatId === seatId ? state.selectedChildId : null));
   const switchTabKind = useUiStore((state) => state.switchWorkbenchTabKind);
+  const pocketHosted = useUiStore((state) => state.pocketHosted);
   if (!seat) return <Unavailable />;
 
-  const onSelectTab = (nextTab: InspectorTab): void => {
-    switchTabKind(groupId, tab.id, INSPECTOR_TAB_KIND[nextTab], { clearChild: true });
-  };
+  // The phone's sheet has no tab to switch: there the header opens the section itself.
+  const onSelectTab = pocketHosted
+    ? undefined
+    : (nextTab: InspectorTab): void => switchTabKind(groupId, tab.id, INSPECTOR_TAB_KIND[nextTab], { clearChild: true });
 
   const header = (
     <div className="@container flex min-w-0 flex-1 items-center gap-1.5">

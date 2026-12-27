@@ -1439,11 +1439,10 @@
     color: var(--m3-on-primary-container);
     text-shadow: none;
   }
-  :root[data-guild-theme="modern"] .pcr-portrait-monogram {
+  :root[data-guild-theme="modern"] .pcr-portrait-cli {
     border: 1.5px solid var(--m3-card);
     background: var(--tone);
     color: var(--tone-on);
-    text-shadow: none;
     box-shadow: none;
   }
   :root[data-guild-theme="modern"] .pcr-portrait-crown {

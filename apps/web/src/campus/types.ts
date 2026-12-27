@@ -10,6 +10,7 @@ import type {
   CampusSnapshot,
   CollaborationMode,
   GridCoord,
+  HarnessKind,
   ObjectId,
   PresetId,
   ProjectId,
@@ -794,7 +795,7 @@ export interface NameplateOverlayItem extends SeatOverlayItemBase {
   kind: "nameplate";
   displayName: string;
   isLead: boolean;
-  roleMonogram: string;
+  harness: HarnessKind;
   podShapeGlyph: string | null;
   podAccentColor: string | null;
   stateTone: OverlayStateTone;

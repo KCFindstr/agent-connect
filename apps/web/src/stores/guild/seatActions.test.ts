@@ -1,5 +1,5 @@
-/** Behavioral tests for `createSeatActions().interruptSeat` turn-ID fencing across autonomous wakes. */
-import type { ApprovalRecord, SeatRuntimeSnapshot } from "@acr/shared-types";
+/** Behavioral tests for `createSeatActions().interruptSeat`: a stop only reaches the turn it was meant for. */
+import type { ApprovalRecord, InterruptTurnPayload, SeatRuntimeSnapshot } from "@acr/shared-types";
 
 import type { DaemonClient } from "../../services";
 import { DaemonClientError } from "../../services";
@@ -277,6 +277,87 @@ export async function runSeatActionsTests(): Promise<{ passed: number }> {
       });
       await useGuildStore.getState().interruptSeat(seatId);
       assert(received.length === 1 && received[0] === "human-turn-99", `expected human-turn-99, got ${String(received[0])}`);
+      passed += 1;
+    }
+
+    // 5) A prompt that is still starting has no turn ID. Its stop names the operation, a retry after a
+    //    failed send keeps target and request ID, and a late one is refused once the next prompt runs.
+    {
+      const seatId = SEAT_CLAUDE;
+      let liveOperationId = "op-starting";
+      let offline = true;
+      let stopped = 0;
+      const received: Array<Pick<InterruptTurnPayload, "expectedOperationId" | "expectedTurnId" | "clientRequestId">> = [];
+      const client: DaemonClient = {
+        ...baseDemo,
+        subscribe: () => () => undefined,
+        dispose: () => undefined,
+        interruptTurn: async ({ expectedOperationId, expectedTurnId, clientRequestId }) => {
+          received.push({ expectedOperationId, expectedTurnId, clientRequestId });
+          if (offline) throw new DaemonClientError("SERVICE_UNAVAILABLE", "offline");
+          if (expectedOperationId !== liveOperationId) throw new DaemonClientError("CONFLICT", "the prompt is over");
+          stopped += 1;
+          return { interrupted: true };
+        },
+      };
+      const show = (opId: string): void => {
+        useGuildStore.setState({
+          transportMode: "tauri",
+          hydration: "ready",
+          capabilities: { ...previousState.capabilities, interruptTurn: true, runtimeDetail: "full" },
+          snapshot: {
+            ...demoSnapshot,
+            runtimes: demoSnapshot.runtimes.map((r) =>
+              r.seatId === seatId
+                ? {
+                    ...r,
+                    transport: "connected",
+                    binding: "bound",
+                    userPaused: false,
+                    activeAutonomousTurnId: null,
+                    activeOperation: {
+                      opId,
+                      seatId,
+                      clientRequestId: `req-${opId}`,
+                      kind: "user_prompt",
+                      state: "dispatching",
+                      harnessTurnId: null,
+                      daemonEpoch: 1,
+                      summary: null,
+                      createdAt: "2026-01-01T00:00:00Z",
+                      terminalAt: null,
+                    },
+                    pendingApprovals: [],
+                  }
+                : r,
+            ),
+          },
+        });
+      };
+      installClient(client, () => undefined);
+      show("op-starting");
+      const { interruptSeat } = useGuildStore.getState();
+      await interruptSeat(seatId);
+      offline = false;
+      liveOperationId = "op-next";
+      await interruptSeat(seatId);
+      const [first, retry] = received;
+      assert(
+        received.length === 2 && first?.expectedOperationId === "op-starting" && first.expectedTurnId === null,
+        "a stop for a starting prompt names its operation",
+      );
+      assert(
+        retry?.expectedOperationId === "op-starting" && retry.clientRequestId === first?.clientRequestId,
+        "a retry keeps its target and request ID",
+      );
+      assert(stopped === 0, "a late stop must not reach the next prompt");
+
+      show("op-next");
+      await interruptSeat(seatId);
+      assert(
+        stopped === 1 && received[2]?.expectedOperationId === "op-next" && received[2].clientRequestId !== first?.clientRequestId,
+        "the next prompt gets its own stop",
+      );
       passed += 1;
     }
 

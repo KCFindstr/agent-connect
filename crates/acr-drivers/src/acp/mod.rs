@@ -52,7 +52,7 @@ use crate::protocol::{
 use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event, AbortOnDrop,
-    BoundedEventPublisher, EventPublisherMsg, PublisherExitGuard, TryPushBatchErr, FRAME_CANCELLED,
+    BoundedEventPublisher, TryPushBatchErr, FRAME_CANCELLED,
     FRAME_QUEUED, FRAME_WRITING,
 };
 
@@ -609,11 +609,14 @@ impl GenericAcpDriver {
         let pub_delta_tx = delta_tx.clone();
         let pub_fence = Arc::clone(&fence_shared);
         let pub_sdk_slot = Arc::clone(&sdk_slot);
+        // The SDK reader must remain free to resolve the write receipt while a
+        // very fast agent fills the bounded live queue. Gate publication only.
+        let prompt_ack = Arc::new(Mutex::new(()));
+        let publish_after_ack = Arc::clone(&prompt_ack);
         let pub_fault_tx = fault_tx.clone();
         let pub_startup_done = startup_done_tx.clone();
         let pub_reader_cancel = reader_cancel_tx.clone();
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
-            let _exit_guard = PublisherExitGuard::new(pub_queue_task.clone());
             let close_sdk = || {
                 if let Some(sdk) = pub_sdk_slot
                     .lock()
@@ -624,96 +627,28 @@ impl GenericAcpDriver {
                     sdk.close_transport();
                 }
             };
-            while let Some(msg) = pub_queue_task.recv().await {
-                match msg {
-                    EventPublisherMsg::StartupFlush(events) => {
-                        for (is_ctrl, ev) in events {
-                            if let Err(err) =
-                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
-                            {
-                                let reason = format!("ACP control publisher faulted: {err}");
-                                pub_queue_task.mark_faulted();
-                                let _ = pub_startup_done.send(true);
-                                let _ = pub_reader_cancel.send(true);
-                                close_sdk();
-                                let fence_snap = pub_fence.lock().await.clone();
-                                emit_fault_bounded(
-                                    &pub_control_tx,
-                                    fence_snap,
-                                    reason.clone(),
-                                    true,
-                                )
-                                .await;
-                                let _ = pub_fault_tx.send(Some(reason));
-                                return;
-                            }
-                        }
-                        pub_queue_task.finish_startup();
-                        let _ = pub_startup_done.send(true);
-                    }
-                    EventPublisherMsg::LiveBatch { events, .. } => {
-                        for (is_ctrl, ev) in events {
-                            if let Err(err) =
-                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
-                            {
-                                let reason = format!("ACP control publisher faulted: {err}");
-                                pub_queue_task.mark_faulted();
-                                let _ = pub_startup_done.send(true);
-                                let _ = pub_reader_cancel.send(true);
-                                close_sdk();
-                                let fence_snap = pub_fence.lock().await.clone();
-                                emit_fault_bounded(
-                                    &pub_control_tx,
-                                    fence_snap,
-                                    reason.clone(),
-                                    true,
-                                )
-                                .await;
-                                let _ = pub_fault_tx.send(Some(reason));
-                                return;
-                            }
-                        }
-                    }
-                    EventPublisherMsg::TransportFault { fence, reason } => {
-                        let _ = pub_startup_done.send(true);
-                        let _ = pub_reader_cancel.send(true);
-                        close_sdk();
-                        emit_fault_bounded(&pub_control_tx, fence, reason.clone(), true).await;
-                        let _ = pub_fault_tx.send(Some(reason));
-                        return;
-                    }
-                    EventPublisherMsg::OrderedEvents { events, done } => {
-                        for (is_ctrl, ev) in events {
-                            let is_turn_terminal =
-                                matches!(ev.event, DriverEvent::TurnTerminal { .. });
-                            if let Err(err) =
-                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
-                            {
-                                let _ = done.send(false);
-                                let reason = if is_turn_terminal {
-                                    format!("ACP TurnTerminal control publisher faulted: {err}")
-                                } else {
-                                    format!("ACP control publisher faulted: {err}")
-                                };
-                                pub_queue_task.mark_faulted();
-                                let _ = pub_startup_done.send(true);
-                                let _ = pub_reader_cancel.send(true);
-                                close_sdk();
-                                let fence_snap = pub_fence.lock().await.clone();
-                                emit_fault_bounded(
-                                    &pub_control_tx,
-                                    fence_snap,
-                                    reason.clone(),
-                                    true,
-                                )
-                                .await;
-                                let _ = pub_fault_tx.send(Some(reason));
-                                return;
-                            }
-                        }
-                        let _ = done.send(true);
-                    }
-                }
+            if let Some(fault) = pub_queue_task
+                .drain_to(
+                    "ACP",
+                    &pub_control_tx,
+                    &pub_delta_tx,
+                    &pub_startup_done,
+                    |events| async {
+                        let _published = publish_after_ack.lock().await;
+                        Ok(events)
+                    },
+                )
+                .await
+            {
+                let _ = pub_startup_done.send(true);
+                let _ = pub_reader_cancel.send(true);
+                close_sdk();
+                let fence = match fault.fence {
+                    Some(fence) => fence,
+                    None => pub_fence.lock().await.clone(),
+                };
+                emit_fault_bounded(&pub_control_tx, fence, fault.reason.clone(), true).await;
+                let _ = pub_fault_tx.send(Some(fault.reason));
             }
         }));
 
@@ -1719,6 +1654,7 @@ impl GenericAcpDriver {
             supports_close,
             first_prompt_guide: std::sync::Mutex::new(first_prompt_guide),
             dispatch_permit: Arc::new(Mutex::new(())),
+            prompt_ack,
             policy_epoch,
             turn_epoch,
             sdk,
@@ -2919,6 +2855,7 @@ struct AcpSession {
     first_prompt_guide: std::sync::Mutex<Option<String>>,
     /// Single cutover gate serializing prompt enqueue, `session/cancel`, and `SetApprovalMode` (`P0.6`).
     dispatch_permit: Arc<Mutex<()>>,
+    prompt_ack: Arc<Mutex<()>>,
     /// Atomic policy epoch incremented on `SetApprovalMode` to revoke queued reader auto-grants (`P0.6`).
     policy_epoch: Arc<AtomicU64>,
     /// Atomic turn epoch incremented on turn terminal/cancel to revoke stale reader auto-grants (`P0.4`).
@@ -3049,7 +2986,7 @@ impl AcpSession {
             None
         };
 
-        let (rpc_id, rx, finalizer_guard) = {
+        let (rpc_id, rx, finalizer_guard, publish_gate) = {
             let _permit = self.dispatch_permit.lock().await;
             {
                 let mut norm = self.normalizer.lock().await;
@@ -3132,6 +3069,7 @@ impl AcpSession {
                 }
             };
             let rpc_id = prepared.rpc_id();
+            let publish_gate = self.prompt_ack.lock().await;
             let (write_ack_rx, rx, finalizer_guard) = {
                 let mut norm = self.normalizer.lock().await;
                 norm.in_flight_prompt_rpcs.insert(rpc_id.clone());
@@ -3180,7 +3118,7 @@ impl AcpSession {
                 drop(finalizer_guard);
                 return Err(err);
             }
-            (rpc_id, rx, finalizer_guard)
+            (rpc_id, rx, finalizer_guard, publish_gate)
         };
         // `_permit` is dropped BEFORE sending `TurnAcknowledged` (`P1.10`).
         // The reserved permit guarantees instant delivery once the prompt write has flushed.
@@ -3208,6 +3146,7 @@ impl AcpSession {
             });
         }
 
+        drop(publish_gate);
         self.spawn_lead_prompt_waiter(turn_id, rpc_id, rx, finalizer_guard, false, None, None);
         Ok(())
     }
@@ -3616,7 +3555,7 @@ impl AcpSession {
                         acks.push((cid.clone(), active_sub.authoritative_conversation_id.clone()));
                     }
                 }
-                let mut subagent_events = wire::drain_active_subagent_events(
+                let subagent_events = wire::drain_active_subagent_events(
                     &fence,
                     &mut norm,
                     EventOrigin::LiveTurn,
@@ -3626,11 +3565,8 @@ impl AcpSession {
                 // Every closed request gets an answer: an agent may still wait for it.
                 let closed_ids = norm.take_settled_permissions();
                 sdk.revoke_permission_responders(&closed_ids, !timed_out);
-                subagent_events.extend(wire::permission_closed_events(
-                    &fence,
-                    closed_ids,
-                    Utc::now(),
-                ));
+                let mut closed = wire::permission_closed_events(&fence, closed_ids, Utc::now());
+                closed.extend(subagent_events);
                 let settled_bg = if outcome == TurnOutcome::Completed {
                     let settled: Vec<String> =
                         norm.turn_in_progress_bg_tool_calls.drain().collect();
@@ -3642,7 +3578,7 @@ impl AcpSession {
                     norm.turn_in_progress_bg_tool_calls.clear();
                     Vec::new()
                 };
-                (settled_bg, subagent_events, acks)
+                (settled_bg, closed, acks)
             };
             turn_settled.notify_waiters();
             for (child_id, auth_conv_id) in drained_subagent_acks {
@@ -6852,7 +6788,7 @@ mod acp_fork_tests {
         let pub_queue = BoundedEventPublisher::new();
         let worker_queue = pub_queue.clone();
         let publisher = tokio::spawn(async move {
-            let _guard = PublisherExitGuard::new(worker_queue.clone());
+            let _guard = crate::transport::PublisherExitGuard::new(worker_queue.clone());
             // Exit immediately without processing queued ordered events.
             tokio::task::yield_now().await;
         });

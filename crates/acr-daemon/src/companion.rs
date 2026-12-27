@@ -2034,6 +2034,10 @@ pub fn build_companion_router(
             post(interrupt_seat_turn_handler),
         )
         .route(
+            "/api/v1/seats/{seat_id}/quota-resume/cancel",
+            post(cancel_quota_resume_handler),
+        )
+        .route(
             "/api/v1/seats/{seat_id}/btw",
             post(start_btw_question_handler),
         )
@@ -3607,6 +3611,8 @@ struct CompanionInterruptRequest {
     #[serde(default)]
     thread_scope: Option<ThreadScope>,
     #[serde(default)]
+    expected_operation_id: Option<acr_core::ids::OperationId>,
+    #[serde(default)]
     expected_turn_id: Option<String>,
     #[serde(default)]
     client_request_id: Option<String>,
@@ -3639,26 +3645,63 @@ async fn interrupt_seat_turn_handler(
         .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
         .await
         .map_err(map_error_response)?;
-    let (scope, expected_turn_id, client_request_id) = match body {
+    let (scope, expected, client_request_id) = match body {
         Some(Json(b)) => (
             b.thread_scope.unwrap_or(ThreadScope::Lead),
-            b.expected_turn_id,
+            acr_core::runtime::ExpectedTurn {
+                operation_id: b.expected_operation_id,
+                turn_id: b.expected_turn_id,
+            },
             b.client_request_id,
         ),
-        None => (ThreadScope::Lead, None, None),
+        None => (ThreadScope::Lead, Default::default(), None),
     };
     let interrupted = state
         .daemon
-        .interrupt_turn(
-            &principal,
-            &seat_id,
-            scope,
-            expected_turn_id,
-            client_request_id,
-        )
+        .interrupt_turn(&principal, &seat_id, scope, expected, client_request_id)
         .await
         .map_err(map_error_response)?;
     Ok(Json(CompanionInterruptResponse { interrupted }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionCancelQuotaResumeRequest {
+    operation_id: acr_core::ids::OperationId,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionCancelQuotaResumeResponse {
+    cancelled: bool,
+}
+
+async fn cancel_quota_resume_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+    Json(body): Json<CompanionCancelQuotaResumeRequest>,
+) -> Result<Json<CompanionCancelQuotaResumeResponse>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    // A device that may stop a turn may also stop it from continuing.
+    if require_scope(&principal, "companion:write").is_err() {
+        require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    }
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let cancelled = state
+        .daemon
+        .cancel_quota_resume(&principal, &seat_id, &body.operation_id)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(CompanionCancelQuotaResumeResponse { cancelled }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -5730,6 +5773,7 @@ mod chat_scope_tests {
                 peer_label: "GPT".into(),
                 mode: "ask".into(),
                 text: "same-project secret".into(),
+                post_id: None,
             },
         }];
         store
@@ -5760,6 +5804,7 @@ mod chat_scope_tests {
                 peer_label: "Beta Lead".into(),
                 mode: "handoff".into(),
                 text: "cross-project secret".into(),
+                post_id: None,
             },
         }];
         store
@@ -5859,7 +5904,6 @@ mod chat_scope_tests {
                 to_seat_id: to.into(),
                 mode: InboxKind::Ask,
                 preview: "p".into(),
-                text: Some("t".into()),
                 inbox_id: Some(inbox_id.into()),
                 inbox_state: Some(acr_core::inbox::InboxState::Pending),
                 root_id: Some("root".into()),

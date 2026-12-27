@@ -1,5 +1,6 @@
 import type { ApprovalRecord, OperationRecord, SeatRuntimeSnapshot } from "@acr/shared-types";
 
+import { SUMMARY_OP_ID_PREFIX } from "../../services/companionSnapshot";
 import { canInterrupt, isSeatTurnRunning, resolveLeadStopTarget } from "./useSeatControls";
 
 function assert(condition: unknown, message: string): void {
@@ -161,6 +162,11 @@ export function runSeatControlsTests(): { passed: number } {
   for (const state of ["dispatching", "accepted", "cancelling"] as const) {
     const human = makeRuntime({ derivedAnimation: "ready_hot", activeOperation: makeOp(state, state === "dispatching" ? null : "human-1") });
     assert(isSeatTurnRunning(human) && canInterrupt(human, true, "full"), `active op (${state}) is interruptible`);
+    const target = resolveLeadStopTarget(human);
+    assert(
+      target?.expectedOperationId === "op-1" && target.expectedTurnId === (state === "dispatching" ? null : "human-1"),
+      `active op (${state}) names itself, with its turn once it has one`,
+    );
   }
   const completedOp = makeRuntime({ derivedAnimation: "ready_hot", activeOperation: makeOp("completed") });
   assert(!isSeatTurnRunning(completedOp) && !canInterrupt(completedOp, true, "full"), "terminal op is not interruptible");
@@ -168,6 +174,12 @@ export function runSeatControlsTests(): { passed: number } {
   // 5) Summary runtime detail still allows daemon-mediated interrupt attempts.
   assert(canInterrupt(null, true, "summary"), "summary runtime delegates to daemon");
   assert(!canInterrupt(null, true, "full"), "null full runtime is not interruptible");
+  const summary = makeRuntime({ activeOperation: { ...makeOp("accepted"), opId: `${SUMMARY_OP_ID_PREFIX}seat-claude:turn-1` } });
+  const summaryTarget = resolveLeadStopTarget(summary);
+  assert(
+    summaryTarget?.expectedOperationId === null && summaryTarget.expectedTurnId === "turn-1",
+    "a summary view names the turn, never its made-up operation ID",
+  );
 
   return { passed: 5 };
 }

@@ -16,7 +16,7 @@ import type {
 } from "./harnessHealth";
 import type { HarnessKind, ModelDefaults } from "./domain";
 import type { CompanionSeatPersona, CustomPersona, HealthProblem, SeatPersona, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
-import type { ModelChange, OperationKind, PromptOptions } from "./runtime";
+import type { ModelChange, OperationKind, PromptOptions, QuotaResume } from "./runtime";
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
 import type { ActivityWireEntry } from "./activity";
 import type { WakePromptTemplate } from "./autoWake";
@@ -198,6 +198,7 @@ export interface CompanionSeatSummary extends SeatInstance {
   workspace?: { kind: WorkspaceKind; branch: string | null } | null;
   persona?: CompanionSeatPersona | null;
   nextScheduledWakeAt?: IsoTimestamp | null;
+  quotaResume?: QuotaResume | null;
 }
 
 /** Scope-filtered Remote Companion snapshot mirroring `CompanionCampusSnapshot` (P1-13). */
@@ -286,9 +287,16 @@ export interface CreatePairingChallengeResponse {
 }
 
 /** Live turn interruption payload & response shared by Tauri IPC and Companion HTTP (FE-P0-07). */
+/** `cancelled` is false when that turn was no longer waiting to continue. */
+export interface CancelQuotaResumeResponse {
+  cancelled: boolean;
+}
+
 export interface InterruptTurnPayload {
   seatId: SeatId;
   threadScope?: ThreadScope;
+  /** The prompt to stop. It is known before its turn has an ID; a self-started turn has none. */
+  expectedOperationId?: string | null;
   expectedTurnId?: string | null;
   clientRequestId?: string;
 }
@@ -373,7 +381,7 @@ export type DaemonEvent =
   | { kind: "seat_emote"; daemonEpoch: DaemonEpoch; seatId: SeatId; emote: string }
   /** `target` is `desk`, `object:<id>` or `seat:<id>`. */
   | { kind: "seat_move_requested"; daemonEpoch: DaemonEpoch; seatId: SeatId; target: string }
-  | { kind: "agent_message_sent"; daemonEpoch: DaemonEpoch; fromSeatId: SeatId | null; toSeatId: SeatId; mode: InboxKind; preview: string; text?: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
+  | { kind: "agent_message_sent"; daemonEpoch: DaemonEpoch; fromSeatId: SeatId | null; toSeatId: SeatId; mode: InboxKind; preview: string; text?: string; inboxId?: string; postId?: string; inboxState?: InboxState; rootId?: string }
   | { kind: "project_actions_updated"; daemonEpoch: DaemonEpoch; projectId: ProjectId }
   | { kind: "project_action_run_updated"; daemonEpoch: DaemonEpoch; run: ActionRun }
   | { kind: "causal_chain_updated"; daemonEpoch: DaemonEpoch; chain: CausalChain }
@@ -623,6 +631,7 @@ export interface TauriIpcContract {
   set_seat_autonomy_mode: { args: { seatId: SeatId; autonomyMode: AutonomyMode; expectedDaemonEpoch: DaemonEpoch }; result: void };
   list_queued_prompts: { args: { seatId: SeatId }; result: QueuedPrompt[] };
   update_queued_prompt: { args: { request: UpdateQueuedPrompt; expectedDaemonEpoch: DaemonEpoch }; result: UpdateQueuedPromptResult };
+  cancel_quota_resume: { args: { seatId: SeatId; operationId: string }; result: CancelQuotaResumeResponse };
   cancel_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; result: CancelQueuedPromptResult };
   steer_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch }; result: SteerQueuedPromptResult };
   list_rewind_points: { args: { seatId: SeatId }; result: RewindPoint[] };
@@ -1021,9 +1030,14 @@ export interface CompanionHttpContract {
     request: SetSeatApprovalModeRequest;
     response: ApprovalModeOutcome;
   };
+  "POST /api/v1/seats/:seatId/quota-resume/cancel": {
+    request: { operationId: string };
+    response: CancelQuotaResumeResponse;
+  };
   "POST /api/v1/seats/:seatId/interrupt": {
     request: {
       threadScope?: ThreadScope;
+      expectedOperationId?: string | null;
       expectedTurnId?: string | null;
       clientRequestId?: string;
     };

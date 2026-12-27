@@ -1,15 +1,17 @@
 /**
  * Who this phone chat is with: portrait, name and live state, always in view above the messages. The whole
- * row is the conversation picker, a native `<select>` laid over it, so a tap opens the phone's own list.
+ * name is the conversation picker, a native `<select>` laid over it, so a tap opens the phone's own list.
+ * What is left of the agent's account limits and the way to its profile sit beside it.
  */
 import type { SeatInstance, SubagentSummary } from "@acr/shared-types";
-import { ChevronsUpDown } from "lucide-react";
+import { ChevronsUpDown, IdCard } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
-import { projectCoordinator, useGuildStore, usePod, useRuntime, useSeat, useSubagent } from "../../stores";
+import { projectCoordinator, useGuildStore, usePod, useRuntime, useSeat, useSubagent, useUiStore } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
-import { CharacterPortraitFrame, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
+import { CharacterPortraitFrame, GuildButton, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
+import { quotaValueToneClass, useSeatQuota } from "../shared/AgentHoverCard";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
 import type { PocketChatTarget } from "./pocketStore";
@@ -63,6 +65,30 @@ function PodIdentity({ projectId }: { projectId: string }): ReactElement | null 
   );
 }
 
+/** What is left of the account behind this chat, one line per limit; a tap opens the full quota page. */
+function QuotaButton({ seat }: { seat: SeatInstance }): ReactElement | null {
+  const { t } = useI18n();
+  const rows = useSeatQuota(seat).filter((entry) => entry.percentText !== null).slice(0, 2);
+  if (rows.length === 0) return null;
+  const label = `${t("ledgers.accountQuota")}: ${rows.map((entry) => entry.accessible).join("; ")}`;
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={() => useUiStore.getState().setStatsOpen(true, "quotas")}
+      className="pcr-tabular flex min-h-11 flex-none flex-col justify-center gap-0.5 rounded-xl px-1.5 text-[11.5px] font-extrabold leading-tight focus-visible:outline-2 focus-visible:outline-sky"
+    >
+      {rows.map(({ row, label: limit, percentText }) => (
+        <span key={row.key} className="flex justify-between gap-1.5">
+          <span className="max-w-[6rem] truncate text-ink-muted">{limit}</span>
+          <span className={quotaValueToneClass(row.remaining)}>{percentText}</span>
+        </span>
+      ))}
+    </button>
+  );
+}
+
 export function PocketChatHeader({ target, value, options, onChange }: {
   target: PocketChatTarget;
   value: string;
@@ -72,23 +98,34 @@ export function PocketChatHeader({ target, value, options, onChange }: {
   const { t } = useI18n();
   const seat = useSeat(target.kind === "pod" ? null : target.seatId);
   const child = useSubagent(target.kind === "child" ? target.seatId : null, target.kind === "child" ? target.childId : null);
+  const coordinator = useGuildStore((state) => (target.kind === "pod" ? projectCoordinator(state.snapshot, target.projectId) : null));
+  const quotaSeat = seat ?? coordinator;
+  const profileLabel = seat ? t("inspector.openProfile", { name: seat.displayName }) : "";
   return (
-    <div className="relative -mx-1.5 flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1.5 focus-within:outline-2 focus-within:outline-sky">
-      {target.kind === "pod" ? <PodIdentity projectId={target.projectId} /> : seat ? <SeatIdentity seat={seat} child={child} /> : null}
-      <ChevronsUpDown size={17} aria-hidden="true" className="flex-none text-ink-muted" />
-      <select
-        aria-label={t("pocket.thread")}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        // 16px text: iOS zooms the page into a smaller field.
-        className="absolute inset-0 size-full cursor-pointer appearance-none text-[16px] opacity-0"
-      >
-        {options.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
-      </select>
-    </div>
+    <>
+      <div className="relative -mx-1.5 flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1.5 focus-within:outline-2 focus-within:outline-sky">
+        {target.kind === "pod" ? <PodIdentity projectId={target.projectId} /> : seat ? <SeatIdentity seat={seat} child={child} /> : null}
+        <ChevronsUpDown size={17} aria-hidden="true" className="flex-none text-ink-muted" />
+        <select
+          aria-label={t("pocket.thread")}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          // 16px text: iOS zooms the page into a smaller field.
+          className="absolute inset-0 size-full cursor-pointer appearance-none text-[16px] opacity-0"
+        >
+          {options.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      {quotaSeat ? <QuotaButton seat={quotaSeat} /> : null}
+      {seat ? (
+        <GuildButton size="sm" variant="ghost" iconOnly aria-label={profileLabel} title={profileLabel} onClick={() => useUiStore.getState().openInspector(seat.seatId, { childId: null, tab: "profile" })}>
+          <IdCard />
+        </GuildButton>
+      ) : null}
+    </>
   );
 }

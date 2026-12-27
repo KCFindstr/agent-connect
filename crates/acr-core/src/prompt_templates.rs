@@ -77,6 +77,7 @@ struct LocaleBundle {
     project_talk_footer: &'static str,
     crash_recovery_with_tool: &'static str,
     crash_recovery_generic: &'static str,
+    quota_resume: &'static str,
     subagent_steer_prefix: &'static str,
     subagent_steer_footer: &'static str,
     scheduled_wake_header: &'static str,
@@ -104,6 +105,7 @@ const EN_BUNDLE: LocaleBundle = LocaleBundle {
     project_talk_footer: "Coordinate the agents assigned to this project, post a clear plan to the Guild Whiteboard if helpful, and report next steps concisely.",
     crash_recovery_with_tool: "Previous session ended unexpectedly while running tool `{tool}`. The operation is marked Indeterminate and was NOT auto-retried. Inspect workspace state before continuing.",
     crash_recovery_generic: "Previous session ended unexpectedly before settling the active turn. The operation is marked Indeterminate and was NOT auto-retried. Inspect workspace state before continuing.",
+    quota_resume: "[Automatic note, not a message from the user] The usage limit that stopped your last turn has reset. Continue the unfinished work from where it stopped. Check the current state first, and do not repeat what is already done.",
     subagent_steer_prefix: "[Subagent Steer Relay]",
     subagent_steer_footer: "Forward this guidance cleanly to the named subagent or adjust its work accordingly without cancelling unrelated tasks.",
     scheduled_wake_header: "[Scheduled check-in, not a message from the user right now]",
@@ -173,6 +175,7 @@ const ZH_CN_BUNDLE: LocaleBundle = LocaleBundle {
     project_talk_footer: "请为该项目协调各代理分工，必要时在公会白板发布清晰计划，并简明汇报下一步行动。",
     crash_recovery_with_tool: "上一次会话在执行工具 `{tool}` 时意外中断。该操作已标记为不确定状态 (Indeterminate)，未自动重试。继续前请先检查工作区状态。",
     crash_recovery_generic: "上一次会话在当前轮次结算前意外中断。该操作已标记为不确定状态 (Indeterminate)，未自动重试。继续前请先检查工作区状态。",
+    quota_resume: "[系统自动提示，并非用户发来的消息] 上一轮因用量达到上限而中断，现在额度已恢复。请从中断处继续完成未完成的工作。先确认当前进度，不要重复已经做完的部分。",
     subagent_steer_prefix: "[子代理引导转达]",
     subagent_steer_footer: "请将此引导清晰转达给指定子代理或据此调整其工作，不要取消无关任务。",
     scheduled_wake_header: "[定时巡检，并非用户此刻发来的消息]",
@@ -356,6 +359,11 @@ pub fn render_crash_recovery_notice(locale: &str, last_tool: Option<&str>) -> St
         Some(tool) => b.crash_recovery_with_tool.replace("{tool}", &tool),
         None => b.crash_recovery_generic.to_string(),
     }
+}
+
+/// The prompt that continues a turn a usage limit stopped.
+pub fn render_quota_resume_prompt(locale: &str) -> String {
+    lookup_bundle(locale).quota_resume.to_string()
 }
 
 /// Renders a localized parent-bridged subagent steering relay instruction.

@@ -53,7 +53,7 @@ use crate::protocol::{
 use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
-    estimate_fenced_event_bytes, spawn_ndjson_reader_cancellable, teardown_supervised_transport,
+    ProvisionalAckBuffer, spawn_ndjson_reader_cancellable, teardown_supervised_transport,
     AbortOnDrop, NdjsonWriterHandle, PendingRpcTable, FRAME_QUEUED, FRAME_WRITING,
 };
 
@@ -410,10 +410,6 @@ impl CodexDriver {
         const MAX_PRE_BIND_FRAMES: usize = 128;
         const MAX_PUBLISHER_FRAMES: usize = 512;
         const MAX_PUBLISHER_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
-        const MAX_STAGED_ACK_CONTROL: usize = 128;
-        const MAX_STAGED_ACK_DELTAS: usize = 128;
-        const MAX_STAGED_ACK_CONTROL_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
-        const MAX_STAGED_ACK_DELTA_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
 
         let (control_tx, control_rx) = mpsc::channel(128);
         let (delta_tx, display) = DriverDeltaSender::channel(512);
@@ -437,177 +433,18 @@ impl CodexDriver {
             overflowed: bool,
             early_fault: Option<String>,
         }
-        enum PublisherMsg {
-            StartupFlush {
-                bound_fence: SessionFence,
-                staged_frames: Vec<CodexInboundFrame>,
-            },
-            LiveFrame {
-                frame: CodexInboundFrame,
-                approx_bytes: usize,
-            },
-            TransportFault {
-                fence: SessionFence,
-                reason: String,
-            },
-        }
-        enum TryPushLiveErr {
-            AlreadyFaulted,
-            Overflow {
-                reason: String,
-                startup_active: bool,
-            },
-        }
-        struct BoundedPubInner {
-            queue: std::collections::VecDeque<PublisherMsg>,
-            live_frames: usize,
-            live_bytes: usize,
-            startup_in_flight: bool,
-            faulted: bool,
-        }
-        #[derive(Clone)]
-        struct BoundedPublisherQueue {
-            inner: Arc<std::sync::Mutex<BoundedPubInner>>,
-            notify: Arc<Notify>,
-        }
-        impl BoundedPublisherQueue {
-            fn new() -> Self {
-                Self {
-                    inner: Arc::new(std::sync::Mutex::new(BoundedPubInner {
-                        queue: std::collections::VecDeque::new(),
-                        live_frames: 0,
-                        live_bytes: 0,
-                        startup_in_flight: false,
-                        faulted: false,
-                    })),
-                    notify: Arc::new(Notify::new()),
-                }
-            }
-
-            fn push_startup(
-                &self,
-                bound_fence: SessionFence,
-                staged_frames: Vec<CodexInboundFrame>,
-            ) {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if g.faulted {
-                    return;
-                }
-                g.startup_in_flight = true;
-                g.queue.push_back(PublisherMsg::StartupFlush {
-                    bound_fence,
-                    staged_frames,
-                });
-                self.notify.notify_one();
-            }
-
-            fn finish_startup(&self) {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.startup_in_flight = false;
-            }
-
-            fn is_startup_active(&self) -> bool {
-                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.startup_in_flight
-                    || g.queue
-                        .iter()
-                        .any(|m| matches!(m, PublisherMsg::StartupFlush { .. }))
-            }
-
-            fn try_push_live(
-                &self,
-                frame: CodexInboundFrame,
-                approx_bytes: usize,
-                fence_on_overflow: &SessionFence,
-            ) -> Result<(), TryPushLiveErr> {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if g.faulted {
-                    return Err(TryPushLiveErr::AlreadyFaulted);
-                }
-                if g.live_frames >= MAX_PUBLISHER_FRAMES
-                    || g.live_bytes.saturating_add(approx_bytes) > MAX_PUBLISHER_BYTES
-                {
-                    let reason = format!(
-                        "codex publisher queue exceeded budget ({MAX_PUBLISHER_FRAMES} frames / {MAX_PUBLISHER_BYTES} bytes)"
-                    );
-                    g.faulted = true;
-                    // R8/R9 P1 #3: Preserve any queued `StartupFlush` AND track `startup_in_flight`
-                    // so live overflow during startup publication fences input immediately while
-                    // deferring fault teardown until `StartupFlush` finishes publishing!
-                    g.queue
-                        .retain(|msg| matches!(msg, PublisherMsg::StartupFlush { .. }));
-                    let startup_active = g.startup_in_flight || !g.queue.is_empty();
-                    g.live_frames = 0;
-                    g.live_bytes = 0;
-                    g.queue.push_back(PublisherMsg::TransportFault {
-                        fence: fence_on_overflow.clone(),
-                        reason: reason.clone(),
-                    });
-                    self.notify.notify_one();
-                    return Err(TryPushLiveErr::Overflow {
-                        reason,
-                        startup_active,
-                    });
-                }
-                g.live_frames += 1;
-                g.live_bytes = g.live_bytes.saturating_add(approx_bytes);
-                g.queue.push_back(PublisherMsg::LiveFrame {
-                    frame,
-                    approx_bytes,
-                });
-                self.notify.notify_one();
-                Ok(())
-            }
-
-            fn push_ordered_fault(&self, fence: SessionFence, reason: String) {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if g.faulted {
-                    return;
-                }
-                g.faulted = true;
-                g.queue
-                    .push_back(PublisherMsg::TransportFault { fence, reason });
-                self.notify.notify_one();
-            }
-
-            fn mark_faulted(&self) {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.faulted = true;
-                g.startup_in_flight = false;
-                g.queue.clear();
-                g.live_frames = 0;
-                g.live_bytes = 0;
-                self.notify.notify_one();
-            }
-
-            async fn recv(&self) -> Option<PublisherMsg> {
-                loop {
-                    let notified = self.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    {
-                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(msg) = g.queue.pop_front() {
-                            if let PublisherMsg::LiveFrame { approx_bytes, .. } = &msg {
-                                g.live_frames = g.live_frames.saturating_sub(1);
-                                g.live_bytes = g.live_bytes.saturating_sub(*approx_bytes);
-                            }
-                            return Some(msg);
-                        }
-                        if g.faulted {
-                            return None;
-                        }
-                    }
-                    notified.await;
-                }
-            }
-        }
+        // The native normalizer runs only after the session is bound. Raw frames
+        // never carry an ordered event receipt.
+        type RawPublisher = crate::transport::BoundedEventPublisher<
+            (SessionFence, Vec<CodexInboundFrame>), CodexInboundFrame, std::convert::Infallible,
+        >;
+        use crate::transport::{EventPublisherMsg as PublisherMsg, TryPushBatchErr};
 
         // Lock hierarchy (strictly non-blocking `std::sync::Mutex`, zero `.await` while held):
         // `bind_gate` -> `pub_queue`. Guarantees:
         // 1. Pre-bind notifications stage under BOTH frame & byte caps (`MAX_PRE_BIND_FRAMES` / `4 MiB`).
         // 2. Writer faults & stdout EOF route through `bind_gate` so faults NEVER overtake `SessionBound` or `StartupFlush`.
-        // 3. `StartupFlush` (staged frames) always precedes any `LiveFrame`.
+        // 3. The startup flush always precedes live frames.
         let bind_gate = Arc::new(std::sync::Mutex::new(PreBindBuffer {
             bound: false,
             bound_fence: None,
@@ -616,7 +453,7 @@ impl CodexDriver {
             overflowed: false,
             early_fault: None,
         }));
-        let pub_queue = BoundedPublisherQueue::new();
+        let pub_queue = RawPublisher::with_limits(MAX_PUBLISHER_FRAMES, MAX_PUBLISHER_BYTES, "codex");
 
         let pending_rpcs = PendingRpcTable::<CodexRequestId>::default();
         let fault_pending = pending_rpcs.clone();
@@ -683,19 +520,11 @@ impl CodexDriver {
         let pub_startup_done_tx = startup_done_tx.clone();
         let pub_reader_cancel = reader_cancel_tx.clone();
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
-            let process_frame = |frame: CodexInboundFrame,
-                                 fence_snap: SessionFence,
-                                 norm_arc: Arc<Mutex<CodexNormalizerState>>,
-                                 c_tx: mpsc::Sender<FencedDriverEvent>,
-                                 d_tx: DriverDeltaSender,
-                                 closed_set: Arc<Mutex<std::collections::HashSet<String>>>,
-                                 closed_n: Arc<Notify>,
-                                 started_n: Arc<Notify>,
-                                 settled_n: Arc<Notify>,
-                                 ack_gate: Arc<Mutex<HashMap<String, ProvisionalAckBuffer>>>,
-                                 allow_ack_stage: bool| async move {
-                let events = {
-                    let mut norm = norm_arc.lock().await;
+            let process_frame = async |frame: CodexInboundFrame,
+                                       fence_snap: SessionFence,
+                                       allow_ack_stage: bool| {
+                let mut events = {
+                    let mut norm = pub_norm.lock().await;
                     normalize_codex_frame(&fence_snap, &mut norm, &frame)
                 };
                 let frame_tid = frame
@@ -706,158 +535,77 @@ impl CodexDriver {
                     .map(String::from);
                 if allow_ack_stage {
                     if let Some(ref tid) = frame_tid {
-                        let mut ag = ack_gate.lock().await;
+                        let mut ag = pub_ack_gate.lock().await;
                         if let Some(staged) = ag.get_mut(tid) {
-                            // R10 P2 #1: Charge conservative OWNED payload bytes for every staged
-                            // normalized event (separate 4 MiB + 128 caps per lane)!
-                            for (is_ctrl, ev) in events {
-                                let charge = estimate_fenced_event_bytes(&ev);
-                                if is_ctrl {
-                                    if staged.control.len() >= MAX_STAGED_ACK_CONTROL
-                                        || staged.control_bytes.saturating_add(charge)
-                                            > MAX_STAGED_ACK_CONTROL_BYTES
-                                    {
-                                        return Err(DriverError::ControlBackpressure(format!(
-                                            "codex provisional ack control buffer exceeded budget ({MAX_STAGED_ACK_CONTROL} events / {MAX_STAGED_ACK_CONTROL_BYTES} bytes)"
-                                        )));
-                                    }
-                                    staged.control_bytes =
-                                        staged.control_bytes.saturating_add(charge);
-                                    staged.control.push(ev);
-                                } else if staged.deltas.len() < MAX_STAGED_ACK_DELTAS
-                                    && staged.delta_bytes.saturating_add(charge)
-                                        <= MAX_STAGED_ACK_DELTA_BYTES
-                                {
-                                    staged.delta_bytes = staged.delta_bytes.saturating_add(charge);
-                                    staged.deltas.push(ev);
-                                } else {
-                                    d_tx.mark_loss();
-                                }
+                            for (is_ctrl, ev) in events.drain(..) {
+                                staged.stage("codex", &pub_delta_tx, is_ctrl, ev)?;
                             }
-                            drop(ag);
-                            match frame.method.as_deref() {
-                                Some("thread/closed") => {
-                                    closed_set.lock().await.insert(tid.clone());
-                                    closed_n.notify_waiters();
-                                }
-                                Some("turn/started") => started_n.notify_waiters(),
-                                Some("turn/completed") => settled_n.notify_waiters(),
-                                _ => {}
-                            }
-                            return Ok(());
                         }
                     }
                 }
                 match frame.method.as_deref() {
                     Some("thread/closed") => {
                         if let Some(ref tid) = frame_tid {
-                            closed_set.lock().await.insert(tid.clone());
+                            pub_closed_threads.lock().await.insert(tid.clone());
                         }
-                        closed_n.notify_waiters();
+                        pub_closed_notify.notify_waiters();
                     }
                     Some("turn/started") => {
-                        started_n.notify_waiters();
+                        pub_turn_started.notify_waiters();
                     }
                     Some("turn/completed") => {
-                        settled_n.notify_waiters();
+                        pub_turn_settled.notify_waiters();
                     }
                     _ => {}
                 }
                 for (is_ctrl, ev) in events {
-                    emit_fenced_event(&c_tx, &d_tx, is_ctrl, ev).await?;
+                    emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await?;
                 }
                 DriverResult::Ok(())
             };
 
-            while let Some(msg) = pub_queue_task.recv().await {
-                match msg {
-                    PublisherMsg::StartupFlush {
-                        bound_fence,
-                        staged_frames,
-                    } => {
+            let (fence, reason) = loop {
+                let Some(msg) = pub_queue_task.recv().await else {
+                    return;
+                };
+                let (fence, result) = match msg {
+                    PublisherMsg::StartupFlush((bound_fence, staged_frames)) => {
+                        let mut result = Ok(());
                         for frame in staged_frames {
-                            let processed = process_frame(
-                                frame,
-                                bound_fence.clone(),
-                                Arc::clone(&pub_norm),
-                                pub_control_tx.clone(),
-                                pub_delta_tx.clone(),
-                                Arc::clone(&pub_closed_threads),
-                                Arc::clone(&pub_closed_notify),
-                                Arc::clone(&pub_turn_started),
-                                Arc::clone(&pub_turn_settled),
-                                Arc::clone(&pub_ack_gate),
-                                false,
-                            )
-                            .await;
-                            if processed.is_ok() {
-                                refuse_unhandled_codex_requests(&pub_norm, &pub_writer).await;
+                            result = process_frame(frame, bound_fence.clone(), false).await;
+                            if result.is_err() {
+                                break;
                             }
-                            if let Err(err) = processed {
-                                let reason = format!("codex control publisher faulted: {err}");
-                                pub_queue_task.mark_faulted();
-                                let _ = pub_reader_cancel.send(true);
-                                pub_writer.close();
-                                pub_pending.fail_all(&reason).await;
-                                emit_fault_bounded(
-                                    &pub_control_tx,
-                                    bound_fence,
-                                    reason.clone(),
-                                    true,
-                                )
-                                .await;
-                                let _ = pub_startup_done_tx.send(true);
-                                let _ = pub_fault_tx.send(Some(reason));
-                                return;
-                            }
-                        }
-                        // Explicit startup completion boundary (R9/R10 P1 #2/#3): all staged
-                        // pre-bind frames are now published into `control_tx`.
-                        pub_queue_task.finish_startup();
-                        let _ = pub_startup_done_tx.send(true);
-                    }
-                    PublisherMsg::LiveFrame { frame, .. } => {
-                        let fence_snap = pub_fence.lock().await.clone();
-                        let processed = process_frame(
-                            frame,
-                            fence_snap.clone(),
-                            Arc::clone(&pub_norm),
-                            pub_control_tx.clone(),
-                            pub_delta_tx.clone(),
-                            Arc::clone(&pub_closed_threads),
-                            Arc::clone(&pub_closed_notify),
-                            Arc::clone(&pub_turn_started),
-                            Arc::clone(&pub_turn_settled),
-                            Arc::clone(&pub_ack_gate),
-                            true,
-                        )
-                        .await;
-                        if processed.is_ok() {
                             refuse_unhandled_codex_requests(&pub_norm, &pub_writer).await;
                         }
-                        if let Err(err) = processed {
-                            let reason = format!("codex control publisher faulted: {err}");
-                            pub_queue_task.mark_faulted();
-                            let _ = pub_reader_cancel.send(true);
-                            pub_writer.close();
-                            pub_pending.fail_all(&reason).await;
-                            emit_fault_bounded(&pub_control_tx, fence_snap, reason.clone(), true)
-                                .await;
-                            let _ = pub_fault_tx.send(Some(reason));
-                            return;
+                        if result.is_ok() {
+                            pub_queue_task.finish_startup();
+                            let _ = pub_startup_done_tx.send(true);
                         }
+                        (bound_fence, result)
                     }
-                    PublisherMsg::TransportFault { fence, reason } => {
-                        let _ = pub_reader_cancel.send(true);
-                        pub_writer.close();
-                        pub_pending.fail_all(&reason).await;
-                        emit_fault_bounded(&pub_control_tx, fence, reason.clone(), true).await;
-                        let _ = pub_startup_done_tx.send(true);
-                        let _ = pub_fault_tx.send(Some(reason));
-                        return;
+                    PublisherMsg::LiveBatch { events: frame, .. } => {
+                        let fence = pub_fence.lock().await.clone();
+                        let result = process_frame(frame, fence.clone(), true).await;
+                        if result.is_ok() {
+                            refuse_unhandled_codex_requests(&pub_norm, &pub_writer).await;
+                        }
+                        (fence, result)
                     }
+                    PublisherMsg::TransportFault { fence, reason } => break (fence, reason),
+                    PublisherMsg::OrderedEvents { events, .. } => match events {},
+                };
+                if let Err(err) = result {
+                    break (fence, format!("codex control publisher faulted: {err}"));
                 }
-            }
+            };
+            pub_queue_task.mark_faulted();
+            let _ = pub_reader_cancel.send(true);
+            pub_writer.close();
+            pub_pending.fail_all(&reason).await;
+            emit_fault_bounded(&pub_control_tx, fence, reason.clone(), true).await;
+            let _ = pub_startup_done_tx.send(true);
+            let _ = pub_fault_tx.send(Some(reason));
         }));
 
         let reader_pending = pending_rpcs.clone();
@@ -943,12 +691,12 @@ impl CodexDriver {
                             return Ok(());
                         }
                         let fence_snap = g.bound_fence.clone().unwrap_or(fallback_fence);
-                        p_queue.try_push_live(frame, line_bytes, &fence_snap)
+                        p_queue.enqueue_live(frame, line_bytes, &fence_snap)
                     };
                     match push_res {
                         Ok(()) => Ok(()),
-                        Err(TryPushLiveErr::AlreadyFaulted) => Err(DriverError::Closed),
-                        Err(TryPushLiveErr::Overflow {
+                        Err(TryPushBatchErr::AlreadyFaulted) => Err(DriverError::Closed),
+                        Err(TryPushBatchErr::Overflow {
                             reason,
                             startup_active,
                         }) => {
@@ -1392,7 +1140,7 @@ impl CodexDriver {
                 let raw_buffered: Vec<CodexInboundFrame> = std::mem::take(&mut g.frames);
                 g.bytes = 0;
                 if !raw_buffered.is_empty() {
-                    pub_queue.push_startup(bound_fence.clone(), raw_buffered);
+                    pub_queue.enqueue_startup((bound_fence.clone(), raw_buffered));
                 } else {
                     let _ = startup_done_tx.send(true);
                 }
@@ -2236,17 +1984,6 @@ fn extract_codex_rpc_turn_id(
                     })
                 })
         })
-}
-
-/// Per-thread provisional ACK staging buffer with separate control vs lossy-delta count AND
-/// retained-byte budgets so bursts of large streaming deltas can NEVER crowd out `TurnTerminal`
-/// or retain unbounded heap memory while awaiting ACK (R8 P1 #1, R9 P2 #1).
-#[derive(Default)]
-struct ProvisionalAckBuffer {
-    control: Vec<FencedDriverEvent>,
-    control_bytes: usize,
-    deltas: Vec<FencedDriverEvent>,
-    delta_bytes: usize,
 }
 
 struct CodexSession {
@@ -4208,7 +3945,7 @@ where
     F: Fn(&str) -> bool,
 {
     use crate::health::{model_field, model_option, plan_label};
-    use acr_core::harness_health::{HarnessAuth, HarnessQuotaWindow};
+    use acr_core::harness_health::HarnessAuth;
 
     let requires_openai_auth = account
         .and_then(|response| response.get("requiresOpenaiAuth"))
@@ -4246,58 +3983,7 @@ where
             }
         }
     }
-    let primary = limits
-        .rate_limits
-        .as_ref()
-        .or_else(|| limits.rate_limits_by_limit_id.get("codex"));
-    let primary_id = primary
-        .and_then(|rates| rates.limit_id.as_deref())
-        .unwrap_or("codex");
-    let mut keyed: Vec<_> = limits
-        .rate_limits_by_limit_id
-        .iter()
-        .filter(|(id, _)| id.as_str() != primary_id && crate::provider_usage::safe_name(id))
-        .collect();
-    keyed.sort_unstable_by_key(|(id, _)| *id);
-    let quota = primary
-        .into_iter()
-        .map(|rates| (None, rates))
-        .chain(
-            keyed
-                .into_iter()
-                .map(|(id, rates)| (Some(id.as_str()), rates)),
-        )
-        .flat_map(|(id, rates)| {
-            let mut gate = rates.quota_gate(
-                if id.is_none() {
-                    limits.ordinary_usage_allowed
-                } else {
-                    None
-                },
-                id,
-            );
-            gate.using_overage |=
-                primary.is_some_and(|rates| rates.quota_gate(None, None).using_overage);
-            [
-                ("primary", rates.primary.as_ref()),
-                ("secondary", rates.secondary.as_ref()),
-            ]
-            .into_iter()
-            .filter_map(move |(slot, window)| {
-                let window = window?;
-                Some(HarnessQuotaWindow {
-                    gate: gate.clone(),
-                    label: id.map_or_else(|| slot.into(), |id| format!("{id}:{slot}")),
-                    used_percent: crate::health::used_percent(window.used_percent),
-                    window_minutes: window.window_duration_mins,
-                    resets_at: window
-                        .resets_at
-                        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0)),
-                })
-            })
-        })
-        .take(16)
-        .collect();
+    let quota = limits.probe_windows();
     let mut models: Vec<acr_core::harness_health::HarnessModelOption> = models
         .and_then(|response| response.get("data"))
         .and_then(Value::as_array)

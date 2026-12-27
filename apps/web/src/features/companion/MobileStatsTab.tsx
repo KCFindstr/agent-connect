@@ -16,7 +16,7 @@ import { formatUsd, useFormatters } from "../shared/format";
 import { careerRows } from "../stats/careerRows";
 import { providerName } from "../stats/ledgerMeta";
 import { formatQuotaPercent, quotaLeft, quotaProvider, windowLabel } from "../stats/quotaMath";
-import { dedupeUsage, usageTotals } from "../stats/usageMath";
+import { dedupeUsage, totalUsageTokens, usageTotals } from "../stats/usageMath";
 
 function LedgerCard({ title, tab, children }: { title: string; tab: StatsTab; children: ReactNode }): ReactElement {
   const { t } = useI18n();
@@ -82,7 +82,7 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
           )}
         </LedgerCard>
         <LedgerCard title={t("ledgers.usageCost")} tab="usage">
-          <span className="pcr-display pcr-tabular text-[18px] text-ink">{compact(totals.input + totals.output)}</span>
+          <span className="pcr-display pcr-tabular text-[18px] text-ink">{compact(totalUsageTokens(totals))}</span>
           <span className="text-[11.5px] text-ink-muted">{formatUsd(locale, totals.costUsd)}</span>
         </LedgerCard>
         <LedgerCard title={t("ledgers.sessionContext")} tab="context">

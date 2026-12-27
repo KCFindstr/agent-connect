@@ -7,6 +7,7 @@ import type {
 } from "@acr/shared-types";
 import { DaemonClientError } from "../errors";
 import { seatThreadKey } from "../threadKeys";
+import { sampleTokenBreakdown, totalUsageTokens } from "../usageLedger";
 import { DAY_MS, HOUR_MS, MINUTE_MS, SEAT_GPT, isoAgo, nowIso } from "./constants";
 import { seedToolApproval } from "./seedApprovals";
 import type { DemoWorld } from "./world";
@@ -223,7 +224,7 @@ export function createDemoHistory(world: DemoWorld) {
       const days = new Map<string, number>();
       for (const sample of samples) {
         const key = sample.observedAt.slice(0, 10);
-        days.set(key, (days.get(key) ?? 0) + sample.inputTokens + sample.outputTokens + sample.cacheReadTokens);
+        days.set(key, (days.get(key) ?? 0) + totalUsageTokens(sampleTokenBreakdown(sample)));
       }
       usage.daily = [...days].sort(([a], [b]) => a.localeCompare(b)).map(([date, tokens]) => ({ date, tokens }));
       usage.lifetimeTokens = usage.daily.reduce((total, { tokens }) => total + tokens, 0);

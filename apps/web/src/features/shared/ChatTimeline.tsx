@@ -1,4 +1,5 @@
 /** Scrolling chat timeline that keeps the newest entry in view (unless something else owns the scroll). */
+import type { QuotaResume } from "@acr/shared-types";
 import { ArrowDown, Loader2 } from "lucide-react";
 import type { ReactElement, ReactNode, RefCallback, RefObject } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -11,6 +12,7 @@ import { CountBubble, PanelErrorBoundary, cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { sameRichContext } from "./MarkdownLite";
+import { QuotaResumeNotice, quotaResumeTargetKey, sameQuotaResume } from "./QuotaResumeNotice";
 import { LiveElapsed, LiveLabel } from "./WorkViews";
 import type { TimelineItem } from "./workSummary";
 import { shouldHideMessageHeader, suppressedPeerMessageToolIds, timelineItems } from "./workSummary";
@@ -32,6 +34,10 @@ export interface ChatTimelineProps {
   onLoadOlder?: () => void;
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
+  /** Active usage-limit auto-resume state for this seat, rendered on the matching stopped turn. */
+  quotaResume?: QuotaResume | null;
+  /** Cancel callback gated by transport capability (`capabilities.interruptTurn`). */
+  onCancelQuotaResume?: (operationId: string) => Promise<boolean> | void;
   /** ISO timestamp when a turn is running but has not yet produced thinking/tool/reply output. */
   pendingSince?: string | null;
 }
@@ -99,7 +105,11 @@ export function useScrollerNearBottom(): { nearBottomRef: RefObject<boolean>; at
   return { nearBottomRef, attachRef };
 }
 
-interface TimelineRowProps extends Pick<ChatTimelineProps, "renderActions" | "richContext" | "onRetryMessage" | "onEditResendMessage"> {
+interface TimelineRowProps
+  extends Pick<
+    ChatTimelineProps,
+    "renderActions" | "richContext" | "onRetryMessage" | "onEditResendMessage" | "quotaResume" | "onCancelQuotaResume"
+  > {
   item: TimelineItem;
   hideHeader: boolean;
 }
@@ -107,28 +117,52 @@ interface TimelineRowProps extends Pick<ChatTimelineProps, "renderActions" | "ri
 function sameItem(a: TimelineItem, b: TimelineItem): boolean {
   if (a === b) return true;
   if (a.endedAt !== b.endedAt || a.live !== b.live) return false;
-  if (a.kind === "entry") return b.kind === "entry" && a.entry === b.entry;
+  if (a.kind === "entry") {
+    return b.kind === "entry" && a.entry === b.entry && a.copies.length === b.copies.length && a.copies.every((copy, index) => copy === b.copies[index]);
+  }
   return b.kind === "work" && a.summary === b.summary && a.entries.length === b.entries.length && a.entries.every((entry, index) => entry === b.entries[index]);
 }
 
 /** One row. While an agent writes, only the row that grows is drawn again, however long the chat is. */
 const TimelineRow = memo(
-  function TimelineRow({ item, hideHeader, renderActions, richContext, onRetryMessage, onEditResendMessage }: TimelineRowProps): ReactElement {
+  function TimelineRow({
+    item,
+    hideHeader,
+    renderActions,
+    richContext,
+    onRetryMessage,
+    onEditResendMessage,
+    quotaResume = null,
+    onCancelQuotaResume,
+  }: TimelineRowProps): ReactElement {
+    const embedsQuotaResume = item.kind === "entry" && item.entry.kind === "message";
+    const body =
+      item.kind === "work" ? (
+        <WorkGroupCard entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
+      ) : (
+        <ChatEntryCard
+          entry={item.entry}
+          copies={item.copies}
+          actions={renderActions?.(item.entry)}
+          richContext={richContext}
+          endedAt={item.endedAt}
+          live={item.live}
+          hideHeader={hideHeader}
+          onRetryMessage={onRetryMessage}
+          onEditResendMessage={onEditResendMessage}
+          quotaResume={embedsQuotaResume ? quotaResume : null}
+          onCancelQuotaResume={embedsQuotaResume ? onCancelQuotaResume : undefined}
+        />
+      );
     return (
       <PanelErrorBoundary name="chat_entry" compact>
-        {item.kind === "work" ? (
-          <WorkGroupCard entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
+        {quotaResume && !embedsQuotaResume ? (
+          <div className="flex max-w-[92%] flex-col gap-1.5 self-start">
+            {body}
+            <QuotaResumeNotice quotaResume={quotaResume} onCancel={onCancelQuotaResume} />
+          </div>
         ) : (
-          <ChatEntryCard
-            entry={item.entry}
-            actions={renderActions?.(item.entry)}
-            richContext={richContext}
-            endedAt={item.endedAt}
-            live={item.live}
-            hideHeader={hideHeader}
-            onRetryMessage={onRetryMessage}
-            onEditResendMessage={onEditResendMessage}
-          />
+          body
         )}
       </PanelErrorBoundary>
     );
@@ -139,6 +173,8 @@ const TimelineRow = memo(
     previous.renderActions === next.renderActions &&
     previous.onRetryMessage === next.onRetryMessage &&
     previous.onEditResendMessage === next.onEditResendMessage &&
+    sameQuotaResume(previous.quotaResume, next.quotaResume) &&
+    previous.onCancelQuotaResume === next.onCancelQuotaResume &&
     sameRichContext(previous.richContext, next.richContext),
 );
 
@@ -155,6 +191,8 @@ export function ChatTimeline({
   onLoadOlder,
   onRetryMessage,
   onEditResendMessage,
+  quotaResume = null,
+  onCancelQuotaResume,
   pendingSince = null,
 }: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
@@ -172,6 +210,7 @@ export function ChatTimeline({
     [attachRef],
   );
   const items = useMemo(() => timelineItems(entries, chatEntryKey), [entries]);
+  const quotaTargetKey = useMemo(() => quotaResumeTargetKey(items, quotaResume, chatEntryKey), [items, quotaResume]);
   const lastScrolledIdRef = useRef<string | null>(null);
   const first = entries[0];
   const firstId = first ? chatEntryKey(first) : null;
@@ -534,17 +573,23 @@ export function ChatTimeline({
         {entries.length === 0 ? (
           <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
         ) : (
-          items.map((item, index) => (
-            <TimelineRow
-              key={item.kind === "work" ? item.key : chatEntryKey(item.entry)}
-              item={item}
-              hideHeader={shouldHideMessageHeader(items, index)}
-              renderActions={renderActions}
-              richContext={richContext}
-              onRetryMessage={onRetryMessage}
-              onEditResendMessage={onEditResendMessage}
-            />
-          ))
+          items.map((item, index) => {
+            const rowKey = item.kind === "work" ? item.key : chatEntryKey(item.entry);
+            const rowQuotaResume = quotaResume && quotaTargetKey === rowKey ? quotaResume : null;
+            return (
+              <TimelineRow
+                key={rowKey}
+                item={item}
+                hideHeader={shouldHideMessageHeader(items, index)}
+                renderActions={renderActions}
+                richContext={richContext}
+                onRetryMessage={onRetryMessage}
+                onEditResendMessage={onEditResendMessage}
+                quotaResume={rowQuotaResume}
+                onCancelQuotaResume={rowQuotaResume ? onCancelQuotaResume : undefined}
+              />
+            );
+          })
         )}
         {pendingSince ? (
           <div role="status" aria-live="polite" className="flex w-fit max-w-full min-w-0 items-center gap-1.5 self-start px-1 py-0.5 text-[12px] leading-tight text-ink-soft">

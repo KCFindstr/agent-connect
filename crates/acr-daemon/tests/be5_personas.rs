@@ -1,6 +1,7 @@
 //! A persona reaches the agent as text, once per conversation, and what the agent then says or
 //! does reaches the room. Fake drivers, no vendor turns.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,15 +13,16 @@ use acr_core::error::{CoreError, RejectionCode};
 use acr_core::persona::{LocalizedText, PersonaExamples, PersonaStrength, SeatPersona};
 use acr_core::policy::{OperationAdmissionRequest, Principal};
 use acr_core::prompt_templates::render_world_skill_prompt;
-use acr_core::runtime::{OperationState, SessionFence, ThreadScope};
+use acr_core::runtime::{AuthState, OperationKind, OperationState, SessionFence, ThreadScope};
 use acr_core::sqlite::chat::ChatContent;
 use acr_core::sqlite::PersonaDelivery;
 use acr_daemon::mcp_tools::McpToolOutcome;
 use acr_daemon::{DaemonConfig, DaemonEvent, DaemonHandle};
 use acr_drivers::fake::{FakeDriver, FaultProfile};
 use acr_drivers::{
-    AgentDriver, DriverError, DriverEventChannels, DriverLaunchRequest, DriverManifest,
-    DriverRequest, DriverSession, ProcessTreeTerminationProof, VerifiedLaunchPlan,
+    AgentDriver, DriverError, DriverEvent, DriverEventChannels, DriverLaunchRequest,
+    DriverManifest, DriverRequest, DriverSession, ProcessTreeTerminationProof, TurnOutcome,
+    VerifiedLaunchPlan,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -43,10 +45,42 @@ struct Launch {
 
 type Launches = Arc<Mutex<Vec<Launch>>>;
 
+/// Usage limits for the next turns, one each: how long until the reset, if the CLI says so.
+type Limits = Arc<Mutex<VecDeque<Option<Duration>>>>;
+
+/// Ends the session's turn at a usage limit in place of its normal end.
+fn stop_at_limit(channels: &mut DriverEventChannels, resets_in: Option<Duration>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let mut inner = std::mem::replace(&mut channels.control, rx);
+    tokio::spawn(async move {
+        while let Some(mut frame) = inner.recv().await {
+            if let DriverEvent::TurnTerminal { outcome, .. } = &mut frame.event {
+                *outcome = TurnOutcome::Failed {
+                    error_message: "usage limit reached".into(),
+                };
+                let mut limit = frame.clone();
+                limit.event = DriverEvent::AuthStateChanged {
+                    provider: "anthropic".into(),
+                    account_id: "local".into(),
+                    auth_state: AuthState::QuotaExhausted {
+                        bucket: "five_hour".into(),
+                        reset_at: resets_in.map(|wait| chrono::Utc::now() + wait),
+                    },
+                };
+                let _ = tx.send(limit).await;
+            }
+            if tx.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 struct Recorder {
     inner: FakeDriver,
     launches: Launches,
     hold_next: Arc<AtomicBool>,
+    limits: Limits,
 }
 
 #[async_trait::async_trait]
@@ -82,7 +116,7 @@ impl AgentDriver for Recorder {
             .last_mut()
             .unwrap()
             .isolated_project_config = plan.isolates_project_config();
-        let (inner, channels) = if self.hold_next.swap(false, Ordering::Relaxed) {
+        let (inner, mut channels) = if self.hold_next.swap(false, Ordering::Relaxed) {
             FakeDriver::new(self.inner.manifest().harness)
                 .with_fault_profile(FaultProfile::EmitChatBurst {
                     final_snapshot: false,
@@ -93,6 +127,9 @@ impl AgentDriver for Recorder {
         } else {
             self.inner.spawn_session(plan).await?
         };
+        if let Some(resets_in) = self.limits.lock().unwrap().pop_front() {
+            stop_at_limit(&mut channels, resets_in);
+        }
         let launches = Arc::clone(&self.launches);
         Ok((Box::new(RecorderSession { inner, launches }), channels))
     }
@@ -127,6 +164,7 @@ struct Fixture {
     daemon: DaemonHandle,
     launches: Launches,
     hold_next: Arc<AtomicBool>,
+    limits: Limits,
     root: PathBuf,
 }
 
@@ -146,12 +184,18 @@ fn config(root: &Path) -> DaemonConfig {
     config
 }
 
-async fn start(root: &Path, launches: &Launches, hold_next: &Arc<AtomicBool>) -> DaemonHandle {
+async fn start(
+    root: &Path,
+    launches: &Launches,
+    hold_next: &Arc<AtomicBool>,
+    limits: &Limits,
+) -> DaemonHandle {
     let daemon = DaemonHandle::bootstrap(config(root)).await.unwrap();
     let driver = Recorder {
         inner: FakeDriver::new(HarnessKind::ClaudeCode),
         launches: Arc::clone(launches),
         hold_next: Arc::clone(hold_next),
+        limits: Arc::clone(limits),
     };
     daemon
         .runtime()
@@ -166,7 +210,8 @@ async fn boot() -> Fixture {
     let root = std::env::temp_dir().join(format!("acr-be5-{}", Uuid::new_v4()));
     let launches = Launches::default();
     let hold_next = Arc::new(AtomicBool::new(false));
-    let daemon = start(&root, &launches, &hold_next).await;
+    let limits = Limits::default();
+    let daemon = start(&root, &launches, &hold_next, &limits).await;
     let folder = root.join("folder");
     std::fs::create_dir_all(&folder).unwrap();
     daemon
@@ -193,6 +238,7 @@ async fn boot() -> Fixture {
         daemon,
         launches,
         hold_next,
+        limits,
         root,
     }
 }
@@ -651,8 +697,31 @@ async fn what_an_agent_says_and_does_reaches_the_room() {
     assert_eq!(move_event["kind"], "seat_move_requested");
     assert_eq!(move_event["seatId"], CLAUDE);
     assert_eq!(move_event["target"], format!("seat:{GPT}"));
-    let event = next(&mut events).await;
-    assert_eq!(event["kind"], "agent_message_sent");
+    // The stored cards of both agents come first, whatever the state of the message.
+    let mut cards = Vec::new();
+    let event = loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("a message event")
+            .unwrap();
+        match event {
+            DaemonEvent::ChatUpsert {
+                thread_key,
+                entries,
+                ..
+            } => cards.extend(
+                entries
+                    .into_iter()
+                    .map(|entry| (thread_key.clone(), entry.id)),
+            ),
+            DaemonEvent::AgentMessageSent { .. } => break serde_json::to_value(event).unwrap(),
+            _ => {}
+        }
+    };
+    for (seat, side) in [(CLAUDE, "to"), (GPT, "from")] {
+        let id = format!("xchg:{}:{side}", event["inboxId"].as_str().unwrap());
+        assert!(cards.contains(&(seat.to_owned(), id)), "{side}");
+    }
     assert_eq!(event["fromSeatId"], CLAUDE);
     assert_eq!(event["toSeatId"], GPT);
     assert_eq!(event["mode"], "ask");
@@ -800,6 +869,7 @@ async fn scripted_peer_conversation(three_seats: bool) {
             inner: FakeDriver::new(HarnessKind::Codex),
             launches: peer_launches.clone(),
             hold_next: Arc::new(AtomicBool::new(true)),
+            limits: Limits::default(),
         }))
         .await
         .unwrap();
@@ -811,6 +881,7 @@ async fn scripted_peer_conversation(three_seats: bool) {
                 inner: FakeDriver::new(HarnessKind::Acp),
                 launches: Launches::default(),
                 hold_next: Arc::new(AtomicBool::new(true)),
+                limits: Limits::default(),
             }))
             .await
             .unwrap();
@@ -1128,6 +1199,7 @@ async fn world_question_survives_its_turn_and_only_a_person_can_answer() {
             inner: FakeDriver::new(HarnessKind::Codex),
             launches: Launches::default(),
             hold_next: Arc::new(AtomicBool::new(true)),
+            limits: Limits::default(),
         }))
         .await
         .unwrap();
@@ -1482,6 +1554,7 @@ async fn changed_codex_settings_isolate_config_without_losing_the_session_or_mod
             inner: FakeDriver::new(HarnessKind::Codex),
             launches: Arc::clone(&launches),
             hold_next: Arc::new(AtomicBool::new(false)),
+            limits: Limits::default(),
         }))
         .await
         .unwrap();
@@ -2343,6 +2416,9 @@ async fn self_woken_pinned_session_can_message_peer_and_obeys_chain_stop() {
         .await;
     assert!(!sent.denied, "{}", sent.text_content);
     assert_eq!(sent.structured_content["queued"], true);
+    assert_eq!(sent.structured_content["inboxState"], "pending");
+    assert_eq!(sent.structured_content["waitReason"], "next_turn");
+    assert_eq!(sent.structured_content["waitDetail"], "project_untrusted");
 
     // Stopping the causal chain prevents subsequent autonomous wake messages from waking peers.
     fixture
@@ -2359,6 +2435,8 @@ async fn self_woken_pinned_session_can_message_peer_and_obeys_chain_stop() {
         )
         .await;
     assert!(!after_stop.denied, "{}", after_stop.text_content);
+    assert_eq!(after_stop.structured_content["waitReason"], "next_turn");
+    assert_eq!(after_stop.structured_content["waitDetail"], "chain_stopped");
     let inbox_id = after_stop.structured_content["inboxId"].as_str().unwrap();
     let (wait_reason, drop_reason): (String, Option<String>) =
         sqlx::query_as("SELECT wait_reason, drop_reason FROM agent_inbox WHERE id = ?")
@@ -2387,4 +2465,205 @@ async fn self_woken_pinned_session_can_message_peer_and_obeys_chain_stop() {
     assert!(closed.denied);
     assert_eq!(closed.reason.as_deref(), Some("active_turn_required"));
     fixture.daemon.graceful_shutdown().await.unwrap();
+}
+
+/// The operations of a seat, oldest first, once `count` of them have ended.
+async fn ended(daemon: &DaemonHandle, count: usize) -> Vec<acr_core::runtime::OperationRecord> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT op_id FROM operations WHERE seat_id = ? AND terminal_at IS NOT NULL
+                 ORDER BY created_at_ms",
+            )
+            .bind(CLAUDE)
+            .fetch_all(daemon.db_pool())
+            .await
+            .unwrap();
+            if ids.len() >= count {
+                let mut ops = Vec::new();
+                for id in &ids {
+                    ops.push(daemon.store().get_operation(id).await.unwrap());
+                }
+                return ops;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ended turns")
+}
+
+/// A trusted project whose agent has just met the first of these limits.
+async fn boot_limited(limits: &[Option<Duration>]) -> (Fixture, String) {
+    let fixture = boot().await;
+    let daemon = &fixture.daemon;
+    fixture.limits.lock().unwrap().extend(limits);
+    let first = submit(daemon, "limited").await;
+    ended(daemon, 1).await;
+    (fixture, first)
+}
+
+async fn waiting(daemon: &DaemonHandle) -> Option<acr_core::runtime::QuotaResume> {
+    daemon.runtime().get_snapshot(CLAUDE).await?.quota_resume
+}
+
+#[tokio::test]
+async fn a_turn_stopped_by_a_usage_limit_continues_once_per_reset() {
+    // The second limit is a new window. The third names no reset, so nothing may repeat on it.
+    let window = Some(Duration::from_secs(2));
+    let (fixture, first) = boot_limited(&[window, window, None]).await;
+    let daemon = &fixture.daemon;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while waiting(daemon).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a waiting continuation");
+    let stop = waiting(daemon).await.unwrap();
+    assert_eq!(stop.operation_id, first);
+    assert!(stop.resume_at.unwrap() > chrono::Utc::now());
+    daemon
+        .store()
+        .post_inbox_board_message(
+            &LOCAL,
+            &PROJECT.to_owned(),
+            "Guild Master",
+            "Check the fixture too",
+            &[CLAUDE.to_owned()],
+            acr_core::inbox::InboxKind::Mention,
+        )
+        .await
+        .unwrap();
+
+    let ops = ended(daemon, 3).await;
+    assert_eq!(waiting(daemon).await, None);
+    assert_eq!(ops.len(), 3);
+    assert!(ops.iter().all(|op| op.state == OperationState::Failed));
+    assert!(ops[1..]
+        .iter()
+        .all(|op| op.kind == OperationKind::QuotaResume
+            && op.root_causal_id == ops[0].root_causal_id));
+    let launches = fixture.launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[0].prompt, "prompt limited");
+    let locale = daemon.get_settings().await.unwrap().locale;
+    let note = acr_core::prompt_templates::render_quota_resume_prompt(&locale);
+    for launch in &launches[1..] {
+        assert!(launch.resumed && launch.prompt.contains(&note));
+        assert!(!launch.prompt.contains("prompt limited"));
+    }
+    // The message that came in meanwhile is part of the first continuation, not a turn of its own.
+    assert!(launches[1].prompt.contains("Check the fixture too"));
+    assert!(!launches[2].prompt.contains("Check the fixture too"));
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_continuation_does_not_start_after_the_reset() {
+    let (fixture, first) = boot_limited(&[Some(Duration::from_secs(1))]).await;
+    let daemon = &fixture.daemon;
+    for (operation, cancelled) in [("another-turn", false), (first.as_str(), true)] {
+        assert_eq!(
+            daemon
+                .cancel_quota_resume(&LOCAL, CLAUDE, operation)
+                .await
+                .unwrap(),
+            cancelled
+        );
+    }
+    assert_eq!(waiting(daemon).await, None);
+    // The next prompt waits for the same reset, and nothing starts before it.
+    fixture.run("after the reset").await;
+    let launches = fixture.launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2);
+    assert!(launches[1].prompt.ends_with("prompt after the reset"));
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_message_receipt_names_the_usage_limit_that_holds_it_back() {
+    let gemini = "seat-gemini-lead";
+    let fixture = boot().await;
+    let daemon = &fixture.daemon;
+    let review = daemon.inspect_project_trust(&LOCAL, PROJECT).await.unwrap();
+    daemon
+        .set_project_trust(
+            &LOCAL,
+            PROJECT,
+            Some(&review.settings_hash),
+            true,
+            daemon.daemon_epoch(),
+        )
+        .await
+        .unwrap();
+    daemon
+        .runtime()
+        .register_driver(Arc::new(Recorder {
+            inner: FakeDriver::new(HarnessKind::Codex),
+            launches: Launches::default(),
+            hold_next: Arc::new(AtomicBool::new(false)),
+            limits: Arc::new(Mutex::new(VecDeque::from([Some(Duration::from_secs(
+                3600,
+            ))]))),
+        }))
+        .await
+        .unwrap();
+    submit_to(daemon, GPT, "limited").await;
+    let reset = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let stop = daemon
+                .runtime()
+                .get_snapshot(GPT)
+                .await
+                .and_then(|snapshot| snapshot.quota_resume);
+            if let Some(at) = stop.and_then(|stop| stop.resume_at) {
+                return at;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a limited teammate");
+    sqlx::query("UPDATE seat_instances SET user_asleep = 1 WHERE seat_id = ?")
+        .bind(gemini)
+        .execute(daemon.db_pool())
+        .await
+        .unwrap();
+
+    fixture.hold_next.store(true, Ordering::Relaxed);
+    submit(daemon, "sender").await;
+    let sender = wait_live(daemon, CLAUDE).await;
+    let connection = sender.connection_id.as_deref().unwrap();
+    // The second time, a prompt of the user already waits for the same reset.
+    for text in ["Check the fixture", "Check it twice"] {
+        let sent = fixture
+            .tool_as(
+                CLAUDE,
+                connection,
+                "world_message_agent",
+                json!({ "to_seat_id": GPT, "message": text, "mode": "ask" }),
+            )
+            .await;
+        assert!(!sent.denied, "{}", sent.text_content);
+        let receipt = &sent.structured_content;
+        assert_eq!(receipt["queued"], true);
+        assert_eq!(receipt["inboxState"], "pending");
+        assert_eq!(receipt["waitReason"], "cli_limit");
+        assert_eq!(receipt["usageLimit"], json!({ "resetAt": reset }));
+        assert!(receipt["next"].as_str().unwrap().contains("not read yet"));
+        submit_to(daemon, GPT, text).await;
+    }
+
+    let sent = fixture
+        .tool_as(
+            CLAUDE,
+            connection,
+            "world_message_agent",
+            json!({ "to_seat_id": gemini, "message": "Good night", "mode": "notify" }),
+        )
+        .await;
+    assert_eq!(sent.structured_content["waitReason"], "asleep");
+    assert!(sent.structured_content.get("usageLimit").is_none());
+    daemon.graceful_shutdown().await.unwrap();
 }

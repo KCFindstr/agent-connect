@@ -66,6 +66,7 @@ import {
 } from "../ui/lib/theme";
 import { useActivityStore } from "./activityStore";
 import { useChatUnreadStore, visibleDesktopChatThreadKeys } from "./chatUnreadStore";
+import { usePocketStore } from "./pocketChatStore";
 
 export const INSPECTOR_TABS = ["chat", "profile", "subagents", "artifacts", "treats"] as const;
 export type InspectorTab = (typeof INSPECTOR_TABS)[number];
@@ -671,8 +672,11 @@ const SHELL_ALL_RESET = {
   pocketViewers: NO_VIEWERS,
 } as const;
 
-/** Tabs that show one file, which the phone opens in its viewer sheet. */
+/** Tabs that show one file, which the phone stacks as viewer sheets. */
 const VIEWER_TAB_KINDS: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["file", "artifact", "attachment", "diff"]);
+
+/** An agent's own sections, which the phone shows one at a time in a sheet. */
+const SECTION_TAB_KINDS: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["seat_profile", "subagents", "changes", "seat_treats"]);
 
 /** Inspector sections map one-to-one onto seat-scoped workbench tab kinds. */
 export const INSPECTOR_TAB_KIND = {
@@ -693,6 +697,22 @@ export const useUiStore = create<UiStore>()((set, get) => {
   const setPersisted = (patch: Partial<PersistedUi>): void => {
     set(patch);
     savePersistedUi(get());
+  };
+  /** The phone has no tabs: a conversation shows in its Chat tab, a file or an agent's section in a sheet. */
+  const openOnPhone = (tab: OpenWorkbenchTabInput): void => {
+    const { seatId, childId, projectId } = tab;
+    if (tab.kind === "seat_chat" || tab.kind === "project_talk") {
+      if (tab.kind === "project_talk" && projectId) usePocketStore.getState().setChatTarget({ kind: "pod", projectId });
+      if (tab.kind === "seat_chat" && seatId) usePocketStore.getState().setChatTarget(childId ? { kind: "child", seatId, childId } : { kind: "seat", seatId });
+      set({ ...SHELL_ALL_RESET, mobileTab: "chat" });
+      return;
+    }
+    const section = SECTION_TAB_KINDS.has(tab.kind);
+    if (!section && !VIEWER_TAB_KINDS.has(tab.kind)) return;
+    const viewer = buildTab(tab, false);
+    set((state) => ({
+      pocketViewers: [...state.pocketViewers.filter((open) => open.id !== viewer.id && !(section && SECTION_TAB_KINDS.has(open.kind))), viewer],
+    }));
   };
   return {
   ...persisted,
@@ -737,6 +757,18 @@ export const useUiStore = create<UiStore>()((set, get) => {
   pocketViewers: NO_VIEWERS,
 
   openInspector: (seatId, options = {}) => {
+    if (get().pocketHosted) {
+      const childId = options.childId ?? null;
+      openOnPhone({ kind: INSPECTOR_TAB_KIND[options.tab ?? "chat"], seatId, ...(childId !== null ? { childId } : {}), title: seatId });
+      set((state) => ({
+        selectedSeatId: seatId,
+        selectedChildId: childId,
+        focusedApprovalId: options.approvalId ?? null,
+        focusedApprovalNonce: state.focusedApprovalNonce + (options.approvalId ? 1 : 0),
+        focusedTurn: options.turnId ? { seatId, turnId: options.turnId } : null,
+      }));
+      return;
+    }
     set((state) => {
       const selection = {
         selectedSeatId: seatId,
@@ -775,6 +807,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   },
   closeInspector: () =>
     set((state) => {
+      if (state.pocketHosted) return { pocketViewers: NO_VIEWERS, focusedApprovalId: null };
       if (!state.workbenchHosted) return { inspectorOpen: false, focusedApprovalId: null };
       const next = state.selectedSeatId === null ? state.workbench : closeSeatTabs(state.workbench, state.selectedSeatId);
       return { workbench: next, focusedApprovalId: null };
@@ -785,7 +818,12 @@ export const useUiStore = create<UiStore>()((set, get) => {
   closeProjectContextMenu: () => set({ projectContextMenu: null }),
   clearFocusedApproval: () => set({ focusedApprovalId: null }),
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
-  selectChild: (childId, targetSeatId) =>
+  selectChild: (childId, targetSeatId) => {
+    const phoneSeatId = targetSeatId ?? get().selectedSeatId;
+    if (get().pocketHosted && phoneSeatId !== null) {
+      get().openInspector(phoneSeatId, { childId, tab: "chat" });
+      return;
+    }
     set((state) => {
       const seatId = targetSeatId ?? state.selectedSeatId;
       if (!state.workbenchHosted || seatId === null) {
@@ -797,7 +835,8 @@ export const useUiStore = create<UiStore>()((set, get) => {
         { preview: false },
       );
       return { selectedSeatId: seatId, selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null, workbench };
-    }),
+    });
+  },
   setDefaultCharacterClickTab: (tab) => setPersisted({ defaultCharacterClickTab: tab }),
   setInspectorWidth: (px) => setPersisted({ inspectorWidthPx: Math.round(px) }),
   setInspectorSplitWidth: (px) => setPersisted({ inspectorSplitWidthPx: Math.round(px) }),
@@ -952,19 +991,19 @@ export const useUiStore = create<UiStore>()((set, get) => {
   dismissShellOverlays: () => set({ ...SHELL_ALL_RESET }),
   setCompanionUnlocked: (unlocked) => set(unlocked ? { companionUnlocked: true, companionLockPreview: false } : { companionUnlocked: false }),
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
-  openWorkbenchTab: (tab, options) =>
+  openWorkbenchTab: (tab, options) => {
+    if (get().pocketHosted) {
+      openOnPhone(tab);
+      return;
+    }
     set((state) => {
-      if (state.pocketHosted) {
-        if (!VIEWER_TAB_KINDS.has(tab.kind)) return {};
-        const viewer = buildTab(tab, false);
-        return { pocketViewers: [...state.pocketViewers.filter((open) => open.id !== viewer.id), viewer] };
-      }
       const next = openTab(state.workbench, tab, options);
       if (next === state.workbench) return {};
       return next.mode !== "closed" && state.zenMode
         ? { workbench: next, zenMode: false, zenBeforePalette: false }
         : { workbench: next };
-    }),
+    });
+  },
   switchWorkbenchTabKind: (groupId, tabId, kind, options) =>
     set((state) => {
       const next = switchTabKind(state.workbench, groupId, tabId, kind, {
@@ -1070,7 +1109,13 @@ export const useUiStore = create<UiStore>()((set, get) => {
       return next === state.workbench ? {} : { workbench: next };
     });
   },
-  getActiveConversationTarget: () => resolveActiveConversationTarget(get().workbench),
+  getActiveConversationTarget: () => {
+    if (!get().pocketHosted) return resolveActiveConversationTarget(get().workbench);
+    const chat = usePocketStore.getState().chatTarget;
+    if (chat === null) return null;
+    if (chat.kind === "pod") return { kind: "project_talk", projectId: chat.projectId };
+    return { kind: "seat", seatId: chat.seatId, ...(chat.kind === "child" ? { childId: chat.childId } : {}) };
+  },
   };
 });
 

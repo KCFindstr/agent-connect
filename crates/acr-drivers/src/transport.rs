@@ -1315,10 +1315,61 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
 /// Maximum queued live batches in `BoundedEventPublisher` (shared by Claude & ACP adapters, R9 P1 #4).
 pub const MAX_EVENT_PUBLISHER_BATCHES: usize = 16_384;
 
-pub enum EventPublisherMsg {
-    StartupFlush(Vec<(bool, FencedDriverEvent)>),
+pub(crate) type EventBatch = Vec<(bool, FencedDriverEvent)>;
+
+pub(crate) struct PublisherFault {
+    // A queued transport error keeps the fence it captured. Local send errors
+    // use the most recent binding, read only on failure.
+    pub fence: Option<SessionFence>,
+    pub reason: String,
+}
+
+/// A fast reply may arrive before the write acknowledgement. Control events must
+/// survive until admission; display traffic has an independent, lossy budget.
+#[derive(Default)]
+pub(crate) struct ProvisionalAckBuffer {
+    pub control: Vec<FencedDriverEvent>,
+    pub deltas: Vec<FencedDriverEvent>,
+    control_bytes: usize,
+    delta_bytes: usize,
+}
+
+impl ProvisionalAckBuffer {
+    pub fn stage(
+        &mut self,
+        adapter: &str,
+        display: &crate::trait_def::DriverDeltaSender,
+        is_control: bool,
+        event: FencedDriverEvent,
+    ) -> DriverResult<()> {
+        const LIMIT: usize = 128;
+        let charge = estimate_fenced_event_bytes(&event);
+        let (lane, bytes) = if is_control {
+            (&mut self.control, &mut self.control_bytes)
+        } else {
+            (&mut self.deltas, &mut self.delta_bytes)
+        };
+        if lane.len() >= LIMIT || bytes.saturating_add(charge) > MAX_RETAINED_INBOUND_BYTES {
+            if is_control {
+                return Err(DriverError::ControlBackpressure(format!(
+                    "{adapter} provisional ack control buffer exceeded budget ({LIMIT} events / {MAX_RETAINED_INBOUND_BYTES} bytes)"
+                )));
+            }
+            display.mark_loss();
+        } else {
+            *bytes += charge;
+            lane.push(event);
+        }
+        Ok(())
+    }
+}
+
+/// Codex normalizes raw frames at dequeue time. Claude and ACP enqueue
+/// normalized batches. Both paths use the same FIFO and overflow policy.
+pub enum EventPublisherMsg<Startup = EventBatch, Live = EventBatch, Ordered = EventBatch> {
+    StartupFlush(Startup),
     LiveBatch {
-        events: Vec<(bool, FencedDriverEvent)>,
+        events: Live,
         approx_bytes: usize,
     },
     TransportFault {
@@ -1326,11 +1377,12 @@ pub enum EventPublisherMsg {
         reason: String,
     },
     OrderedEvents {
-        events: Vec<(bool, FencedDriverEvent)>,
+        events: Ordered,
         done: oneshot::Sender<bool>,
     },
 }
 
+#[derive(Debug)]
 pub enum TryPushBatchErr {
     AlreadyFaulted,
     Overflow {
@@ -1339,8 +1391,11 @@ pub enum TryPushBatchErr {
     },
 }
 
-struct BoundedEventPubInner {
-    queue: std::collections::VecDeque<EventPublisherMsg>,
+struct BoundedEventPubInner<S, L, O> {
+    queue: std::collections::VecDeque<EventPublisherMsg<S, L, O>>,
+    max_batches: usize,
+    max_bytes: usize,
+    label: &'static str,
     live_batches: usize,
     live_bytes: usize,
     startup_in_flight: bool,
@@ -1350,8 +1405,8 @@ struct BoundedEventPubInner {
 /// Shared non-blocking bounded event publisher queue preserving `StartupFlush` across live
 /// overflow and decoupling `reader_task` RPC demux from `control_tx` backpressure (R9 P1 #4).
 #[derive(Clone)]
-pub struct BoundedEventPublisher {
-    inner: Arc<std::sync::Mutex<BoundedEventPubInner>>,
+pub struct BoundedEventPublisher<S = EventBatch, L = EventBatch, O = EventBatch> {
+    inner: Arc<std::sync::Mutex<BoundedEventPubInner<S, L, O>>>,
     notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1363,87 +1418,88 @@ impl Default for BoundedEventPublisher {
 
 impl BoundedEventPublisher {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(std::sync::Mutex::new(BoundedEventPubInner {
-                queue: std::collections::VecDeque::new(),
-                live_batches: 0,
-                live_bytes: 0,
-                startup_in_flight: false,
-                faulted: false,
-            })),
-            notify: Arc::new(tokio::sync::Notify::new()),
-        }
+        Self::with_limits(
+            MAX_EVENT_PUBLISHER_BATCHES,
+            MAX_LIVE_PUBLISHER_BYTES,
+            "driver event",
+        )
     }
 
-    pub fn push_startup(&self, events: Vec<(bool, FencedDriverEvent)>) {
-        if events.is_empty() {
-            return;
+    pub fn push_startup(&self, events: EventBatch) {
+        if !events.is_empty() {
+            self.enqueue_startup(events);
         }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.faulted {
-            return;
-        }
-        g.startup_in_flight = true;
-        g.queue.push_back(EventPublisherMsg::StartupFlush(events));
-        self.notify.notify_one();
-    }
-
-    pub fn finish_startup(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.startup_in_flight = false;
-    }
-
-    pub fn is_startup_active(&self) -> bool {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.startup_in_flight
-            || g.queue
-                .iter()
-                .any(|m| matches!(m, EventPublisherMsg::StartupFlush(_)))
     }
 
     pub fn try_push_live(
         &self,
-        events: Vec<(bool, FencedDriverEvent)>,
+        events: EventBatch,
         approx_bytes: usize,
         fence_on_overflow: &SessionFence,
     ) -> Result<(), TryPushBatchErr> {
         if events.is_empty() {
             return Ok(());
         }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.faulted {
-            return Err(TryPushBatchErr::AlreadyFaulted);
+        self.enqueue_live(events, approx_bytes, fence_on_overflow)
+    }
+
+    /// One consumer owns the FIFO and all batch receipts. Adapters can stage live
+    /// events before publication, but never see startup or already ordered batches
+    /// a second time. On failure the caller closes its protocol-specific resources.
+    pub(crate) async fn drain_to<Fut>(
+        &self,
+        name: &str,
+        control: &mpsc::Sender<FencedDriverEvent>,
+        display: &crate::trait_def::DriverDeltaSender,
+        startup: &tokio::sync::watch::Sender<bool>,
+        mut prepare_live: impl FnMut(EventBatch) -> Fut,
+    ) -> Option<PublisherFault>
+    where
+        Fut: std::future::Future<Output = Result<EventBatch, String>> + Send,
+    {
+        let _exit_guard = PublisherExitGuard::new(self.clone());
+        while let Some(message) = self.recv().await {
+            let (events, boot, receipt) = match message {
+                EventPublisherMsg::StartupFlush(events) => (events, true, None),
+                EventPublisherMsg::OrderedEvents { events, done } => (events, false, Some(done)),
+                EventPublisherMsg::TransportFault { fence, reason } => {
+                    return Some(PublisherFault {
+                        fence: Some(fence),
+                        reason,
+                    });
+                }
+                EventPublisherMsg::LiveBatch { events, .. } => match prepare_live(events).await {
+                    Ok(events) => (events, false, None),
+                    Err(reason) => {
+                        return Some(PublisherFault {
+                            fence: None,
+                            reason,
+                        })
+                    }
+                },
+            };
+            for (is_control, event) in events {
+                let terminal = matches!(event.event, DriverEvent::TurnTerminal { .. });
+                if let Err(error) = emit_fenced_event(control, display, is_control, event).await {
+                    if let Some(done) = receipt {
+                        let _ = done.send(false);
+                    }
+                    let kind = if terminal { " TurnTerminal" } else { "" };
+                    return Some(PublisherFault {
+                        fence: None,
+                        reason: format!("{name}{kind} control publisher faulted: {error}"),
+                    });
+                }
+            }
+            if boot {
+                self.finish_startup();
+                let _ = startup.send(true);
+            }
+            if let Some(done) = receipt {
+                let _ = done.send(true);
+            }
         }
-        if g.live_batches >= MAX_EVENT_PUBLISHER_BATCHES
-            || g.live_bytes.saturating_add(approx_bytes) > MAX_LIVE_PUBLISHER_BYTES
-        {
-            let reason = format!(
-                "driver event publisher queue exceeded budget ({MAX_EVENT_PUBLISHER_BATCHES} batches / {MAX_LIVE_PUBLISHER_BYTES} bytes)"
-            );
-            g.faulted = true;
-            g.queue
-                .retain(|m| matches!(m, EventPublisherMsg::StartupFlush(_)));
-            let startup_active = g.startup_in_flight || !g.queue.is_empty();
-            g.live_batches = 0;
-            g.live_bytes = 0;
-            g.queue.push_back(EventPublisherMsg::TransportFault {
-                fence: fence_on_overflow.clone(),
-                reason: reason.clone(),
-            });
-            self.notify.notify_one();
-            return Err(TryPushBatchErr::Overflow {
-                reason,
-                startup_active,
-            });
-        }
-        g.live_batches += 1;
-        g.live_bytes = g.live_bytes.saturating_add(approx_bytes);
-        g.queue.push_back(EventPublisherMsg::LiveBatch {
-            events,
-            approx_bytes,
-        });
-        self.notify.notify_one();
-        Ok(())
+        None
     }
 
     /// Synchronously enqueues `events` behind all already-queued startup/live batches on the
@@ -1475,6 +1531,90 @@ impl BoundedEventPublisher {
             None => false,
         }
     }
+}
+
+impl<S, L, O> BoundedEventPublisher<S, L, O> {
+    pub(crate) fn with_limits(max_batches: usize, max_bytes: usize, label: &'static str) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(BoundedEventPubInner {
+                queue: std::collections::VecDeque::new(),
+                max_batches,
+                max_bytes,
+                label,
+                live_batches: 0,
+                live_bytes: 0,
+                startup_in_flight: false,
+                faulted: false,
+            })),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn enqueue_startup(&self, events: S) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.faulted {
+            return;
+        }
+        g.startup_in_flight = true;
+        g.queue.push_back(EventPublisherMsg::StartupFlush(events));
+        self.notify.notify_one();
+    }
+
+    pub fn finish_startup(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.startup_in_flight = false;
+    }
+
+    pub fn is_startup_active(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.startup_in_flight
+            || g.queue
+                .iter()
+                .any(|m| matches!(m, EventPublisherMsg::StartupFlush(_)))
+    }
+
+    pub(crate) fn enqueue_live(
+        &self,
+        events: L,
+        approx_bytes: usize,
+        fence_on_overflow: &SessionFence,
+    ) -> Result<(), TryPushBatchErr> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.faulted {
+            return Err(TryPushBatchErr::AlreadyFaulted);
+        }
+        if g.live_batches >= g.max_batches
+            || g.live_bytes.saturating_add(approx_bytes) > g.max_bytes
+        {
+            let reason = format!(
+                "{} publisher queue exceeded budget ({} batches / {} bytes)",
+                g.label, g.max_batches, g.max_bytes
+            );
+            g.faulted = true;
+            g.queue
+                .retain(|m| matches!(m, EventPublisherMsg::StartupFlush(_)));
+            let startup_active = g.startup_in_flight || !g.queue.is_empty();
+            g.live_batches = 0;
+            g.live_bytes = 0;
+            g.queue.push_back(EventPublisherMsg::TransportFault {
+                fence: fence_on_overflow.clone(),
+                reason: reason.clone(),
+            });
+            self.notify.notify_one();
+            return Err(TryPushBatchErr::Overflow {
+                reason,
+                startup_active,
+            });
+        }
+        g.live_batches += 1;
+        g.live_bytes = g.live_bytes.saturating_add(approx_bytes);
+        g.queue.push_back(EventPublisherMsg::LiveBatch {
+            events,
+            approx_bytes,
+        });
+        self.notify.notify_one();
+        Ok(())
+    }
 
     pub fn push_ordered_fault(&self, fence: SessionFence, reason: String) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1497,7 +1637,7 @@ impl BoundedEventPublisher {
         self.notify.notify_one();
     }
 
-    pub async fn recv(&self) -> Option<EventPublisherMsg> {
+    pub async fn recv(&self) -> Option<EventPublisherMsg<S, L, O>> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -1534,5 +1674,133 @@ impl PublisherExitGuard {
 impl Drop for PublisherExitGuard {
     fn drop(&mut self) {
         self.0.mark_faulted();
+    }
+}
+
+#[cfg(test)]
+mod publisher_tests {
+    use super::*;
+    use crate::trait_def::DriverDeltaSender;
+
+    fn event(id: &str) -> FencedDriverEvent {
+        FencedDriverEvent {
+            fence: SessionFence {
+                connection_id: "conn".into(),
+                seat_id: "seat".into(),
+                daemon_epoch: 3,
+                conn_gen: 4,
+                harness_session_id: None,
+            },
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::LiveTurn,
+            emitted_at: chrono::Utc::now(),
+            event: DriverEvent::TurnStarted { turn_id: id.into() },
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_frame_overflow_preserves_startup_and_fences_later_input() {
+        type Queue = BoundedEventPublisher<&'static str, u8, std::convert::Infallible>;
+        for (count, bytes) in [(1, 100), (100, 1)] {
+            let queue = Queue::with_limits(count, bytes, "raw");
+            let fence = event("live").fence;
+            queue.enqueue_startup("bound");
+            queue.enqueue_live(1, 1, &fence).unwrap();
+            assert!(matches!(
+                queue.enqueue_live(2, 1, &fence),
+                Err(TryPushBatchErr::Overflow {
+                    startup_active: true,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                queue.enqueue_live(3, 1, &fence),
+                Err(TryPushBatchErr::AlreadyFaulted)
+            ));
+            assert!(matches!(
+                queue.recv().await,
+                Some(EventPublisherMsg::StartupFlush("bound"))
+            ));
+            assert!(queue.is_startup_active());
+            queue.finish_startup();
+            assert!(matches!(
+                queue.recv().await,
+                Some(EventPublisherMsg::TransportFault { .. })
+            ));
+            assert!(queue.recv().await.is_none());
+        }
+    }
+
+    #[test]
+    fn provisional_display_loss_never_spends_control_capacity() {
+        let (display, channels) = DriverDeltaSender::channel(1);
+        let mut buffer = ProvisionalAckBuffer::default();
+        for _ in 0..129 {
+            buffer
+                .stage("test", &display, false, event("text"))
+                .unwrap();
+        }
+        assert!(channels.loss.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(buffer.deltas.len(), 128);
+        buffer
+            .stage("test", &display, true, event("control"))
+            .unwrap();
+        buffer.control_bytes = MAX_RETAINED_INBOUND_BYTES;
+        assert!(matches!(
+            buffer.stage("test", &display, true, event("more")),
+            Err(DriverError::ControlBackpressure(_))
+        ));
+        assert_eq!(buffer.control.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn publisher_orders_startup_live_and_receipted_batches_before_fault() {
+        let queue = BoundedEventPublisher::new();
+        let (tx, mut rx) = mpsc::channel(3);
+        let (display, _channels) = DriverDeltaSender::channel(1);
+        let (startup, ready) = tokio::sync::watch::channel(false);
+        let fence = event("live").fence;
+        queue.push_startup(vec![(true, event("startup"))]);
+        queue
+            .try_push_live(vec![(true, event("live"))], 1, &fence)
+            .unwrap();
+        let done = queue.enqueue_ordered(vec![(true, event("end"))]).unwrap();
+        queue.push_ordered_fault(fence.clone(), "closed".into());
+        let fault = queue
+            .drain_to("test", &tx, &display, &startup, |events| async move {
+                assert_eq!(events[0].1.event.output_turn_id(), Some("live"));
+                Ok(vec![(true, event("prepared"))])
+            })
+            .await
+            .unwrap();
+        assert_eq!(fault.fence, Some(fence));
+        assert!(*ready.borrow());
+        assert!(done.await.unwrap());
+        for id in ["startup", "prepared", "end"] {
+            assert_eq!(rx.try_recv().unwrap().event.output_turn_id(), Some(id));
+        }
+        assert!(!queue.publish_ordered(vec![]).await);
+    }
+
+    #[tokio::test]
+    async fn failed_live_preparation_releases_pending_receipts() {
+        let queue = BoundedEventPublisher::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (display, _channels) = DriverDeltaSender::channel(1);
+        let (startup, _ready) = tokio::sync::watch::channel(false);
+        let live = event("live");
+        queue
+            .try_push_live(vec![(true, live.clone())], 1, &live.fence)
+            .unwrap();
+        let done = queue.enqueue_ordered(vec![(true, event("end"))]).unwrap();
+        let fault = queue
+            .drain_to("test", &tx, &display, &startup, |_| async {
+                Err("invalid batch".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(fault.reason, "invalid batch");
+        assert!(done.await.is_err());
+        assert!(rx.try_recv().is_err());
     }
 }

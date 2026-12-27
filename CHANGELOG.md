@@ -30,6 +30,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **Peer Read Access:** Agents can find and read a teammate's workspace and conversation transcript, within the project scope setting. Claude Code and ACP agents do this without an approval prompt, except for credential files.
 - **Session Approvals and MCP Forms:** Claude Code tools and Codex MCP tools can now be approved for the rest of the session when the CLI offers it. Forms from MCP servers now appear as question cards with defaults, optional fields and input checks.
 - **Long-Press Menus:** On touch screens, press and hold a workbench tab, a character, a file card, a link or a changed file to open its right-click menu. Holding these, or a portrait to see its details, no longer brings up the browser's own image menu, link preview or text selection.
+- **Continue After a Usage Limit:** When a Claude Code or Codex agent stops at a usage limit, it continues the same conversation by itself once the limit resets, also after an app restart. The error card shows when, with a Cancel button. A new prompt from you takes over instead.
 
 ### Changed
 
@@ -41,11 +42,14 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - On tablets and phones, characters moving on their own no longer raise the campus frame rate, which keeps the device cooler, and the campus slows down while you type.
 - The guild badge in the top-left corner is smaller. A colored dot shows the connection state, and hovering it names the mode.
 - The phone chat keeps the agent's portrait, name and state in view. Tap that row to switch conversations.
+- The phone companion shows what is left of each agent's usage limits on the Squad tab and above the chat, and its message box can switch the model, thinking level and approval mode and stop a turn, as on the desktop. An agent's profile, subagents, changes and treats, and the history search, now open on the phone too.
 - Filter bars, such as the ones on the Whiteboard, in Activity and in Search, stay on one row that scrolls sideways.
 - Agents see which Whiteboard posts and messages you wrote yourself, instead of treating them all as text from other agents.
 - Queued prompts with attachments can now steer a running Claude Code turn, instead of waiting for the next turn.
 - Claude Code reads the files you attach without asking for approval.
 - Grok's usage limit and the time it resets now show next to the other agents' limits.
+- An agent that messages a teammate learns at once when the message has to wait and why, such as a usage limit and the time it resets.
+- The badge on an agent's portrait and nameplate shows the logo of its CLI (Codex, Claude, Antigravity or Grok) instead of a letter.
 - Quota bars show how much is left instead of how much is used. They turn amber at 30% left and red at 10%.
 - Chat, the Whiteboard, exports and agents use the nickname from Settings instead of the default Guild Master title.
 - New guilds start with a simpler room that includes the Coin Mint, and layout imports apply all at once or not at all.
@@ -59,6 +63,12 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Antigravity and other ACP agents in Full Control mode no longer ask for approval of an Agent Connect tool when they pass it an unknown argument.
 - An approval closes in the app when its Antigravity or Grok tool call has already failed or its subagent has stopped.
 - One-time Claude Code timers leave the background task bar after they run. Before, they stayed there as waiting and kept the agent's CLI process open.
+- Stop now also works while a prompt is still starting. Before, nothing happened and the prompt ran.
+- A stop request that arrives late no longer stops the next prompt or a turn the agent started itself.
+- A Whiteboard post to several agents shows once in the sender's chat, with every recipient, instead of once per recipient.
+- The portrait bar at the bottom of the Guildhouse no longer scrolls up and down, and its portraits stay inside the rounded or cut corners.
+- A message between agents always shows in both of their chats. Before, one that was delivered right away could be missing until the app restarted.
+- An agent held by a usage limit starts no scheduled or teammate turn until the limit resets.
 - Claude models that the CLI can run but does not list yet, such as Opus 5.6, show in the model picker.
 - Loading the chat history of all agents no longer reads the whole history table, which made other requests wait.
 - Typing in the message box stays quick while agents stream replies into a long chat.
@@ -66,6 +76,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - A Claude Code conversation no longer stops with an error after the agent changes its working directory.
 - Complete replies no longer say that they were cut off after one live update was dropped. Wrong marks on earlier replies are cleared.
 - Messages no longer show through a gap under the message box on phones.
+- In Safari on the iPad, the strip above the page follows the theme instead of keeping the light color of the sign-in screen.
 - Browsers on tablets no longer show a pale strip above the campus. The bar at the top takes the color of the campus.
 - Long file paths in a message wrap, instead of making the whole chat scroll sideways.
 - The furniture list in Build Mode scrolls sideways only, also with the mouse wheel.

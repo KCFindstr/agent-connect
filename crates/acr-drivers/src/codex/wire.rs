@@ -8,7 +8,7 @@ use acr_core::domain::{
 };
 use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::{
-    AccountQuotaRecord, QuotaConfidence, SessionContextMetrics, UsageAccountingMode,
+    SessionContextMetrics, UsageAccountingMode,
     UsageCostSource, UsageSample,
 };
 use acr_core::redaction::{redact_json_map, redact_sensitive_text};
@@ -556,7 +556,7 @@ pub struct CollabAgentState {
 pub struct CodexRateLimitsEnvelope {
     pub ordinary_usage_allowed: Option<bool>,
     pub rate_limits: Option<CodexRateLimitSnapshot>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "quota::nullable_limits")]
     pub rate_limits_by_limit_id: HashMap<String, CodexRateLimitSnapshot>,
 }
 
@@ -581,36 +581,15 @@ pub struct CodexRateLimitWindow {
     pub resets_at: Option<i64>,
 }
 
-impl CodexRateLimitSnapshot {
-    pub(crate) fn quota_gate(
-        &self,
-        ordinary_usage_allowed: Option<bool>,
-        keyed_model: Option<&str>,
-    ) -> acr_core::harness_health::QuotaGate {
-        let using_overage = self.is_using_credits == Some(true)
-            || self.credits.as_ref().is_some_and(|credits| {
-                credits.get("hasCredits").and_then(Value::as_bool) == Some(true)
-                    || credits.get("unlimited").and_then(Value::as_bool) == Some(true)
-            });
-        let limited = match self.rate_limit_reached_type.as_deref() {
-            Some(
-                "rate_limit_reached"
-                | "workspace_owner_credits_depleted"
-                | "workspace_member_credits_depleted"
-                | "workspace_owner_usage_limit_reached"
-                | "workspace_member_usage_limit_reached",
-            ) => Some(true),
-            _ => ordinary_usage_allowed.map(|allowed| !allowed),
-        };
-        acr_core::harness_health::QuotaGate {
-            limited,
-            using_overage,
-            model: self
-                .normal_model_slug
-                .clone()
-                .or_else(|| keyed_model.map(str::to_owned)),
-        }
-    }
+mod quota;
+pub use quota::{quota_events_from_codex, quota_events_from_codex_stateful};
+
+fn usage_limit_exceeded(error: Option<&Value>) -> bool {
+    // Codex distinguishes exhausted usage from transient rateLimitExceeded.
+    error
+        .and_then(|e| e.get("codexErrorInfo"))
+        .and_then(Value::as_str)
+        == Some("usageLimitExceeded")
 }
 
 fn vendor_deadline(params: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -663,10 +642,11 @@ pub struct CodexNormalizerState {
     pub settled_turns: HashSet<(String, String)>,
     pub settled_turn_outcomes: HashMap<(String, String), TurnOutcome>,
     pub settled_turns_order: std::collections::VecDeque<(String, String)>,
-    /// Latest non-retriable `error` notification message per `(thread_id, turn_id)` so a subsequent
-    /// `turn/completed` with `status: "failed"` preserves the CLI's error text even if `turn.error`
-    /// is omitted.
-    pub last_turn_errors: HashMap<(String, String), String>,
+    /// Non-retried error text and usage denial, by (thread, turn). The terminal
+    /// notification may omit the original error entirely.
+    pub last_turn_errors: HashMap<(String, String), (String, bool)>,
+    /// Last relevant full window. Only an explicit refusal promotes it to a quota hold.
+    pub quota_hint: Option<(String, Option<DateTime<Utc>>)>,
     pub pending_server_requests: HashMap<NativeRequestId, PendingCodexRequest>,
     /// Bounded history of seen request IDs preventing late duplicate replay (`P0.4`, `P1.4`).
     pub seen_request_ids: std::collections::VecDeque<NativeRequestId>,
@@ -742,6 +722,13 @@ impl CodexNormalizerState {
     /// flipping lock-free revocation flags on every invalidated pending approval (`P0.4`), and
     /// returns the pruned descendant thread IDs (deepest-first, excluding `child_id` itself).
     pub fn prune_child_thread(&mut self, child_id: &str) -> Vec<String> {
+        self.prune_child_thread_with_approvals(child_id).0
+    }
+
+    pub(crate) fn prune_child_thread_with_approvals(
+        &mut self,
+        child_id: &str,
+    ) -> (Vec<String>, Vec<(String, NativeRequestId)>) {
         let mut descendants = self.collect_descendants(child_id);
         descendants.reverse();
         let mut to_revoke = descendants.clone();
@@ -758,21 +745,26 @@ impl CodexNormalizerState {
             self.queued_turns_by_thread.remove(tid);
             self.provisional_requests_by_thread.remove(tid);
             self.reported_thread_models.remove(tid);
+            self.streamed_child_threads.remove(tid);
         }
         self.idle_collab_threads
             .retain(|tid| !revoke_set.contains(tid));
         self.reported_turn_models
             .retain(|(thread_id, _), _| !revoke_set.contains(thread_id));
-        self.pending_server_requests.retain(|_, req| {
+        let mut revoked_approvals = Vec::new();
+        self.pending_server_requests.retain(|id, req| {
             if revoke_set.contains(&req.thread_id) {
                 req.revoked
                     .store(true, std::sync::atomic::Ordering::Release);
+                revoked_approvals.push((req.thread_id.clone(), id.clone()));
                 false
             } else {
                 true
             }
         });
-        descendants
+        revoked_approvals
+            .sort_by(|(ta, ia), (tb, ib)| ta.cmp(tb).then_with(|| ia.canonical_value().cmp(&ib.canonical_value())));
+        (descendants, revoked_approvals)
     }
 
     pub(crate) fn mark_collab_child_running(&mut self, child_id: &str) {
@@ -856,16 +848,28 @@ impl CodexNormalizerState {
         self.item_summaries.insert(item_id, summary);
     }
 
-    pub fn invalidate_approvals_for_turn(&mut self, thread_id: &str, turn_id: &str) {
-        self.pending_server_requests.retain(|_, req| {
+    pub(crate) fn take_approvals_for_turn(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Vec<NativeRequestId> {
+        let mut revoked_ids = Vec::new();
+        self.pending_server_requests.retain(|id, req| {
             if req.thread_id == thread_id && req.turn_id.as_deref() == Some(turn_id) {
                 req.revoked
                     .store(true, std::sync::atomic::Ordering::Release);
+                revoked_ids.push(id.clone());
                 false
             } else {
                 true
             }
         });
+        revoked_ids.sort_by_key(NativeRequestId::canonical_value);
+        revoked_ids
+    }
+
+    pub fn invalidate_approvals_for_turn(&mut self, thread_id: &str, turn_id: &str) {
+        let _ = self.take_approvals_for_turn(thread_id, turn_id);
     }
 }
 
@@ -1797,6 +1801,7 @@ fn normalize_notification(
             let started_scope = scope_for_thread(state, thread_id);
             if let ThreadScope::Child { ref child_id, .. } = started_scope {
                 state.mark_collab_child_running(child_id);
+                state.streamed_child_threads.remove(child_id);
                 if state.spawned_subagent_threads.contains(child_id)
                     && !state.completed_subagent_threads.contains(child_id)
                 {
@@ -1849,13 +1854,16 @@ fn normalize_notification(
             let cached_error = state
                 .last_turn_errors
                 .remove(&(thread_key.clone(), turn_id.clone()));
+            let quota_denied = status == "failed"
+                && (usage_limit_exceeded(turn.get("error"))
+                    || cached_error.as_ref().is_some_and(|(_, limited)| *limited));
             let outcome = match status {
                 "completed" => TurnOutcome::Completed,
                 "interrupted" => TurnOutcome::Interrupted,
                 "cancelled" => TurnOutcome::Cancelled,
                 "failed" => {
                     let msg = codex_error_message(turn.get("error"), turn)
-                        .or(cached_error)
+                        .or_else(|| cached_error.map(|(message, _)| message))
                         .unwrap_or_else(|| "Codex turn failed".to_string());
                     TurnOutcome::Failed { error_message: msg }
                 }
@@ -1868,7 +1876,7 @@ fn normalize_notification(
             if !state.record_settled_turn(thread_key.clone(), turn_id.clone(), outcome.clone()) {
                 return out;
             }
-            if let Some(tid) = thread_id {
+            let closed_approvals = if let Some(tid) = thread_id {
                 if state.active_turn_by_thread.get(tid).map(String::as_str) == Some(&turn_id) {
                     state.active_turn_by_thread.remove(tid);
                 }
@@ -1878,18 +1886,54 @@ fn normalize_notification(
                         state.queued_turns_by_thread.remove(tid);
                     }
                 }
-                state.invalidate_approvals_for_turn(tid, &turn_id);
+                state.take_approvals_for_turn(tid, &turn_id)
+            } else {
+                Vec::new()
+            };
+            let terminal_scope = scope_for_thread(state, thread_id);
+            for native_request_id in closed_approvals {
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: terminal_scope.clone(),
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+                    },
+                ));
             }
             if let Some(event) =
                 codex_turn_model_event(fence, state, thread_id, &turn_id, params, emitted_at)
             {
                 out.push((true, event));
             }
+            if quota_denied && terminal_scope == ThreadScope::Lead {
+                let (bucket, reset_at) = state
+                    .quota_hint
+                    .clone()
+                    .filter(|(_, reset)| reset.is_none_or(|at| at > emitted_at))
+                    .filter(|(bucket, _)| {
+                        let model = state.turn_model(&thread_key, &turn_id);
+                        acr_core::harness_health::quota_bucket_applies(
+                            bucket,
+                            Some(model.as_deref().unwrap_or(&state.model_slug)),
+                        )
+                    })
+                    .unwrap_or_else(|| ("codex".into(), None));
+                state.bucket_exhausted.insert(bucket.clone(), true);
+                let event = quota::quota_state_event(
+                    fence,
+                    state.account_id.as_deref(),
+                    emitted_at,
+                    AuthState::QuotaExhausted { bucket, reset_at },
+                );
+                out.push((true, event));
+            }
             let already_streamed = state
                 .streamed_agent_message_turns
                 .remove(&(thread_key.clone(), turn_id.clone()));
             let is_summary_view = turn.get("itemsView").and_then(Value::as_str) == Some("summary");
-            let terminal_scope = scope_for_thread(state, thread_id);
             out.push((
                 true,
                 FencedDriverEvent {
@@ -1977,6 +2021,7 @@ fn normalize_notification(
                 let child_id = child_id.clone();
                 if state.spawned_subagent_threads.contains(&child_id)
                     && !state.completed_subagent_threads.contains(&child_id)
+                    && !state.idle_collab_threads.iter().any(|id| id == &child_id)
                 {
                     let evicted = state.mark_collab_child_idle(&child_id);
                     out.push((
@@ -2274,22 +2319,21 @@ fn normalize_notification(
         "account/rateLimits/updated" => {
             if let Ok(envelope) = serde_json::from_value::<CodexRateLimitsEnvelope>(params.clone())
             {
-                let account_id_owned = state.account_id.clone();
                 let model = state
                     .root_thread_id
-                    .as_deref()
+                    .as_ref()
                     .and_then(|id| state.reported_thread_models.get(id))
-                    .cloned();
-                for ev in quota_events_from_codex_stateful_for_model(
+                    .unwrap_or(&state.model_slug);
+                let events = quota::quota_events_from_codex_stateful_for_model(
                     fence,
-                    account_id_owned.as_deref(),
+                    state.account_id.as_deref(),
                     &envelope,
                     emitted_at,
                     &mut state.bucket_exhausted,
-                    model.as_deref(),
-                ) {
-                    out.push((true, ev));
-                }
+                    Some(model),
+                    &mut state.quota_hint,
+                );
+                out.extend(events.into_iter().map(|event| (true, event)));
             }
         }
         "thread/tokenUsage/updated" => {
@@ -2537,7 +2581,8 @@ fn normalize_notification(
                 // arrives and swallows the actual error message.
                 let key = (thread_id.unwrap_or_default().to_owned(), turn_id.to_owned());
                 if state.last_turn_errors.len() < 32 || state.last_turn_errors.contains_key(&key) {
-                    state.last_turn_errors.insert(key, msg);
+                    let denied = usage_limit_exceeded(params.get("error"));
+                    state.last_turn_errors.insert(key, (msg, denied));
                 }
             } else {
                 out.push((
@@ -2623,6 +2668,7 @@ fn normalize_codex_subagent_activity(
                 && !state.completed_subagent_threads.contains(agent_thread_id) =>
         {
             state.mark_collab_child_running(agent_thread_id);
+            state.streamed_child_threads.remove(agent_thread_id);
             out.push((
                 true,
                 FencedDriverEvent {
@@ -2831,7 +2877,20 @@ fn emit_pruned_subagent_completions(
     emitted_at: DateTime<Utc>,
     out: &mut Vec<(bool, FencedDriverEvent)>,
 ) {
-    let pruned_descendants = state.prune_child_thread(root_child_id);
+    let (pruned_descendants, revoked_approvals) =
+        state.prune_child_thread_with_approvals(root_child_id);
+    for (req_thread_id, native_request_id) in revoked_approvals {
+        out.push((
+            true,
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: scope_for_thread(state, Some(&req_thread_id)),
+                origin: EventOrigin::LiveTurn,
+                emitted_at,
+                event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+            },
+        ));
+    }
     for desc_id in pruned_descendants {
         if state.completed_subagent_threads.contains(&desc_id) {
             continue;
@@ -2857,6 +2916,9 @@ fn emit_pruned_subagent_completions(
                 },
             },
         ));
+    }
+    if state.completed_subagent_threads.contains(root_child_id) {
+        return;
     }
     if state.completed_subagent_threads.len() < MAX_SETTLED_TURNS {
         state
@@ -3159,7 +3221,19 @@ fn normalize_item_started(
         }
         "collabAgentToolCall" => {
             if let Ok(collab) = serde_json::from_value::<CollabAgentToolCallItem>(item.clone()) {
+                let tool_kind = collab_tool_kind(&collab.tool);
+                let wakes_child = matches!(
+                    tool_kind,
+                    Some("spawn_agent" | "send_input" | "resume_agent")
+                );
                 for rid in &collab.receiver_thread_ids {
+                    if !wakes_child && state.completed_subagent_threads.contains(rid) {
+                        continue;
+                    }
+                    if wakes_child {
+                        state.completed_subagent_threads.remove(rid);
+                        state.streamed_child_threads.remove(rid);
+                    }
                     if state.is_known_lineage_thread(&collab.sender_thread_id) {
                         let kids = state
                             .parent_to_children
@@ -3174,12 +3248,11 @@ fn normalize_item_started(
                         .get(rid)
                         .map(|s| s.status.clone())
                         .unwrap_or_else(|| collab.status.clone());
-                    let lifecycle_state = match collab_tool_kind(&collab.tool) {
-                        Some("spawn_agent" | "send_input" | "resume_agent") => {
-                            state.mark_collab_child_running(rid);
-                            Some(acr_core::domain::SubagentLifecycleState::Running)
-                        }
-                        _ => None,
+                    let lifecycle_state = if wakes_child {
+                        state.mark_collab_child_running(rid);
+                        Some(acr_core::domain::SubagentLifecycleState::Running)
+                    } else {
+                        None
                     };
                     out.push((
                         true,
@@ -3764,36 +3837,45 @@ fn normalize_item_completed(
                         && !is_shutdown
                         && matches!(astate.status.as_str(), "completed" | "interrupted");
                     if is_shutdown || is_turn_idle {
-                        if let Some(msg) = astate
-                            .message
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let already_streamed = state.streamed_child_threads.remove(rid)
-                                || state
-                                    .streamed_agent_message_turns
-                                    .iter()
-                                    .any(|(tid, _)| tid == rid);
-                            if !already_streamed {
-                                out.push((
-                                    false,
-                                    FencedDriverEvent {
-                                        fence: fence.clone(),
-                                        thread_scope: ThreadScope::Child {
-                                            child_id: rid.clone(),
-                                            native_thread_id: Some(rid.clone()),
+                        let already_retired = state.completed_subagent_threads.contains(rid);
+                        if is_turn_idle && already_retired {
+                            continue;
+                        }
+                        if !already_retired {
+                            if let Some(msg) = astate
+                                .message
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let already_streamed = state.streamed_child_threads.contains(rid)
+                                    || state
+                                        .streamed_agent_message_turns
+                                        .iter()
+                                        .any(|(tid, _)| tid == rid);
+                                if !already_streamed {
+                                    if state.streamed_child_threads.len() < MAX_SETTLED_TURNS {
+                                        state.streamed_child_threads.insert(rid.clone());
+                                    }
+                                    out.push((
+                                        false,
+                                        FencedDriverEvent {
+                                            fence: fence.clone(),
+                                            thread_scope: ThreadScope::Child {
+                                                child_id: rid.clone(),
+                                                native_thread_id: Some(rid.clone()),
+                                            },
+                                            origin: EventOrigin::LiveTurn,
+                                            emitted_at,
+                                            event: DriverEvent::AssistantSnapshot {
+                                                turn_id: turn_id.clone(),
+                                                item_id: Some(format!("collab-final-{rid}")),
+                                                text: redact_sensitive_text(msg),
+                                                truncated: false,
+                                            },
                                         },
-                                        origin: EventOrigin::LiveTurn,
-                                        emitted_at,
-                                        event: DriverEvent::AssistantSnapshot {
-                                            turn_id: turn_id.clone(),
-                                            item_id: Some(format!("collab-final-{rid}")),
-                                            text: redact_sensitive_text(msg),
-                                            truncated: false,
-                                        },
-                                    },
-                                ));
+                                    ));
+                                }
                             }
                         }
                         if is_shutdown {
@@ -3806,7 +3888,7 @@ fn normalize_item_completed(
                                 emitted_at,
                                 out,
                             );
-                        } else {
+                        } else if !state.idle_collab_threads.iter().any(|id| id == rid) {
                             // Reusable Codex collab thread finished its turn and is now idle/sleeping
                             // until `send_input` wakes it or `close_agent` shuts it down.
                             let evicted = state.mark_collab_child_idle(rid);
@@ -3849,196 +3931,6 @@ fn normalize_item_completed(
         }
         _ => {}
     }
-}
-
-/// Converts Codex quota snapshots (primary and distinct keyed `rateLimitsByLimitId` windows)
-/// into normalized Ledger 1 & Axis 5 events, tracking multi-bucket exhaustion/recovery (`P1.14`).
-pub fn quota_events_from_codex(
-    fence: &SessionFence,
-    account_id_override: Option<&str>,
-    envelope: &CodexRateLimitsEnvelope,
-    observed_at: DateTime<Utc>,
-) -> Vec<FencedDriverEvent> {
-    let mut dummy_state = HashMap::new();
-    quota_events_from_codex_stateful(
-        fence,
-        account_id_override,
-        envelope,
-        observed_at,
-        &mut dummy_state,
-    )
-}
-
-/// Stateful multi-bucket quota normalizer preserving distinct seat-scoped accounts, emitting
-/// distinct keyed windows even when the limit id is shared, and emitting `AuthState::Ok` ONLY
-/// when all tracked buckets recover below exhaustion (`P1.14`).
-pub fn quota_events_from_codex_stateful(
-    fence: &SessionFence,
-    account_id_override: Option<&str>,
-    envelope: &CodexRateLimitsEnvelope,
-    observed_at: DateTime<Utc>,
-    bucket_exhausted: &mut HashMap<String, bool>,
-) -> Vec<FencedDriverEvent> {
-    quota_events_from_codex_stateful_for_model(
-        fence,
-        account_id_override,
-        envelope,
-        observed_at,
-        bucket_exhausted,
-        None,
-    )
-}
-
-pub(super) fn quota_events_from_codex_stateful_for_model(
-    fence: &SessionFence,
-    account_id_override: Option<&str>,
-    envelope: &CodexRateLimitsEnvelope,
-    observed_at: DateTime<Utc>,
-    bucket_exhausted: &mut HashMap<String, bool>,
-    model: Option<&str>,
-) -> Vec<FencedDriverEvent> {
-    let mut events = Vec::new();
-    let mut snapshots = Vec::new();
-
-    if let Some(rl) = &envelope.rate_limits {
-        let key = rl
-            .limit_id
-            .clone()
-            .unwrap_or_else(|| "codex_primary".to_string());
-        snapshots.push((key, rl, None));
-    }
-    for (k, snap) in &envelope.rate_limits_by_limit_id {
-        let primary = envelope
-            .rate_limits
-            .as_ref()
-            .filter(|primary| primary.limit_id.as_deref().unwrap_or("codex_primary") == k);
-        let key = if primary.is_some() {
-            format!("by_id:{k}")
-        } else {
-            k.clone()
-        };
-        snapshots.push((key, snap, primary));
-    }
-
-    // Never conflate distinct accounts onto `plan_type` (`P1.14`)!
-    let account_id = account_id_override
-        .map(String::from)
-        .unwrap_or_else(|| format!("codex-seat-{}", fence.seat_id));
-
-    let was_any_exhausted = bucket_exhausted.values().any(|&v| v);
-    let mut newly_exhausted: Option<(String, Option<DateTime<Utc>>)> = None;
-    let using_credits = envelope
-        .rate_limits
-        .as_ref()
-        .is_some_and(|rates| rates.quota_gate(None, None).using_overage);
-
-    for (limit_key, snap, primary) in snapshots {
-        let keyed_model = (!matches!(
-            limit_key.as_str(),
-            "codex" | "codex_primary" | "codex_keyed"
-        ))
-        .then_some(limit_key.as_str());
-        let mut gate = snap.quota_gate(
-            if keyed_model.is_none() {
-                envelope.ordinary_usage_allowed
-            } else {
-                None
-            },
-            keyed_model,
-        );
-        gate.using_overage |= using_credits;
-        for (slot, win_opt, primary_window) in [
-            (
-                "primary",
-                &snap.primary,
-                primary.and_then(|snapshot| snapshot.primary.as_ref()),
-            ),
-            (
-                "secondary",
-                &snap.secondary,
-                primary.and_then(|snapshot| snapshot.secondary.as_ref()),
-            ),
-        ] {
-            let Some(win) = win_opt else { continue };
-            let bucket = match win.window_duration_mins {
-                Some(300) => format!("{limit_key}:five_hour"),
-                Some(10080) => format!("{limit_key}:seven_day"),
-                Some(mins) => format!("{limit_key}:{mins}m"),
-                None => format!("{limit_key}:{slot}"),
-            };
-            if primary_window == Some(win) {
-                bucket_exhausted.remove(&gate.auth_bucket(&bucket));
-                continue;
-            }
-            let resets_at = win
-                .resets_at
-                .and_then(|sec| Utc.timestamp_opt(sec, 0).single());
-            let Some(used) = crate::health::used_percent(win.used_percent) else {
-                continue;
-            };
-            let util = used / 100.0;
-            let auth_bucket = gate.auth_bucket(&bucket);
-            let is_exhausted = gate.applies_to(model)
-                && gate.blocked()
-                && resets_at.is_none_or(|at| at > observed_at);
-            if gate.limited.is_some() || gate.using_overage {
-                bucket_exhausted.insert(auth_bucket.clone(), is_exhausted);
-            }
-            events.push(FencedDriverEvent {
-                fence: fence.clone(),
-                thread_scope: ThreadScope::Lead,
-                origin: EventOrigin::LiveTurn,
-                emitted_at: observed_at,
-                event: DriverEvent::AccountQuotaUpdated {
-                    quota: AccountQuotaRecord {
-                        provider: "openai-codex".to_string(),
-                        account_id: account_id.clone(),
-                        limit_bucket: bucket.clone(),
-                        utilization: Some(util),
-                        resets_at,
-                        source: "codex.account.rateLimits".to_string(),
-                        observed_at,
-                        confidence: QuotaConfidence::Authoritative,
-                    },
-                },
-            });
-            if is_exhausted
-                && newly_exhausted.as_ref().is_none_or(|(_, prior)| {
-                    (resets_at.is_none(), resets_at) > (prior.is_none(), *prior)
-                })
-            {
-                newly_exhausted = Some((auth_bucket, resets_at));
-            }
-        }
-    }
-
-    let now_any_exhausted = bucket_exhausted.values().any(|&v| v);
-    if let Some((bucket, reset_at)) = newly_exhausted {
-        events.push(FencedDriverEvent {
-            fence: fence.clone(),
-            thread_scope: ThreadScope::Lead,
-            origin: EventOrigin::LiveTurn,
-            emitted_at: observed_at,
-            event: DriverEvent::AuthStateChanged {
-                provider: "openai-codex".to_string(),
-                account_id,
-                auth_state: AuthState::QuotaExhausted { bucket, reset_at },
-            },
-        });
-    } else if was_any_exhausted && !now_any_exhausted {
-        events.push(FencedDriverEvent {
-            fence: fence.clone(),
-            thread_scope: ThreadScope::Lead,
-            origin: EventOrigin::LiveTurn,
-            emitted_at: observed_at,
-            event: DriverEvent::AuthStateChanged {
-                provider: "openai-codex".to_string(),
-                account_id,
-                auth_state: AuthState::Ok,
-            },
-        });
-    }
-    events
 }
 
 pub(crate) fn codex_auth_error(error: Option<&Value>) -> bool {
@@ -4387,6 +4279,79 @@ mod thinking_tests {
                 ..
             } if task_id == "bg-cmd"
         )));
+    }
+
+    #[test]
+    fn codex_probe_and_live_use_the_exhausted_windows_reset() {
+        let short = Utc::now().timestamp() + 300;
+        let week = short + 86400;
+        for (a, b, reset) in [(100, 31, short), (12, 100, week), (100, 100, week)] {
+            let limits = json!({
+                "ordinaryUsageAllowed": false, "rateLimitsByLimitId": null,
+                "rateLimits": {
+                    "limitId":"codex",
+                    "primary":{"windowDurationMins":300,"usedPercent":a,"resetsAt":short},
+                    "secondary":{"windowDurationMins":10080,"usedPercent":b,"resetsAt":week}
+                }
+            });
+            let probe: CodexRateLimitsEnvelope = serde_json::from_value(limits.clone()).unwrap();
+            let windows = probe.probe_windows();
+            assert_eq!(windows[0].gate.blocked(), a == 100);
+            assert_eq!(windows[1].gate.blocked(), b == 100);
+            let events = run(&mut state(), "account/rateLimits/updated", limits);
+            assert!(matches!(events.last(), Some(DriverEvent::AuthStateChanged {
+                auth_state: AuthState::QuotaExhausted {reset_at: Some(at), ..}, ..
+            }) if at.timestamp() == reset));
+        }
+    }
+
+    #[test]
+    fn codex_usage_limit_failure_promotes_the_latest_full_window_before_terminal() {
+        let mut state = state();
+        let reset = Utc::now().timestamp() + 300;
+        let events = run(
+            &mut state,
+            "account/rateLimits/updated",
+            json!({
+                "rateLimits": {
+                    "limitId":"codex",
+                    "primary":{"windowDurationMins":300,"usedPercent":100,"resetsAt":reset},
+                    "secondary":{"windowDurationMins":10080,"usedPercent":31,"resetsAt":reset+86400}
+                }
+            }),
+        );
+        assert!(events
+            .iter()
+            .all(|e| matches!(e, DriverEvent::AccountQuotaUpdated { .. })));
+        // A rolling update for a separate model must not erase the ordinary reset.
+        run(
+            &mut state,
+            "account/rateLimits/updated",
+            json!({"rateLimits":{"limitId":"codex_spark","primary":{"usedPercent":5}}}),
+        );
+        let error = json!({"codexErrorInfo":"usageLimitExceeded","message":"usage limit"});
+        for (turn, split) in [("first", true), ("second", false)] {
+            let mut terminal = json!({"threadId":"root","turn":{"id":turn,"status":"failed"}});
+            if split {
+                assert!(run(
+                    &mut state,
+                    "error",
+                    json!({
+                        "threadId":"root","turnId":turn,"error":error,"willRetry":false
+                    })
+                )
+                .is_empty());
+            } else {
+                terminal["turn"]["error"] = error.clone();
+            }
+            let out = run(&mut state, "turn/completed", terminal);
+            assert!(matches!(&out[..], [
+                DriverEvent::AuthStateChanged {auth_state: AuthState::QuotaExhausted {
+                    bucket, reset_at: Some(at)
+                }, ..},
+                DriverEvent::TurnTerminal {outcome:TurnOutcome::Failed {error_message}, ..}
+            ] if bucket == "codex:five_hour" && at.timestamp() == reset && error_message == "usage limit"));
+        }
     }
 
     #[test]

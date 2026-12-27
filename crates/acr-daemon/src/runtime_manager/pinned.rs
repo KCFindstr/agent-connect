@@ -1,11 +1,12 @@
 use super::*;
-use acr_core::domain::{ChildAddressHandle, SubagentInteractionTier, SubagentLifecycleState};
-use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary};
+use acr_core::domain::SubagentLifecycleState;
+#[cfg(test)]
+use acr_core::domain::{ChildAddressHandle, SubagentInteractionTier};
+#[cfg(test)]
+use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
 use std::collections::VecDeque;
 use tokio::sync::{mpsc, oneshot};
 
-const MAX_BACKGROUND_TASKS_PER_SEAT: usize = 32;
-const MAX_SUBAGENTS_PER_SEAT: usize = 32;
 /// Brief grace period after the last background task or subagent finishes so any final autonomous
 /// wake message flushes cleanly before reaping the idle CLI process.
 const PINNED_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -13,26 +14,15 @@ const PINNED_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 /// Settled wake ids kept per pinned session; late output arrives within moments.
 const MAX_SETTLED_WAKES: usize = 32;
 
-/// The turn a chat event of an autonomous wake belongs to.
-fn wake_event_turn_id(event: &DriverEvent) -> Option<&str> {
-    match event {
-        DriverEvent::AssistantDelta { turn_id, .. }
-        | DriverEvent::AssistantSnapshot { turn_id, .. }
-        | DriverEvent::Thinking { turn_id, .. }
-        | DriverEvent::TurnActivity { turn_id, .. }
-        | DriverEvent::TaskSummary { turn_id, .. }
-        | DriverEvent::ChildPrompt { turn_id, .. }
-        | DriverEvent::ToolStarted { turn_id, .. }
-        | DriverEvent::ToolCompleted { turn_id, .. }
-        | DriverEvent::DiffUpdated { turn_id, .. }
-        | DriverEvent::FileEdited { turn_id, .. }
-        | DriverEvent::PlanUpdated { turn_id, .. } => Some(turn_id.as_str()),
-        _ => None,
-    }
-}
-
 /// The most next-wake events held back while an earlier wake is still open.
 const MAX_DEFERRED_WAKE_EVENTS: usize = 4096;
+
+/// A pending approval is applied immediately. If another wake still owns the
+/// seat, replay just its identity in arrival order with the display frames.
+enum DeferredWake {
+    Approval(String),
+    Chat(FencedDriverEvent),
+}
 
 /// What a pinned session remembers about its autonomous wakes between driver events.
 #[derive(Default)]
@@ -41,7 +31,7 @@ struct WakeLedger {
     settled: VecDeque<String>,
     /// Output of a later wake that won the race against the open wake's terminal event (it rides
     /// another lane): held in arrival order and replayed once the open wake settles.
-    deferred: Vec<FencedDriverEvent>,
+    deferred: Vec<DeferredWake>,
 }
 
 fn remember_settled_wake(settled: &mut VecDeque<String>, wake_id: String) {
@@ -52,15 +42,6 @@ fn remember_settled_wake(settled: &mut VecDeque<String>, wake_id: String) {
         settled.pop_front();
     }
     settled.push_back(wake_id);
-}
-
-pub(super) fn pending_approval_count_for_child(pending: &[ApprovalRecord], child_id: &str) -> u32 {
-    pending
-        .iter()
-        .filter(|a| a.child_id.as_deref() == Some(child_id))
-        .count()
-        .try_into()
-        .unwrap_or(u32::MAX)
 }
 
 pub(super) struct PinnedSessionResources {
@@ -82,8 +63,67 @@ pub(super) struct PinnedSessionResources {
     pub policy_revision: acr_core::ids::PolicyRevision,
 }
 
+type TakeReply = oneshot::Sender<Option<PinnedSessionResources>>;
+
+/// Until a parked wake settles, its owner keeps draining the very same event
+/// lanes. Only the deadline and whether we may send an interrupt change.
+struct Takeover {
+    reply: TakeReply,
+    deadline: Option<tokio::time::Instant>,
+    last: Option<String>,
+}
+
+impl Takeover {
+    fn new(reply: TakeReply) -> Self {
+        Self { reply, deadline: None, last: None }
+    }
+
+    /// A lead interrupt can cascade to all running children. Wait for them,
+    /// then give all successive wakes a single budget starting at the first send.
+    async fn interrupt_if_needed(
+        &mut self,
+        res: &PinnedSessionResources,
+        turn: &str,
+    ) -> Result<(), tokio::time::error::Elapsed> {
+        if self.last.as_deref() == Some(turn) {
+            return Ok(());
+        }
+        let deadline = *self.deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3)
+        });
+        self.last = Some(turn.to_owned());
+        let interrupt = DriverRequest::InterruptTurn {
+            correlation_id: Some(format!("pinned-takeover-{}", Uuid::new_v4().simple())),
+            turn_id: self.last.clone(),
+            target_thread: ThreadScope::Lead,
+            child_thread_lineage: Vec::new(),
+        };
+        // A stale request can race its terminal. Only the terminal retires the wake.
+        let _ = tokio::time::timeout_at(deadline, res.session.send_fenced(&res.fence, interrupt)).await?;
+        Ok(())
+    }
+}
+
+fn take_pinned_display(channels: &mut acr_drivers::DriverEventChannels) -> Vec<FencedDriverEvent> {
+    let mut events = Vec::new();
+    for lane in [&mut channels.deltas, &mut channels.snapshots] {
+        for _ in 0..lane.len() {
+            let Ok(event) = lane.try_recv() else { break };
+            events.push(event);
+        }
+    }
+    events
+}
+
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(super) enum PinnedCommand {
-    Take(oneshot::Sender<Option<PinnedSessionResources>>),
+    Take(TakeReply),
     Stop(oneshot::Sender<()>),
 }
 
@@ -93,370 +133,7 @@ pub(super) struct PinnedSessionHandle {
     pub connection_id: String,
 }
 
-fn evict_one_subagent_if_full(subagents: &mut Vec<SubagentSummary>) {
-    if subagents.len() < MAX_SUBAGENTS_PER_SEAT {
-        return;
-    }
-    if let Some(idle_idx) = subagents
-        .iter()
-        .position(|s| s.lifecycle_state == acr_core::domain::SubagentLifecycleState::Idle)
-    {
-        subagents.remove(idle_idx);
-    } else if !subagents.is_empty() {
-        subagents.remove(0);
-    }
-}
-
 impl RuntimeManager {
-    pub(super) async fn apply_background_task_started(
-        &self,
-        seat_id: &str,
-        task_id: String,
-        kind: BackgroundTaskKind,
-        title: String,
-        detail: Option<String>,
-        schedule: Option<String>,
-        emitted_at: chrono::DateTime<Utc>,
-    ) {
-        let tasks = {
-            let mut snapshots = self.seats.write().await;
-            let Some(runtime) = snapshots.get_mut(seat_id) else {
-                return;
-            };
-            let initial_status = match kind {
-                BackgroundTaskKind::Timer | BackgroundTaskKind::Schedule => {
-                    BackgroundTaskStatus::Waiting
-                }
-                _ => BackgroundTaskStatus::Running,
-            };
-            if let Some(existing) = runtime
-                .background_tasks
-                .iter_mut()
-                .find(|t| t.task_id == task_id)
-            {
-                existing.kind = kind;
-                existing.title = title;
-                existing.detail = detail;
-                existing.schedule = schedule;
-                existing.status = initial_status;
-                existing.updated_at = emitted_at;
-            } else {
-                if runtime.background_tasks.len() >= MAX_BACKGROUND_TASKS_PER_SEAT {
-                    // Evict oldest inactive entry first, else oldest entry.
-                    if let Some(pos) = runtime
-                        .background_tasks
-                        .iter()
-                        .position(|t| !t.status.is_active())
-                    {
-                        runtime.background_tasks.remove(pos);
-                    } else {
-                        runtime.background_tasks.remove(0);
-                    }
-                }
-                runtime.background_tasks.push(BackgroundTaskSummary {
-                    task_id,
-                    kind,
-                    title,
-                    detail,
-                    schedule,
-                    status: initial_status,
-                    started_at: emitted_at,
-                    updated_at: emitted_at,
-                });
-            }
-            runtime.background_tasks.clone()
-        };
-        let _ = self
-            .events_tx
-            .send(DaemonEvent::SeatBackgroundTasksUpdated {
-                seat_id: seat_id.to_owned(),
-                tasks,
-            });
-    }
-
-    pub(super) async fn apply_background_task_updated(
-        &self,
-        seat_id: &str,
-        task_id: &str,
-        title: Option<String>,
-        detail: Option<String>,
-        status: BackgroundTaskStatus,
-        emitted_at: chrono::DateTime<Utc>,
-    ) {
-        let tasks = {
-            let mut snapshots = self.seats.write().await;
-            let Some(runtime) = snapshots.get_mut(seat_id) else {
-                return;
-            };
-            let Some(existing) = runtime
-                .background_tasks
-                .iter_mut()
-                .find(|t| t.task_id == task_id)
-            else {
-                return;
-            };
-            if let Some(title) = title {
-                existing.title = title;
-            }
-            if detail.is_some() {
-                existing.detail = detail;
-            }
-            existing.status = status;
-            existing.updated_at = emitted_at;
-            runtime.background_tasks.clone()
-        };
-        let _ = self
-            .events_tx
-            .send(DaemonEvent::SeatBackgroundTasksUpdated {
-                seat_id: seat_id.to_owned(),
-                tasks,
-            });
-    }
-
-    pub(super) async fn apply_background_task_ended(
-        &self,
-        seat_id: &str,
-        task_id: &str,
-        status: BackgroundTaskStatus,
-        detail: Option<String>,
-        emitted_at: chrono::DateTime<Utc>,
-    ) {
-        let tasks = {
-            let mut snapshots = self.seats.write().await;
-            let Some(runtime) = snapshots.get_mut(seat_id) else {
-                return;
-            };
-            let Some(existing) = runtime
-                .background_tasks
-                .iter_mut()
-                .find(|t| t.task_id == task_id)
-            else {
-                return;
-            };
-            existing.status = status;
-            if detail.is_some() {
-                existing.detail = detail;
-            }
-            existing.updated_at = emitted_at;
-            // Remove ended items once no active tasks remain or keep briefly while others run.
-            if !runtime
-                .background_tasks
-                .iter()
-                .any(|t| t.status.is_active())
-            {
-                runtime.background_tasks.clear();
-            } else {
-                runtime.background_tasks.retain(|t| t.status.is_active());
-            }
-            runtime.background_tasks.clone()
-        };
-        let _ = self
-            .events_tx
-            .send(DaemonEvent::SeatBackgroundTasksUpdated {
-                seat_id: seat_id.to_owned(),
-                tasks,
-            });
-    }
-
-    pub(super) async fn clear_background_tasks(&self, seat_id: &str) {
-        let had_any = {
-            let mut snapshots = self.seats.write().await;
-            snapshots.get_mut(seat_id).is_some_and(|runtime| {
-                let non_empty = !runtime.background_tasks.is_empty();
-                runtime.background_tasks.clear();
-                non_empty
-            })
-        };
-        if had_any {
-            let _ = self
-                .events_tx
-                .send(DaemonEvent::SeatBackgroundTasksUpdated {
-                    seat_id: seat_id.to_owned(),
-                    tasks: Vec::new(),
-                });
-        }
-    }
-
-    pub(super) async fn apply_subagent_event(&self, seat_id: &str, event: &SubagentEvent) {
-        let derived = {
-            let mut snapshots = self.seats.write().await;
-            let Some(runtime) = snapshots.get_mut(seat_id) else {
-                return;
-            };
-            match event {
-                SubagentEvent::Spawned {
-                    child_id,
-                    parent_child_id,
-                    nickname,
-                    role_label,
-                    native_thread_id,
-                    address_handle,
-                    interaction_tier,
-                    supported_actions,
-                    depth,
-                } => {
-                    let pending_approval_count =
-                        pending_approval_count_for_child(&runtime.pending_approvals, child_id);
-                    if let Some(existing) = runtime
-                        .subagents
-                        .iter_mut()
-                        .find(|s| s.child_id == *child_id)
-                    {
-                        existing.parent_child_id = parent_child_id.clone();
-                        existing.nickname = nickname.clone();
-                        existing.role_label = role_label.clone();
-                        existing.native_thread_id = native_thread_id.clone();
-                        existing.address_handle = address_handle.clone();
-                        existing.interaction_tier = *interaction_tier;
-                        existing.supported_actions = supported_actions.clone();
-                        existing.depth = *depth;
-                        existing.status_label = "Running".to_owned();
-                        existing.active_tool = None;
-                        existing.pending_approval_count = pending_approval_count;
-                        existing.lifecycle_state = acr_core::domain::SubagentLifecycleState::Running;
-                    } else {
-                        evict_one_subagent_if_full(&mut runtime.subagents);
-                        runtime.subagents.push(SubagentSummary {
-                            child_id: child_id.clone(),
-                            parent_seat_id: seat_id.to_owned(),
-                            parent_child_id: parent_child_id.clone(),
-                            nickname: nickname.clone(),
-                            role_label: role_label.clone(),
-                            native_thread_id: native_thread_id.clone(),
-                            address_handle: address_handle.clone(),
-                            interaction_tier: *interaction_tier,
-                            supported_actions: supported_actions.clone(),
-                            depth: *depth,
-                            status_label: "Running".to_owned(),
-                            active_tool: None,
-                            pending_approval_count,
-                            lifecycle_state: acr_core::domain::SubagentLifecycleState::Running,
-                        });
-                    }
-                    runtime.updated_at = Utc::now();
-                    Some(runtime.derived_animation)
-                }
-                SubagentEvent::Updated {
-                    child_id,
-                    status_label,
-                    active_tool,
-                    lifecycle_state,
-                } => {
-                    let pending_approval_count =
-                        pending_approval_count_for_child(&runtime.pending_approvals, child_id);
-                    let inferred_state = |fallback: acr_core::domain::SubagentLifecycleState| {
-                        lifecycle_state.unwrap_or_else(|| {
-                            if status_label.eq_ignore_ascii_case("idle") {
-                                acr_core::domain::SubagentLifecycleState::Idle
-                            } else if active_tool.is_some() {
-                                acr_core::domain::SubagentLifecycleState::Running
-                            } else {
-                                fallback
-                            }
-                        })
-                    };
-                    if let Some(existing) = runtime
-                        .subagents
-                        .iter_mut()
-                        .find(|s| s.child_id == *child_id)
-                    {
-                        existing.status_label = status_label.clone();
-                        existing.active_tool = active_tool.clone();
-                        existing.pending_approval_count = pending_approval_count;
-                        existing.lifecycle_state = inferred_state(existing.lifecycle_state);
-                    } else {
-                        evict_one_subagent_if_full(&mut runtime.subagents);
-                        runtime.subagents.push(SubagentSummary {
-                            child_id: child_id.clone(),
-                            parent_seat_id: seat_id.to_owned(),
-                            parent_child_id: None,
-                            nickname: child_id.clone(),
-                            role_label: "Subagent".to_owned(),
-                            native_thread_id: None,
-                            address_handle: ChildAddressHandle::ParentRelayOnly {
-                                tool_use_id: child_id.clone(),
-                            },
-                            interaction_tier: SubagentInteractionTier::ApprovalAndCancel,
-                            supported_actions: Vec::new(),
-                            depth: 1,
-                            status_label: status_label.clone(),
-                            active_tool: active_tool.clone(),
-                            pending_approval_count,
-                            lifecycle_state: inferred_state(
-                                acr_core::domain::SubagentLifecycleState::Running,
-                            ),
-                        });
-                    }
-                    runtime.updated_at = Utc::now();
-                    Some(runtime.derived_animation)
-                }
-                SubagentEvent::Completed { child_id, .. } => {
-                    let before = runtime.subagents.len();
-                    let mut retired: std::collections::HashSet<String> =
-                        std::collections::HashSet::from([child_id.clone()]);
-                    loop {
-                        let prev = retired.len();
-                        for s in &runtime.subagents {
-                            if s.parent_child_id
-                                .as_deref()
-                                .is_some_and(|parent| retired.contains(parent))
-                            {
-                                retired.insert(s.child_id.clone());
-                            }
-                        }
-                        if retired.len() == prev {
-                            break;
-                        }
-                    }
-                    runtime.subagents.retain(|s| !retired.contains(&s.child_id));
-                    if runtime.subagents.len() != before {
-                        runtime.updated_at = Utc::now();
-                        Some(runtime.derived_animation)
-                    } else {
-                        None
-                    }
-                }
-            }
-        };
-        if let Some(derived_animation) = derived {
-            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
-                seat_id: seat_id.to_owned(),
-                derived_animation,
-            });
-        }
-    }
-
-    /// Clears live subagents ONLY on session teardown/stop/fault, never on normal turn transitions
-    /// or pinning.
-    pub(super) async fn clear_seat_subagents(&self, seat_id: &str) {
-        let derived = {
-            let mut snapshots = self.seats.write().await;
-            snapshots.get_mut(seat_id).and_then(|runtime| {
-                if runtime.subagents.is_empty() {
-                    return None;
-                }
-                runtime.subagents.clear();
-                runtime.updated_at = Utc::now();
-                Some(runtime.derived_animation)
-            })
-        };
-        if let Some(derived_animation) = derived {
-            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
-                seat_id: seat_id.to_owned(),
-                derived_animation,
-            });
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) async fn has_active_background_tasks(&self, seat_id: &str) -> bool {
-        self.seats
-            .read()
-            .await
-            .get(seat_id)
-            .is_some_and(|r| r.background_tasks.iter().any(|t| t.status.is_active()))
-    }
-
     /// Whether a subagent is working right now; finished ones that can be resumed stay listed as idle.
     async fn has_running_subagents(&self, seat_id: &str) -> bool {
         self.seats.read().await.get(seat_id).is_some_and(|r| {
@@ -694,6 +371,7 @@ impl RuntimeManager {
             LiveSessionHandle {
                 session: Arc::clone(&res.session),
                 fence: res.fence.clone(),
+                operation_id: None,
                 canonical_cwd: res.cwd.clone(),
                 trust_profile: res.trust_profile,
                 active_turn_id: Arc::clone(&live_turn_id),
@@ -734,342 +412,42 @@ impl RuntimeManager {
         let mut child_chat: Option<ChatCapture> = None;
         let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(120));
         chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut idle_deadline: Option<tokio::time::Instant> =
-            if self.should_keep_pinned(&seat_id).await {
-                None
-            } else {
-                Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE)
-            };
+        let mut idle_deadline = None;
         let mut deltas_open = true;
         let mut snapshots_open = true;
-        let mut stop_reply: Option<oneshot::Sender<()>> = None;
-        let mut take_fail_reply: Option<oneshot::Sender<Option<PinnedSessionResources>>> = None;
-        // A prompt waiting for the running wake to end on its own.
-        let mut waiting_take: Option<oneshot::Sender<Option<PinnedSessionResources>>> = None;
+        let mut stop_reply = None;
+        let mut takeover: Option<Takeover> = None;
 
         loop {
-            let wake_active = wake_chat.is_some() || live_turn_id.read().await.is_some();
-            if wake_active {
-                idle_deadline = None;
-            } else if let Some(reply) = waiting_take.take() {
-                if let Some(chat) = child_chat.take() {
-                    chat.finish_preserving_streaming().await;
+            // Approval-only wakes have a live ID even before they have a transcript.
+            // A terminal may immediately replay a successor. Decide only *after* replay.
+            let active = live_turn_id.read().await.clone();
+            if let Some(mut request) = takeover.take() {
+                let Some(turn) = active.as_deref() else {
+                    if let Some(chat) = child_chat.take() {
+                        chat.finish_preserving_streaming().await;
+                    }
+                    let _ = request.reply.send(Some(res));
+                    return;
+                };
+                let timed_out = !self.has_running_subagents(&seat_id).await
+                    && request.interrupt_if_needed(&res, turn).await.is_err();
+                takeover = Some(request);
+                if timed_out {
+                    break;
                 }
-                let _ = reply.send(Some(res));
-                return;
             }
-            let sleep_fut = async {
-                if let Some(deadline) = idle_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
+            if active.is_some() || self.should_keep_pinned(&seat_id).await {
+                idle_deadline = None;
+            } else {
+                idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + PINNED_IDLE_GRACE);
+            }
+            let deadline = takeover.as_ref().and_then(|request| request.deadline).or(idle_deadline);
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        // Claude's interrupt also kills every background subagent, so while some
-                        // run, the prompt waits for this wake (including approval-only wakes) to end instead.
-                        Some(PinnedCommand::Take(reply))
-                            if wake_active && self.has_running_subagents(&seat_id).await =>
-                        {
-                            waiting_take = Some(reply);
-                        }
                         Some(PinnedCommand::Take(reply)) => {
-                            // If a self-started autonomous wake turn is currently mid-flight,
-                            // interrupt it and wait briefly for `TurnTerminal` before handing
-                            // over the live CLI session so the next prompt never collides with
-                            // an active turn.
-                            let mut handoff_ok = true;
-                            let mut last_interrupted_turn = live_turn_id
-                                .read()
-                                .await
-                                .clone()
-                                .or_else(|| wake_chat.as_ref().map(|(id, _)| id.clone()));
-                            if wake_chat.is_some() || last_interrupted_turn.is_some() {
-                                let settle_deadline = tokio::time::Instant::now()
-                                    + std::time::Duration::from_secs(3);
-                                handoff_ok = false;
-                                let interrupt_timed_out = tokio::time::timeout_at(
-                                    settle_deadline,
-                                    res.session.send_fenced(
-                                        &res.fence,
-                                        DriverRequest::InterruptTurn {
-                                            correlation_id: Some(format!(
-                                                "pinned-takeover-{}",
-                                                Uuid::new_v4().simple()
-                                            )),
-                                            turn_id: last_interrupted_turn.clone(),
-                                            target_thread: ThreadScope::Lead,
-                                            child_thread_lineage: Vec::new(),
-                                        },
-                                    ),
-                                )
-                                .await
-                                .is_err();
-                                if !interrupt_timed_out {
-                                    loop {
-                                    tokio::select! {
-                                        _ = tokio::time::sleep_until(settle_deadline) => break,
-                                        _ = wait_for_channel_fault(&mut res.channels.fault) => break,
-                                        delta = res.channels.deltas.recv(), if deltas_open => {
-                                            match delta {
-                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, &mut wakes, ev).await,
-                                                None => deltas_open = false,
-                                            }
-                                        }
-                                        snap = res.channels.snapshots.recv(), if snapshots_open => {
-                                            match snap {
-                                                Some(ev) => self.ingest_pinned_chat(&res, &mut wake_chat, &mut child_chat, &live_turn_id, &mut wakes, ev).await,
-                                                None => snapshots_open = false,
-                                            }
-                                        }
-                                        control = res.channels.control.recv() => {
-                                            let Some(envelope) = control else { break };
-                                            if envelope.fence.daemon_epoch != res.fence.daemon_epoch
-                                                || envelope.fence.seat_id != res.fence.seat_id
-                                                || envelope.fence.connection_id != res.fence.connection_id
-                                                || envelope.fence.conn_gen != res.fence.conn_gen
-                                            {
-                                                continue;
-                                            }
-                                            match envelope.event {
-                                                DriverEvent::BackgroundTaskStarted {
-                                                    task_id,
-                                                    task_kind,
-                                                    title,
-                                                    detail,
-                                                    schedule,
-                                                } => {
-                                                    self.apply_background_task_started(
-                                                        &seat_id,
-                                                        task_id,
-                                                        task_kind,
-                                                        title,
-                                                        detail,
-                                                        schedule,
-                                                        envelope.emitted_at,
-                                                    )
-                                                    .await;
-                                                }
-                                                DriverEvent::BackgroundTaskUpdated {
-                                                    task_id,
-                                                    title,
-                                                    detail,
-                                                    status,
-                                                } => {
-                                                    self.apply_background_task_updated(
-                                                        &seat_id,
-                                                        &task_id,
-                                                        title,
-                                                        detail,
-                                                        status,
-                                                        envelope.emitted_at,
-                                                    )
-                                                    .await;
-                                                }
-                                                DriverEvent::BackgroundTaskEnded {
-                                                    task_id,
-                                                    status,
-                                                    detail,
-                                                } => {
-                                                    self.apply_background_task_ended(
-                                                        &seat_id,
-                                                        &task_id,
-                                                        status,
-                                                        detail,
-                                                        envelope.emitted_at,
-                                                    )
-                                                    .await;
-                                                }
-                                                DriverEvent::Subagent { event } => {
-                                                    self.apply_subagent_event(&seat_id, &event)
-                                                        .await;
-                                                    match &event {
-                                                        SubagentEvent::Spawned {
-                                                            child_id,
-                                                            nickname,
-                                                            ..
-                                                        } => {
-                                                            if let Some((_, chat)) = wake_chat.as_mut() {
-                                                                chat.name_child(child_id, nickname);
-                                                            }
-                                                            if let Some(chat) = child_chat.as_mut() {
-                                                                chat.name_child(child_id, nickname);
-                                                            }
-                                                        }
-                                                        SubagentEvent::Updated {
-                                                            child_id,
-                                                            lifecycle_state:
-                                                                Some(acr_core::domain::SubagentLifecycleState::Idle),
-                                                            ..
-                                                        }
-                                                        | SubagentEvent::Completed { child_id, .. } => {
-                                                            if let Some(chat) = child_chat.as_mut() {
-                                                                chat.settle_child(
-                                                                    child_id,
-                                                                    acr_core::sqlite::chat::ChatTurnStatus::Completed,
-                                                                );
-                                                                chat.flush_live();
-                                                            }
-                                                        }
-                                                        _ => {}
-                                                    }
-                                                }
-                                                DriverEvent::TurnTerminal { turn_id, outcome } => {
-                                                    self.settle_pinned_wake(
-                                                        &mut res,
-                                                        &mut wake_chat,
-                                                        &mut child_chat,
-                                                        &mut wakes,
-                                                        &live_turn_id,
-                                                        &envelope.thread_scope,
-                                                        envelope.origin,
-                                                        &turn_id,
-                                                        &outcome,
-                                                    )
-                                                    .await;
-                                                    let remaining_wake = live_turn_id
-                                                        .read()
-                                                        .await
-                                                        .clone()
-                                                        .or_else(|| {
-                                                            wake_chat
-                                                                .as_ref()
-                                                                .map(|(id, _)| id.clone())
-                                                        });
-                                                    if let Some(next_turn) = remaining_wake {
-                                                        if last_interrupted_turn.as_deref()
-                                                            != Some(next_turn.as_str())
-                                                            && !self
-                                                                .has_running_subagents(&seat_id)
-                                                                .await
-                                                        {
-                                                            last_interrupted_turn =
-                                                                Some(next_turn.clone());
-                                                            if tokio::time::timeout_at(
-                                                                settle_deadline,
-                                                                res.session.send_fenced(
-                                                                    &res.fence,
-                                                                    DriverRequest::InterruptTurn {
-                                                                        correlation_id: Some(
-                                                                            format!(
-                                                                                "pinned-takeover-{}",
-                                                                                Uuid::new_v4()
-                                                                                    .simple()
-                                                                            ),
-                                                                        ),
-                                                                        turn_id: Some(next_turn),
-                                                                        target_thread:
-                                                                            ThreadScope::Lead,
-                                                                        child_thread_lineage:
-                                                                            Vec::new(),
-                                                                    },
-                                                                ),
-                                                            )
-                                                            .await
-                                                            .is_err()
-                                                            {
-                                                                break;
-                                                            }
-                                                        }
-                                                        continue;
-                                                    }
-                                                    handoff_ok = true;
-                                                    break;
-                                                }
-                                                DriverEvent::TransportFaulted { reason, .. } => {
-                                                    if let Some((wake_id, mut chat)) = wake_chat.take() {
-                                                        chat.record_turn_error(
-                                                            &ThreadScope::Lead,
-                                                            EventOrigin::AutonomousWake,
-                                                            Some(&wake_id),
-                                                            acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
-                                                            &reason,
-                                                        );
-                                                        chat.finish(
-                                                            acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
-                                                            Some(&wake_id),
-                                                        ).await;
-                                                    }
-                                                    *live_turn_id.write().await = None;
-                                                    self.set_pinned_autonomous_turn(&seat_id, None).await;
-                                                    break;
-                                                }
-                                                DriverEvent::AuthStateChanged {
-                                                    provider,
-                                                    account_id,
-                                                    auth_state,
-                                                } => {
-                                                    self.apply_auth_state_event(
-                                                        &res.seat,
-                                                        &res.session,
-                                                        provider,
-                                                        account_id,
-                                                        auth_state,
-                                                    )
-                                                    .await;
-                                                }
-                                                DriverEvent::AccountQuotaUpdated { quota } => {
-                                                    self.apply_account_quota_event(quota).await;
-                                                }
-                                                event @ (DriverEvent::ApprovalRequested { .. }
-                                                | DriverEvent::ApprovalResolvedExternally { .. }
-                                                | DriverEvent::UserInputRequested { .. }) => {
-                                                    self.handle_pinned_approval_event(
-                                                        &res,
-                                                        &live_turn_id,
-                                                        &wakes,
-                                                        &envelope.thread_scope,
-                                                        envelope.origin,
-                                                        event,
-                                                    )
-                                                    .await;
-                                                }
-                                                other => {
-                                                    let rebuilt = FencedDriverEvent {
-                                                        fence: envelope.fence,
-                                                        thread_scope: envelope.thread_scope,
-                                                        origin: envelope.origin,
-                                                        emitted_at: envelope.emitted_at,
-                                                        event: other,
-                                                    };
-                                                    if matches!(rebuilt.origin, EventOrigin::AutonomousWake)
-                                                        || (rebuilt.origin == EventOrigin::LiveTurn
-                                                            && matches!(
-                                                                rebuilt.thread_scope,
-                                                                ThreadScope::Child { .. }
-                                                            ))
-                                                    {
-                                                        self.ingest_pinned_chat(
-                                                            &res,
-                                                            &mut wake_chat,
-                                                            &mut child_chat,
-                                                            &live_turn_id,
-                                                            &mut wakes,
-                                                            rebuilt,
-                                                        )
-                                                        .await;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    }
-                                }
-                            }
-                            if handoff_ok {
-                                if let Some(chat) = child_chat.take() {
-                                    chat.finish_preserving_streaming().await;
-                                }
-                                let _ = reply.send(Some(res));
-                                return;
-                            }
-                            // Wake turn did not settle cleanly: finish full teardown BEFORE
-                            // replying `None` so dispatch never spawns a replacement session while
-                            // this CLI process is still alive.
-                            take_fail_reply = Some(reply);
-                            break;
+                            takeover = Some(Takeover::new(reply));
                         }
                         Some(PinnedCommand::Stop(done)) => {
                             stop_reply = Some(done);
@@ -1080,7 +458,7 @@ impl RuntimeManager {
                 }
                 _ = shutdown_rx.recv() => break,
                 _ = policy_stop.notified() => break,
-                _ = sleep_fut, if idle_deadline.is_some() && !wake_active => break,
+                _ = wait_for_deadline(deadline) => break,
                 _ = chat_tick.tick(), if wake_chat.is_some() || child_chat.is_some() => {
                     if let Some((_, chat)) = wake_chat.as_mut() {
                         chat.flush_live();
@@ -1110,143 +488,35 @@ impl RuntimeManager {
                     let Some(envelope) = control else {
                         break;
                     };
-                    if envelope.fence.daemon_epoch != res.fence.daemon_epoch
-                        || envelope.fence.seat_id != res.fence.seat_id
-                        || envelope.fence.connection_id != res.fence.connection_id
-                        || envelope.fence.conn_gen != res.fence.conn_gen
-                    {
-                        continue;
+                    // Child replies and lifecycle edges travel on different channels.
+                    // Capture the last reply while its roster name is still available.
+                    if envelope.belongs_to(&res.fence) && matches!(
+                        &envelope.event,
+                        DriverEvent::Subagent {
+                            event: SubagentEvent::Completed { .. } | SubagentEvent::Updated {
+                                lifecycle_state: Some(SubagentLifecycleState::Idle), ..
+                            }
+                        }
+                    ) {
+                        for event in take_pinned_display(&mut res.channels) {
+                            self.ingest_pinned_chat(
+                                &res, &mut wake_chat, &mut child_chat, &live_turn_id, &mut wakes, event,
+                            ).await;
+                        }
                     }
+                    let Some(envelope) = self.route_session_event(
+                        &res.seat, &res.fence, &res.session, envelope,
+                        wake_chat.as_mut().map(|(_, chat)| chat),
+                        child_chat.as_mut(),
+                    ).await else { continue };
                     match envelope.event {
-                        DriverEvent::BackgroundTaskStarted {
-                            task_id,
-                            task_kind,
-                            title,
-                            detail,
-                            schedule,
-                        } => {
-                            self.apply_background_task_started(
-                                &seat_id,
-                                task_id,
-                                task_kind,
-                                title,
-                                detail,
-                                schedule,
-                                envelope.emitted_at,
-                            )
-                            .await;
-                            idle_deadline = None;
-                        }
-                        DriverEvent::BackgroundTaskUpdated {
-                            task_id,
-                            title,
-                            detail,
-                            status,
-                        } => {
-                            self.apply_background_task_updated(
-                                &seat_id,
-                                &task_id,
-                                title,
-                                detail,
-                                status,
-                                envelope.emitted_at,
-                            )
-                            .await;
-                        }
-                        DriverEvent::BackgroundTaskEnded {
-                            task_id,
-                            status,
-                            detail,
-                        } => {
-                            self.apply_background_task_ended(
-                                &seat_id,
-                                &task_id,
-                                status,
-                                detail,
-                                envelope.emitted_at,
-                            )
-                            .await;
-                            if !self.should_keep_pinned(&seat_id).await
-                                && wake_chat.is_none()
-                                && live_turn_id.read().await.is_none()
-                            {
-                                idle_deadline =
-                                    Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
-                            }
-                        }
-                        DriverEvent::Subagent { event } => {
-                            self.apply_subagent_event(&seat_id, &event).await;
-                            match &event {
-                                SubagentEvent::Spawned {
-                                    child_id, nickname, ..
-                                } => {
-                                    idle_deadline = None;
-                                    if let Some((_, chat)) = wake_chat.as_mut() {
-                                        chat.name_child(child_id, nickname);
-                                    }
-                                    if let Some(chat) = child_chat.as_mut() {
-                                        chat.name_child(child_id, nickname);
-                                    }
-                                    record_and_broadcast_activity(
-                                        &self.store,
-                                        &self.events_tx,
-                                        ActivityKind::SubagentSpawned,
-                                        Some(&res.seat.project_id),
-                                        Some(&seat_id),
-                                        "Subagent spawned",
-                                        None,
-                                    )
-                                    .await;
-                                }
-                                SubagentEvent::Updated {
-                                    child_id,
-                                    lifecycle_state,
-                                    ..
-                                } => {
-                                    idle_deadline = None;
-                                    if matches!(
-                                        lifecycle_state,
-                                        Some(acr_core::domain::SubagentLifecycleState::Idle)
-                                    ) {
-                                        if let Some(chat) = child_chat.as_mut() {
-                                            chat.settle_child(
-                                                child_id,
-                                                acr_core::sqlite::chat::ChatTurnStatus::Completed,
-                                            );
-                                            chat.flush_live();
-                                        }
-                                    }
-                                }
-                                SubagentEvent::Completed { child_id, .. } => {
-                                    if let Some(chat) = child_chat.as_mut() {
-                                        chat.settle_child(
-                                            child_id,
-                                            acr_core::sqlite::chat::ChatTurnStatus::Completed,
-                                        );
-                                        chat.flush_live();
-                                    }
-                                    record_and_broadcast_activity(
-                                        &self.store,
-                                        &self.events_tx,
-                                        ActivityKind::SubagentFinished,
-                                        Some(&res.seat.project_id),
-                                        Some(&seat_id),
-                                        "Subagent finished",
-                                        None,
-                                    )
-                                    .await;
-                                    if !self.should_keep_pinned(&seat_id).await
-                                        && wake_chat.is_none()
-                                        && live_turn_id.read().await.is_none()
-                                    {
-                                        idle_deadline = Some(
-                                            tokio::time::Instant::now() + PINNED_IDLE_GRACE,
-                                        );
-                                    }
-                                }
-                            }
-                        }
                         DriverEvent::TurnTerminal { turn_id, outcome } => {
+                            if !matches!(envelope.origin, EventOrigin::AutonomousWake | EventOrigin::LiveTurn)
+                                || (envelope.thread_scope == ThreadScope::Lead
+                                    && envelope.origin != EventOrigin::AutonomousWake)
+                            {
+                                continue;
+                            }
                             self.settle_pinned_wake(
                                 &mut res,
                                 &mut wake_chat,
@@ -1259,6 +529,14 @@ impl RuntimeManager {
                                 &outcome,
                             )
                             .await;
+                            // Only the final wake of a parked session makes the seat idle.
+                            // During takeover the incoming operation owns the snapshot and clock.
+                            if envelope.thread_scope != ThreadScope::Lead
+                                || takeover.is_some()
+                                || live_turn_id.read().await.is_some()
+                            {
+                                continue;
+                            }
                             self.on_seat_turn_finished(&seat_id, Utc::now()).await;
                             self.update_seat_axes_with_fence(
                                 &seat_id,
@@ -1274,41 +552,6 @@ impl RuntimeManager {
                                 Vec::new(),
                             )
                             .await;
-                            if !self.should_keep_pinned(&seat_id).await
-                                && wake_chat.is_none()
-                                && live_turn_id.read().await.is_none()
-                            {
-                                idle_deadline =
-                                    Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
-                            }
-                        }
-                        DriverEvent::UsageReported { mut sample } => {
-                            sample.seat_id = seat_id.clone();
-                            if self
-                                .store
-                                .record_usage_sample_before_deadline(
-                                    &sample,
-                                    Some(&res.fence.connection_id),
-                                    None,
-                                    None,
-                                )
-                                .await
-                                .is_ok()
-                            {
-                                let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
-                                    ledger: "usage".to_string(),
-                                });
-                            }
-                        }
-                        DriverEvent::ContextMetricsUpdated { mut metrics } => {
-                            metrics.seat_id = seat_id.clone();
-                            metrics.daemon_epoch = res.fence.daemon_epoch;
-                            metrics.conn_gen = res.fence.conn_gen;
-                            if self.store.upsert_session_context(&metrics).await.is_ok() {
-                                let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
-                                    ledger: "context".to_string(),
-                                });
-                            }
                         }
                         DriverEvent::TransportFaulted { reason, .. } => {
                             if let Some((wake_id, mut chat)) = wake_chat.take() {
@@ -1329,66 +572,18 @@ impl RuntimeManager {
                             self.set_pinned_autonomous_turn(&seat_id, None).await;
                             break;
                         }
-                        DriverEvent::AuthStateChanged {
-                            provider,
-                            account_id,
-                            auth_state,
-                        } => {
-                            self.apply_auth_state_event(
-                                &res.seat,
-                                &res.session,
-                                provider,
-                                account_id,
-                                auth_state,
-                            )
-                            .await;
-                        }
-                        DriverEvent::AccountQuotaUpdated { quota } => {
-                            self.apply_account_quota_event(quota).await;
-                        }
-                        event @ (DriverEvent::ApprovalRequested { .. }
+                        DriverEvent::ApprovalRequested { .. }
                         | DriverEvent::ApprovalResolvedExternally { .. }
-                        | DriverEvent::UserInputRequested { .. }) => {
+                        | DriverEvent::UserInputRequested { .. } => {
                             self.handle_pinned_approval_event(
-                                &res,
-                                &live_turn_id,
-                                &wakes,
-                                &envelope.thread_scope,
-                                envelope.origin,
-                                event,
-                            )
-                            .await;
-                            if self.should_keep_pinned(&seat_id).await
-                                || live_turn_id.read().await.is_some()
-                            {
-                                idle_deadline = None;
-                            } else if wake_chat.is_none() && idle_deadline.is_none() {
-                                idle_deadline =
-                                    Some(tokio::time::Instant::now() + PINNED_IDLE_GRACE);
-                            }
+                                &res, &live_turn_id, &mut wakes, envelope,
+                            ).await;
                         }
-                        other => {
-                            let rebuilt = FencedDriverEvent {
-                                fence: envelope.fence,
-                                thread_scope: envelope.thread_scope,
-                                origin: envelope.origin,
-                                emitted_at: envelope.emitted_at,
-                                event: other,
-                            };
-                            if matches!(rebuilt.origin, EventOrigin::AutonomousWake)
-                                || (rebuilt.origin == EventOrigin::LiveTurn
-                                    && matches!(rebuilt.thread_scope, ThreadScope::Child { .. }))
-                            {
-                                self.ingest_pinned_chat(
-                                    &res,
-                                    &mut wake_chat,
-                                    &mut child_chat,
-                                    &live_turn_id,
-                                    &mut wakes,
-                                    rebuilt,
-                                )
-                                .await;
-                            }
+                        _ => {
+                            self.ingest_pinned_chat(
+                                &res, &mut wake_chat, &mut child_chat, &live_turn_id,
+                                &mut wakes, envelope,
+                            ).await;
                         }
                     }
                 }
@@ -1419,8 +614,8 @@ impl RuntimeManager {
             }
         }
         self.teardown_pinned_resources(res).await;
-        for reply in [take_fail_reply, waiting_take].into_iter().flatten() {
-            let _ = reply.send(None);
+        if let Some(request) = takeover {
+            let _ = request.reply.send(None);
         }
         if let Some(done) = stop_reply {
             let _ = done.send(());
@@ -1455,23 +650,27 @@ impl RuntimeManager {
     ) {
         // Output already queued for a later wake (an overlapping next check-in) waits until this
         // one is settled, then opens that wake in order.
-        let mut backlog = Vec::new();
         let mut next_wakes = Vec::new();
-        for lane in [&mut res.channels.deltas, &mut res.channels.snapshots] {
-            for _ in 0..lane.len() {
-                let Ok(event) = lane.try_recv() else { break };
-                let other_wake = event.origin == EventOrigin::AutonomousWake
-                    && wake_event_turn_id(&event.event).is_some_and(|id| id != turn_id);
-                if other_wake {
-                    next_wakes.push(event);
-                } else {
-                    backlog.push(event);
-                }
+        for event in take_pinned_display(&mut res.channels) {
+            let other_wake = thread_scope == &ThreadScope::Lead
+                && event.thread_scope == ThreadScope::Lead
+                && event.origin == EventOrigin::AutonomousWake
+                && event.event.chat_turn_id().is_some_and(|id| id != turn_id);
+            if other_wake {
+                next_wakes.push(event);
+            } else {
+                self.ingest_pinned_chat(res, wake_chat, child_chat, live_turn_id, wakes, event)
+                    .await;
             }
         }
-        for event in backlog {
-            self.ingest_pinned_chat(res, wake_chat, child_chat, live_turn_id, wakes, event)
-                .await;
+        // Codex emits native child turn terminals even while the lead is parked.
+        // They cannot settle a lead approval, release a takeover or earn a lead turn.
+        if matches!(thread_scope, ThreadScope::Child { .. }) {
+            if let Some(chat) = child_chat {
+                chat.settle_turn(thread_scope, origin, turn_id, outcome);
+                chat.flush_live();
+            }
+            return;
         }
         let seat_id = res.seat.seat_id.clone();
         // A wake that opened before this one's terminal (this one showed nothing) stays open.
@@ -1517,11 +716,16 @@ impl RuntimeManager {
             self.notify_coin_turn_completed(&seat_id, turn_id);
         }
         // Next-wake output held back while this wake was open came first, then what was queued.
-        let mut replay = std::mem::take(&mut wakes.deferred);
-        replay.extend(next_wakes);
-        for event in replay {
-            self.ingest_pinned_chat(res, wake_chat, child_chat, live_turn_id, wakes, event)
-                .await;
+        let held = std::mem::take(&mut wakes.deferred);
+        for event in held.into_iter().chain(next_wakes.into_iter().map(DeferredWake::Chat)) {
+            match event {
+                DeferredWake::Chat(frame) => {
+                    self.ingest_pinned_chat(res, wake_chat, child_chat, live_turn_id, wakes, frame).await;
+                }
+                DeferredWake::Approval(id) => {
+                    self.register_approval_wake(&seat_id, live_turn_id, wakes, id).await;
+                }
+            }
         }
     }
 
@@ -1558,21 +762,7 @@ impl RuntimeManager {
         wakes: &mut WakeLedger,
         envelope: FencedDriverEvent,
     ) {
-        let is_chat_event = matches!(
-            &envelope.event,
-            DriverEvent::AssistantDelta { .. }
-                | DriverEvent::AssistantSnapshot { .. }
-                | DriverEvent::Thinking { .. }
-                | DriverEvent::TurnActivity { .. }
-                | DriverEvent::TaskSummary { .. }
-                | DriverEvent::ChildPrompt { .. }
-                | DriverEvent::ToolStarted { .. }
-                | DriverEvent::ToolCompleted { .. }
-                | DriverEvent::DiffUpdated { .. }
-                | DriverEvent::FileEdited { .. }
-                | DriverEvent::PlanUpdated { .. }
-        );
-        if !is_chat_event {
+        if !envelope.belongs_to(&res.fence) || envelope.event.chat_turn_id().is_none() {
             return;
         }
         // A background subagent's output is never the lead's own wake: opening one would make the
@@ -1584,7 +774,7 @@ impl RuntimeManager {
             )
         {
             let turn_id = (envelope.origin == EventOrigin::AutonomousWake)
-                .then(|| wake_event_turn_id(&envelope.event).map(str::to_owned))
+                .then(|| envelope.event.chat_turn_id().map(str::to_owned))
                 .flatten();
             if child_chat.is_none() {
                 let mut wake_fence = res.fence.clone();
@@ -1611,7 +801,7 @@ impl RuntimeManager {
         if envelope.origin != EventOrigin::AutonomousWake {
             return;
         }
-        let Some(turn_id) = wake_event_turn_id(&envelope.event).map(str::to_owned) else {
+        let Some(turn_id) = envelope.event.chat_turn_id().map(str::to_owned) else {
             return;
         };
         // The backlog queued before a wake's terminal event is drained into its capture when it
@@ -1631,7 +821,7 @@ impl RuntimeManager {
                 .is_some_and(|open| open != turn_id);
         if other_wake_open {
             if wakes.deferred.len() < MAX_DEFERRED_WAKE_EVENTS {
-                wakes.deferred.push(envelope);
+                wakes.deferred.push(DeferredWake::Chat(envelope));
             } else {
                 tracing::warn!(seat_id = %res.seat.seat_id, %turn_id, "dropping next-wake output held too long");
             }
@@ -1656,27 +846,36 @@ impl RuntimeManager {
         self: &Arc<Self>,
         res: &PinnedSessionResources,
         live_turn_id: &Arc<RwLock<Option<String>>>,
-        wakes: &WakeLedger,
-        thread_scope: &ThreadScope,
-        origin: EventOrigin,
-        event: DriverEvent,
+        wakes: &mut WakeLedger,
+        envelope: FencedDriverEvent,
     ) {
-        let lead_wake_turn = pinned_lead_autonomous_approval_turn_id(thread_scope, origin, &event)
-            .filter(|turn_id| !wakes.settled.iter().any(|s| s == *turn_id))
-            .map(str::to_owned);
-        self.apply_approval_event(&res.seat, &res.fence, event).await;
-        if let Some(turn_id) = lead_wake_turn {
-            let mut guard = live_turn_id.write().await;
-            if guard.is_none() {
-                *guard = Some(turn_id.clone());
-            }
-            let effective_turn = guard.clone();
-            drop(guard);
-            if effective_turn.as_deref() == Some(turn_id.as_str()) {
-                self.set_pinned_autonomous_turn(&res.seat.seat_id, Some(turn_id))
-                    .await;
-            }
+        let turn = envelope.lead_wake_request().map(str::to_owned);
+        self.apply_approval_event(&res.seat, &res.fence, envelope.event).await;
+        if let Some(id) = turn {
+            self.register_approval_wake(&res.seat.seat_id, live_turn_id, wakes, id).await;
         }
+    }
+
+    async fn register_approval_wake(
+        &self,
+        seat_id: &str,
+        live_turn_id: &Arc<RwLock<Option<String>>>,
+        wakes: &mut WakeLedger,
+        id: String,
+    ) {
+        if wakes.settled.contains(&id) {
+            return;
+        }
+        let mut active = live_turn_id.write().await;
+        if let Some(turn) = active.as_ref() {
+            if turn != &id && wakes.deferred.len() < MAX_DEFERRED_WAKE_EVENTS {
+                wakes.deferred.push(DeferredWake::Approval(id));
+            }
+            return;
+        }
+        *active = Some(id.clone());
+        drop(active);
+        self.set_pinned_autonomous_turn(seat_id, Some(id)).await;
     }
 
     async fn set_pinned_autonomous_turn(&self, seat_id: &str, turn_id: Option<String>) {
@@ -2411,6 +1610,7 @@ mod tests {
                 LiveSessionHandle {
                     session: Arc::clone(&res.session),
                     fence: res.fence.clone(),
+                    operation_id: None,
                     canonical_cwd: res.cwd.clone(),
                     trust_profile: res.seat.trust_profile,
                     active_turn_id: Arc::clone(&live_turn_id),
@@ -2477,6 +1677,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_approval_only_wake_keeps_its_turn_after_replay() {
+        let (daemon, mut res) = parked_fake().await;
+        let runtime = daemon.runtime();
+        let mut wakes = WakeLedger::default();
+        let live = Arc::new(RwLock::new(Some("first".to_string())));
+        runtime.register_approval_wake(&res.seat.seat_id, &live, &mut wakes, "second".into()).await;
+        assert_eq!(live.read().await.as_deref(), Some("first"));
+        runtime.settle_pinned_wake(
+            &mut res, &mut None, &mut None, &mut wakes, &live, &ThreadScope::Lead,
+            EventOrigin::AutonomousWake, "first", &TurnOutcome::Interrupted,
+        ).await;
+        assert_eq!(live.read().await.as_deref(), Some("second"));
+        assert!(wakes.deferred.is_empty());
+        runtime.teardown_pinned_resources(res).await;
+    }
+
+    #[tokio::test]
     async fn approval_before_chat_registers_autonomous_wake_id_and_delayed_stop_never_pauses_human_turn(
     ) {
         let (daemon, mut res) = parked_fake().await;
@@ -2538,13 +1755,17 @@ mod tests {
             .handle_pinned_approval_event(
                 &res,
                 &live_turn_id,
-                &wakes,
-                &ThreadScope::Child {
+                &mut wakes,
+                FencedDriverEvent {
+                    fence: res.fence.clone(),
+                    thread_scope: ThreadScope::Child {
                     child_id: "sub-agent-1".into(),
                     native_thread_id: Some("sub-thread-1".into()),
                 },
-                EventOrigin::AutonomousWake,
-                child_approval,
+                    origin: EventOrigin::AutonomousWake,
+                    emitted_at: Utc::now(),
+                    event: child_approval,
+                },
             )
             .await;
         assert_eq!(live_turn_id.read().await.as_deref(), None);
@@ -2581,10 +1802,14 @@ mod tests {
             .handle_pinned_approval_event(
                 &res,
                 &live_turn_id,
-                &wakes,
-                &ThreadScope::Lead,
-                EventOrigin::AutonomousWake,
-                lead_approval,
+                &mut wakes,
+                FencedDriverEvent {
+                    fence: res.fence.clone(),
+                    thread_scope: ThreadScope::Lead,
+                    origin: EventOrigin::AutonomousWake,
+                    emitted_at: Utc::now(),
+                    event: lead_approval,
+                },
             )
             .await;
 
@@ -2664,6 +1889,7 @@ mod tests {
                 LiveSessionHandle {
                     session: Arc::clone(&res.session),
                     fence: res.fence.clone(),
+                    operation_id: None,
                     canonical_cwd: res.cwd.clone(),
                     trust_profile: res.seat.trust_profile,
                     active_turn_id: Arc::clone(&live_turn_id),
@@ -2763,6 +1989,15 @@ mod tests {
 
     #[tokio::test]
     async fn background_subagent_survives_next_prompt_when_lead_approval_arrives_before_chat() {
+        exercise_approval_takeover(false).await;
+    }
+
+    #[tokio::test]
+    async fn last_child_finishing_unblocks_takeover_and_keeps_its_final_snapshot() {
+        exercise_approval_takeover(true).await;
+    }
+
+    async fn exercise_approval_takeover(child_finishes_first: bool) {
         let (daemon, mut res) = parked_fake().await;
         let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let approval_responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2792,7 +2027,9 @@ mod tests {
             .await
             .unwrap();
         let (control_tx, control_rx) = mpsc::channel(8);
+        let (snapshot_tx, snapshot_rx) = mpsc::channel(1);
         res.channels.control = control_rx;
+        res.channels.snapshots = snapshot_rx;
         let event = |thread_scope: ThreadScope, event: DriverEvent| FencedDriverEvent {
             fence: fence.clone(),
             thread_scope,
@@ -2890,8 +2127,23 @@ mod tests {
             "Take must not interrupt the session while a background subagent is running"
         );
 
-        // Once the approval-only wake finishes, Take receives the live session and the subagent
-        // is still alive.
+        if child_finishes_first {
+            let scope = ThreadScope::Child { child_id: "task-1".into(), native_thread_id: None };
+            snapshot_tx.send(event(scope.clone(), DriverEvent::AssistantSnapshot {
+                turn_id: "child-final".into(), item_id: Some("item".into()),
+                text: "done".into(), truncated: false,
+            })).await.unwrap();
+            control_tx.send(event(scope, DriverEvent::Subagent {
+                event: SubagentEvent::Completed { child_id: "task-1".into(), summary: None }
+            })).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while interrupts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("the parked wake is interrupted as soon as its last child retires");
+        }
+
+        // A child that has not finished must survive the handoff.
         control_tx
             .send(event(
                 ThreadScope::Lead,
@@ -2908,10 +2160,23 @@ mod tests {
             .expect("the live session is handed over after wake settles");
         assert_eq!(
             interrupts.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "still zero interrupts sent across the whole handoff"
+            usize::from(child_finishes_first),
         );
-        assert!(runtime.has_active_subagents(seat_id).await);
+        assert_eq!(runtime.has_active_subagents(seat_id).await, !child_finishes_first);
+        if child_finishes_first {
+            use acr_core::sqlite::chat::{ChatContent, ChatHistoryRequest, ChatTurnStatus};
+            let store = daemon.store();
+            let page = store.chat_history(&acr_core::policy::Principal::Desktop, ChatHistoryRequest {
+                expected_daemon_epoch: store.daemon_epoch(),
+                thread_key: Some(format!("child:{seat_id}:task-1")),
+                before_seq: None, limit: Some(10),
+            }).await.unwrap();
+            let last = page.threads.iter().flat_map(|t| &t.entries)
+                .find(|entry| entry.turn_id == "child-final").unwrap();
+            assert_eq!(last.turn_status, ChatTurnStatus::Completed);
+            assert!(matches!(&last.content, ChatContent::Assistant { text, author_label }
+                if text == "done" && author_label == "Scout"));
+        }
         runtime.teardown_pinned_resources(res).await;
     }
 
@@ -3210,6 +2475,19 @@ mod tests {
             &[Some("W1".to_string())]
         );
 
+        let previous_awake = runtime.last_awake_at.read().await.get(seat_id).copied();
+        // A child terminal (LiveTurn, as emitted by Codex) is not the lead's terminal.
+        let mut child_done = event(DriverEvent::TurnTerminal {
+            turn_id: "child-turn".into(),
+            outcome: TurnOutcome::Completed,
+        });
+        child_done.thread_scope = ThreadScope::Child {
+            child_id: "child".into(),
+            native_thread_id: None,
+        };
+        child_done.origin = EventOrigin::LiveTurn;
+        control_tx.send(child_done).await.unwrap();
+
         // 3) A stale terminal for an earlier outputless wake W0 arrives while W1 is still open:
         //    Take MUST stay waiting and MUST NOT re-interrupt W1.
         control_tx
@@ -3284,6 +2562,11 @@ mod tests {
             .expect("Take should hand off promptly once W2 settles")
             .unwrap()
             .expect("live session handed over cleanly");
+        assert_eq!(
+            runtime.last_awake_at.read().await.get(seat_id).copied(),
+            previous_awake,
+            "the seat does not become idle between overlapping wakes and the next prompt"
+        );
 
         let store = daemon.store();
         let page = store
@@ -3800,26 +3083,5 @@ mod tests {
             acr_core::sqlite::chat::ChatContent::Assistant { text, .. }
                 if text == "partial W2 before hung interrupt"
         ));
-    }
-}
-
-/// Extracts a lead-attributable autonomous wake turn ID from an approval or user-input event
-/// so approvals arriving ahead of chat frames still fence stop requests against turn rollover.
-fn pinned_lead_autonomous_approval_turn_id<'a>(
-    thread_scope: &ThreadScope,
-    origin: EventOrigin,
-    event: &'a DriverEvent,
-) -> Option<&'a str> {
-    if origin != EventOrigin::AutonomousWake || !matches!(thread_scope, ThreadScope::Lead) {
-        return None;
-    }
-    match event {
-        DriverEvent::ApprovalRequested { payload } if payload.child_id.is_none() => {
-            payload.turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        }
-        DriverEvent::UserInputRequested { payload } if payload.child_id.is_none() => {
-            payload.turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        }
-        _ => None,
     }
 }

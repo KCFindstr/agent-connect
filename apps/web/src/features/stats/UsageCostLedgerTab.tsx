@@ -16,7 +16,7 @@ import { QueryNote } from "./QueryNote";
 import { StatTile } from "./StatTile";
 import { UsageColumnsChart } from "./UsageColumnsChart";
 import type { UsageGroup, UsageRange } from "./usageMath";
-import { USAGE_GROUPS, USAGE_RANGES, dedupeUsage, rangeStart, reportedCost, samplesBetween, usageColumns, usageCsv, usageSlices, usageTotals } from "./usageMath";
+import { USAGE_GROUPS, USAGE_RANGES, dedupeUsage, rangeStart, reportedCost, samplesBetween, totalInputTokens, totalUsageTokens, usageColumns, usageCsv, usageSlices, usageTotals } from "./usageMath";
 import { readUsageCsv, readUsageReport, readUsageSlices } from "./usageQuery";
 import { UsageSampleTable, UsageSliceTable } from "./UsageTables";
 
@@ -115,7 +115,11 @@ export function UsageCostLedgerTab(): ReactElement {
       ) : null}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         <StatTile label={t("stats.usage.column.turns")} value={new Intl.NumberFormat(locale).format(totals.turns)} />
-        <StatTile label={t("ledgers.inputTokens")} value={compact(totals.input)} />
+        <StatTile
+          label={t("ledgers.inputTokens")}
+          value={compact(totalInputTokens(totals))}
+          caption={totals.cacheRead > 0 || totals.cacheWrite > 0 ? t("stats.usage.uncachedPart", { value: compact(totals.input) }) : undefined}
+        />
         <StatTile label={t("ledgers.outputTokens")} value={compact(totals.output)} />
         <StatTile label={t("ledgers.cacheRead")} value={compact(totals.cacheRead)} />
         <StatTile label={t("ledgers.cacheWrite")} value={compact(totals.cacheWrite)} />
@@ -127,7 +131,7 @@ export function UsageCostLedgerTab(): ReactElement {
       </div>
       <p className="text-[12.5px] leading-snug text-ink-muted">{t("stats.usage.costNote")}</p>
       <GuildPanel variant="vellum" padding="sm" flourishes={false} title={t("stats.usage.over")} headingLevel={3}>
-        <UsageColumnsChart unit={chart.unit} columns={chart.columns} label={t("stats.usage.activityLabel", { tokens: compact(totals.input + totals.output) })} />
+        <UsageColumnsChart unit={chart.unit} columns={chart.columns} label={t("stats.usage.activityLabel", { tokens: compact(totalUsageTokens(totals)) })} />
       </GuildPanel>
       <GuildPanel variant="vellum" padding="sm" flourishes={false} title={t("stats.usage.split")} headingLevel={3}>
         <div className="flex min-w-0 flex-col gap-2">

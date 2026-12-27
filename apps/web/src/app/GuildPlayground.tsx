@@ -199,7 +199,9 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   const buildMode = useMemo<BuildModeState>(() => ({ enabled: buildModeEnabled, draft: buildDraft }), [buildModeEnabled, buildDraft]);
 
   return (
-    <main className="fixed inset-0 overflow-clip">
+    // Not `fixed`: Safari 26 colors the strip above the page from a full-screen fixed box and then keeps that
+    // color, so the light sign-in screen stayed there over a darker campus. Without one it uses the body's color.
+    <main className="absolute inset-0 isolate overflow-clip">
       {/* CampusCanvas owns `position: relative`; the wrapper supplies the full-bleed box. */}
       <div className="absolute inset-0">
         <PanelErrorBoundary name="campus_canvas">

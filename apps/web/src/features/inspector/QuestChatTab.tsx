@@ -19,6 +19,7 @@ import { pendingTurnSince } from "../shared/workSummary";
 import { ComposerBar } from "./ComposerBar";
 import { draftKey } from "./composer/drafts";
 import { editResendChatMessage } from "./composer/editResendMessage";
+import type { ApprovalSurface } from "./approvals/useApprovalSurface";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
 import { BackgroundTasksBar } from "./BackgroundTasksBar";
 import { LiveTaskListBar } from "./LiveTaskListBar";
@@ -29,7 +30,7 @@ export interface QuestChatProps {
   child: SubagentSummary | null;
 }
 
-export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
+export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatProps & { surface?: ApprovalSurface }): ReactElement {
   const childId = child ? child.childId : null;
   const threadKey = childId ? childThreadKey(seat.seatId, childId) : seatThreadKey(seat.seatId);
   const { nearBottomRef, attachRef } = useScrollerNearBottom();
@@ -44,6 +45,8 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   const loadingOlder = useGuildStore((state) => state.loadingOlderByThread[threadKey] === true);
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
+  const cancelQuotaResume = useGuildStore((state) => state.cancelQuotaResume);
+  const canInterruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
   const target = useMemo(() => dispatchTargetFor(seat.seatId, child), [seat.seatId, child]);
   const approvals = useSeatApprovals(seat.seatId, childId);
   const requested = useUiStore((state) => state.focusedApprovalId);
@@ -88,6 +91,10 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
     },
     [seat.seatId, target],
   );
+  const handleCancelQuotaResume = useCallback(
+    (operationId: string) => cancelQuotaResume(seat.seatId, operationId),
+    [cancelQuotaResume, seat.seatId],
+  );
   // The lead's own thread only: undo beside a prompt the CLI can go back to, review beside its changes.
   const renderActions = useCallback(
     (entry: ChatEntry): ReactNode => {
@@ -120,6 +127,8 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
         onLoadOlder={handleLoadOlder}
         onRetryMessage={target ? handleRetryMessage : undefined}
         onEditResendMessage={target ? handleEditResendMessage : undefined}
+        quotaResume={childId ? null : (runtime?.quotaResume ?? null)}
+        onCancelQuotaResume={!childId && canInterruptTurn ? handleCancelQuotaResume : undefined}
         pendingSince={pendingSince}
       />
       <InlineApprovalsSection
@@ -128,7 +137,7 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
         focusedApprovalId={focused}
         focusedNonce={focusNonce}
         nearBottomRef={nearBottomRef}
-        surface="inspector"
+        surface={surface}
       />
     </div>
   );

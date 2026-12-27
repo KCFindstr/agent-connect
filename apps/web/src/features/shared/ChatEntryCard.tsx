@@ -1,5 +1,6 @@
 /** One chat timeline entry: messages, thinking, collapsible tool calls & diffs, inter-agent cards, command results. */
-import { AlertCircle, ArrowDownLeft, ArrowUpRight, Check, Clock, Copy, ListChecks, Pencil, RotateCcw, Terminal, Wrench } from "lucide-react";
+import type { QuotaResume } from "@acr/shared-types";
+import { AlertCircle, ArrowDownLeft, ArrowUpRight, Check, Clock, Copy, ListChecks, Pencil, RotateCcw, RotateCw, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -26,6 +27,7 @@ import { DiffBlock, DiffStatCounts, diffStats } from "./DiffBlock";
 import { useFormatters } from "./format";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { MarkdownLite } from "./MarkdownLite";
+import { QuotaResumeNotice } from "./QuotaResumeNotice";
 import { AgentChip } from "./RichChips";
 import { pathBasename } from "./richMedia";
 import { SentFiles } from "./SentFiles";
@@ -68,6 +70,9 @@ function MessageView({
   hideHeader = false,
   onRetryMessage,
   onEditResendMessage,
+  quotaResume = null,
+  onCancelQuotaResume,
+  quotaResumeNowMs,
 }: {
   entry: ChatMessageEntry;
   actions?: ReactNode;
@@ -75,6 +80,9 @@ function MessageView({
   hideHeader?: boolean;
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
+  quotaResume?: QuotaResume | null;
+  onCancelQuotaResume?: (operationId: string) => Promise<boolean> | void;
+  quotaResumeNowMs?: number;
 }): ReactElement {
   const { t } = useI18n();
   const userName = useUserName();
@@ -102,32 +110,45 @@ function MessageView({
     }, 1500);
   }, [entry.text]);
 
+  const activeQuotaResume =
+    quotaResume && entry.turnId && quotaResume.turnId === entry.turnId ? quotaResume : null;
+
   if (entry.author === "system") {
     if (entry.id.startsWith("turn-error-")) {
       return (
         <div
           role="alert"
-          className="group/msg flex max-w-[92%] items-start gap-2 self-start rounded-2xl border-2 border-rose/50 bg-rose/10 px-3 py-2 text-rose-deep shadow-xs"
+          className="group/msg flex max-w-[92%] flex-col gap-2 self-start rounded-2xl border-2 border-rose/50 bg-rose/10 px-3 py-2 text-rose-deep shadow-xs"
         >
-          <AlertCircle size={14} aria-hidden="true" className="mt-0.5 flex-none" />
-          <div className="min-w-0 flex-1 break-words">
-            <MarkdownLite text={entry.text} className="text-[12px] leading-snug" richContext={richContext} />
+          <div className="flex items-start gap-2">
+            <AlertCircle size={14} aria-hidden="true" className="mt-0.5 flex-none" />
+            <div className="min-w-0 flex-1 break-words">
+              <MarkdownLite text={entry.text} className="text-[12px] leading-snug" richContext={richContext} />
+            </div>
+            {entry.text.trim().length > 0 ? (
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                aria-label={copied ? t("chat.message.copied") : t("chat.message.copy")}
+                title={copied ? t("chat.message.copied") : t("chat.message.copy")}
+                className={cx(
+                  "flex-none cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-bold transition-opacity",
+                  copied
+                    ? "border-mint/60 bg-mint/15 text-mint-deep opacity-100"
+                    : "border-rose/40 bg-parchment-elevated/90 text-rose-deep opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100 hover:border-rose",
+                )}
+              >
+                {copied ? <Check size={11} strokeWidth={2.5} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+              </button>
+            ) : null}
           </div>
-          {entry.text.trim().length > 0 ? (
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              aria-label={copied ? t("chat.message.copied") : t("chat.message.copy")}
-              title={copied ? t("chat.message.copied") : t("chat.message.copy")}
-              className={cx(
-                "flex-none cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-bold transition-opacity",
-                copied
-                  ? "border-mint/60 bg-mint/15 text-mint-deep opacity-100"
-                  : "border-rose/40 bg-parchment-elevated/90 text-rose-deep opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100 hover:border-rose",
-              )}
-            >
-              {copied ? <Check size={11} strokeWidth={2.5} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
-            </button>
+          {activeQuotaResume ? (
+            <QuotaResumeNotice
+              quotaResume={activeQuotaResume}
+              onCancel={onCancelQuotaResume}
+              embedded
+              nowMs={quotaResumeNowMs}
+            />
           ) : null}
         </div>
       );
@@ -238,6 +259,13 @@ function MessageView({
           {t(`chat.delivery.${entry.delivery}`)}
         </span>
       ) : null}
+      {activeQuotaResume ? (
+        <QuotaResumeNotice
+          quotaResume={activeQuotaResume}
+          onCancel={onCancelQuotaResume}
+          nowMs={quotaResumeNowMs}
+        />
+      ) : null}
     </div>
   );
 }
@@ -293,14 +321,50 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
   );
 }
 
-function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; richContext?: MarkdownRichContext }): ReactElement {
+function ExchangePeer({ seatId, label }: { seatId: string; label: string }): ReactElement {
+  const { t } = useI18n();
+  const seat = useGuildStore((state) => findSeat(state.snapshot, seatId));
+  const interactive = useCanOpenRichTargets();
+  return (
+    <AgentChip
+      label={<BidiSafeText text={seat?.displayName ?? label} />}
+      modelFamily={seat ? seatVisualFamily(seat) : null}
+      interactive={interactive && seat !== null}
+      onOpen={
+        seat
+          ? (event) => {
+              void openRichTarget(
+                { kind: "agent", seatId: seat.seatId },
+                {
+                  openBeside: event.shiftKey,
+                  projectId: seat.projectId,
+                  title: seat.displayName,
+                },
+              );
+            }
+          : undefined
+      }
+      title={
+        seat
+          ? `${t("richOutput.link.openAgent", { name: seat.displayName })}\n${t("richOutput.link.shiftClickBeside")}`
+          : undefined
+      }
+    />
+  );
+}
+
+interface ExchangeViewProps {
+  entry: ChatAgentExchangeEntry;
+  copies: readonly ChatAgentExchangeEntry[];
+  richContext?: MarkdownRichContext;
+}
+
+function ExchangeView({ entry, copies, richContext }: ExchangeViewProps): ReactElement {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const outgoing = entry.direction === "to";
   const peerSeatId = outgoing ? entry.toSeatId : entry.fromSeatId;
   const userName = useUserName();
-  const peerSeat = useGuildStore((state) => (peerSeatId !== "human" ? findSeat(state.snapshot, peerSeatId) : null));
-  const interactive = useCanOpenRichTargets();
   const DirectionIcon = outgoing ? ArrowUpRight : ArrowDownLeft;
   const bodyRef = useRef<HTMLDivElement>(null);
   // Offer the toggle only when the 3-line clamp actually hides text at the current width.
@@ -321,35 +385,14 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
     if (peerSeatId === "human") {
       return <span>{t(templateKey, { name: userName })}</span>;
     }
-    const label = peerSeat?.displayName ?? entry.peerLabel;
     const [prefix = "", suffix = ""] = t(templateKey, { name: PEER_SLOT }).split(PEER_SLOT);
     return (
       <span className="inline-flex min-w-0 flex-wrap items-center gap-1">
         {prefix.trim() ? <span>{prefix.trim()}</span> : null}
-        <AgentChip
-          label={<BidiSafeText text={label} />}
-          modelFamily={peerSeat ? seatVisualFamily(peerSeat) : null}
-          interactive={interactive && peerSeat !== null}
-          onOpen={
-            peerSeat
-              ? (event) => {
-                  void openRichTarget(
-                    { kind: "agent", seatId: peerSeat.seatId },
-                    {
-                      openBeside: event.shiftKey,
-                      projectId: richContext?.projectId ?? peerSeat.projectId,
-                      title: peerSeat.displayName,
-                    },
-                  );
-                }
-              : undefined
-          }
-          title={
-            peerSeat
-              ? `${t("richOutput.link.openAgent", { name: peerSeat.displayName })}\n${t("richOutput.link.shiftClickBeside")}`
-              : undefined
-          }
-        />
+        <ExchangePeer seatId={peerSeatId} label={entry.peerLabel} />
+        {copies.map((copy) => (
+          <ExchangePeer key={copy.id} seatId={copy.toSeatId} label={copy.peerLabel} />
+        ))}
         {suffix.trim() ? <span>{suffix.trim()}</span> : null}
       </span>
     );
@@ -442,7 +485,11 @@ export function WorkGroupCard({ entries, endedAt, live, summary = null, richCont
             {status ? liveStatusText(status, t) : describeWork(counts, false, t)}
           </LiveLabel>
           {failed > 0 ? (
-            <GuildBadge size="sm" tone="rose" className="flex-none">
+            <GuildBadge
+              size="sm"
+              tone="rose"
+              className="-my-1 min-h-0 flex-none px-1.5 py-0.5 text-[10px] leading-none"
+            >
               {t("chat.work.failed", { count: failed })}
             </GuildBadge>
           ) : null}
@@ -484,8 +531,20 @@ function ScheduledWakeView({ entry }: { entry: ChatScheduledWakeEntry }): ReactE
   );
 }
 
+function QuotaResumeView(): ReactElement {
+  const { t } = useI18n();
+  return (
+    <div className="mx-auto inline-flex max-w-[92%] items-center gap-1.5 rounded-full bg-vellum px-2.5 py-0.5 text-center text-[11.5px] text-ink-soft">
+      <RotateCw size={12} strokeWidth={2.2} aria-hidden="true" className="flex-none text-ink-muted" />
+      <span>{t("chat.quotaResume")}</span>
+    </div>
+  );
+}
+
 export interface ChatEntryCardProps {
   entry: ChatEntry;
+  /** The same Whiteboard post to other agents (`exchangeCopies`). */
+  copies?: readonly ChatAgentExchangeEntry[];
   actions?: ReactNode;
   /** Project / seat the thread belongs to (live chips, workspace path links). */
   richContext?: MarkdownRichContext;
@@ -499,10 +558,16 @@ export interface ChatEntryCardProps {
   nested?: boolean;
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
+  /** Pending auto-resume after a usage-limit stop, shown only when `turnId` matches this card. */
+  quotaResume?: QuotaResume | null;
+  onCancelQuotaResume?: (operationId: string) => Promise<boolean> | void;
+  /** Deterministic clock override for tests. */
+  quotaResumeNowMs?: number;
 }
 
 export function ChatEntryCard({
   entry,
+  copies = [],
   actions,
   richContext,
   endedAt = null,
@@ -511,6 +576,9 @@ export function ChatEntryCard({
   nested = false,
   onRetryMessage,
   onEditResendMessage,
+  quotaResume = null,
+  onCancelQuotaResume,
+  quotaResumeNowMs,
 }: ChatEntryCardProps): ReactElement {
   if (richContext && "seatId" in entry && entry.seatId) {
     richContext = { ...richContext, seatId: entry.seatId };
@@ -524,6 +592,8 @@ export function ChatEntryCard({
       return <></>;
     case "scheduled_wake":
       return <ScheduledWakeView entry={entry} />;
+    case "quota_resume":
+      return <QuotaResumeView />;
     case "message":
       return (
         <MessageView
@@ -533,6 +603,9 @@ export function ChatEntryCard({
           hideHeader={hideHeader}
           onRetryMessage={onRetryMessage}
           onEditResendMessage={onEditResendMessage}
+          quotaResume={quotaResume}
+          onCancelQuotaResume={onCancelQuotaResume}
+          quotaResumeNowMs={quotaResumeNowMs}
         />
       );
     case "tool_call":
@@ -540,7 +613,7 @@ export function ChatEntryCard({
     case "diff":
       return <DiffView entry={entry} actions={actions} richContext={richContext} />;
     case "agent_exchange":
-      return <ExchangeView entry={entry} richContext={richContext} />;
+      return <ExchangeView entry={entry} copies={copies} richContext={richContext} />;
     case "plan":
       return <PlanView text={entry.text} richContext={richContext} />;
     case "command_result":

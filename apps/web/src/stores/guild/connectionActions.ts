@@ -1117,9 +1117,10 @@ export function createConnectionActions(
           maybeTriggerWorkErrand(from.seatId, `seat:${to.seatId}`, true);
         }
         if (event.preview && to && !presence.speech[event.fromSeatId]) presence.speak(event.fromSeatId, `@${to.displayName} ${event.preview}`, null);
-        if ((event.text || event.preview) && to) {
+        // The daemon sends the stored cards itself. Only older ones send the text, and no cards.
+        if (event.text && to) {
           const mode = event.mode === "ask" || event.mode === "handoff" || event.mode === "answer" ? event.mode : "notify";
-          const fullText = event.text && event.text.length > 0 ? event.text : event.preview;
+          const fullText = event.text;
           if (from) {
             applyClientEvent({
               kind: "chat_upsert",
@@ -1133,6 +1134,7 @@ export function createConnectionActions(
                 fullText,
                 undefined,
                 event.inboxId ? `xchg:${event.inboxId}:to` : undefined,
+                event.postId,
               ),
             });
           }
@@ -1149,6 +1151,7 @@ export function createConnectionActions(
               fullText,
               undefined,
               event.inboxId ? `xchg:${event.inboxId}:from` : undefined,
+              event.postId,
             ),
           });
         }

@@ -60,6 +60,13 @@ pub enum ThreadScope {
 }
 
 impl ThreadScope {
+    pub fn child_id(&self) -> Option<&str> {
+        match self {
+            Self::Lead => None,
+            Self::Child { child_id, .. } => Some(child_id),
+        }
+    }
+
     /// Deterministic storage key used for per-seat-thread unique active slot enforcement.
     pub fn storage_key(&self) -> String {
         match self {
@@ -130,6 +137,8 @@ pub enum OperationKind {
     SlashCommand,
     AgentWake,
     ScheduledWake,
+    /// Continues a turn that a usage limit stopped.
+    QuotaResume,
     ProjectTalk,
     SubagentDirectTurn,
     SubagentRelaySteer,
@@ -157,6 +166,23 @@ pub struct OperationRecord {
     pub summary: Option<String>,
     pub created_at: DateTime<Utc>,
     pub terminal_at: Option<DateTime<Utc>>,
+}
+
+/// What a lead stop request expects to find running. A field left unset is not checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpectedTurn {
+    /// Known as soon as a prompt is dispatched, before the CLI reports a turn ID.
+    pub operation_id: Option<OperationId>,
+    pub turn_id: Option<String>,
+}
+
+impl From<Option<String>> for ExpectedTurn {
+    fn from(turn_id: Option<String>) -> Self {
+        Self {
+            operation_id: None,
+            turn_id,
+        }
+    }
 }
 
 /// Risk classification driving desktop and remote approval policies (§10.2).
@@ -598,6 +624,28 @@ pub enum AuthState {
     Unknown,
 }
 
+impl AuthState {
+    /// The usage limit in force: its bucket and when it resets.
+    pub fn limit(&self) -> Option<(&str, Option<DateTime<Utc>>)> {
+        match self {
+            Self::RateLimited { bucket, reset_at } | Self::QuotaExhausted { bucket, reset_at } => {
+                Some((bucket, *reset_at))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A turn that a usage limit stopped and that continues by itself once the limit resets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaResume {
+    pub operation_id: OperationId,
+    pub turn_id: String,
+    /// `None` when the CLI gave no reset time.
+    pub resume_at: Option<DateTime<Utc>>,
+}
+
 /// Derived 4-label campus animation state (§5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -764,6 +812,8 @@ pub struct SeatRuntimeSnapshot {
     pub workspace: Option<SeatWorkspaceView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_scheduled_wake_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_resume: Option<QuotaResume>,
 }
 
 impl SeatRuntimeSnapshot {

@@ -262,6 +262,8 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
       return { ...base, kind: "status", seatId, text: entry.text };
     case "scheduled_wake":
       return { ...base, kind: "scheduled_wake", seatId, promptKey: entry.promptKey ?? null };
+    case "quota_resume":
+      return { ...base, kind: "quota_resume", seatId };
     case "agent_exchange":
       return {
         ...base,
@@ -272,6 +274,7 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
         peerLabel: entry.peerLabel,
         mode: entry.mode,
         text: entry.text,
+        postId: entry.postId,
       };
     case "diff":
       return { ...base, kind: "diff", seatId, filePath: "", unifiedDiff: entry.summary };

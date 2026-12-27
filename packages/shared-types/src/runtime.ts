@@ -53,6 +53,7 @@ export type OperationKind =
   | "slash_command"
   | "agent_wake"
   | "scheduled_wake"
+  | "quota_resume"
   | "project_talk"
   | "subagent_direct_turn"
   | "subagent_relay_steer";
@@ -276,6 +277,16 @@ export interface PruneWorktreesResult {
 
 export type WorkspacePathMode = "editor" | "reveal" | "workspace_editor" | "terminal";
 
+/** A turn the CLI's usage limit stopped. It continues by itself once the limit resets. */
+export interface QuotaResume {
+  /** What to pass to `cancel_quota_resume`. */
+  operationId: OperationId;
+  /** The stopped turn, the same as `turnId` on its chat entries. */
+  turnId: string;
+  /** Null when the CLI gave no reset time: the app then checks now and then. */
+  resumeAt: IsoTimestamp | null;
+}
+
 export interface SeatRuntimeSnapshot {
   rewind?: RewindSupport | null;
   promptOptions?: PromptOptions | null;
@@ -299,6 +310,7 @@ export interface SeatRuntimeSnapshot {
   /** Filled in when a snapshot is read. Null until the seat's first turn decides. */
   workspace?: SeatWorkspaceView | null;
   nextScheduledWakeAt?: IsoTimestamp | null;
+  quotaResume?: QuotaResume | null;
 }
 
 export type WorkspaceKind = "repository" | "worktree" | "app_folder";

@@ -5,6 +5,9 @@ export type {
   PortraitSize,
 } from "./CharacterPortraitFrame";
 
+export { CliLogo } from "./CliLogo";
+export type { CliLogoProps } from "./CliLogo";
+
 export { CornerFlourishes } from "./CornerFlourish";
 export type { CornerFlourishesProps, FlourishCorner } from "./CornerFlourish";
 

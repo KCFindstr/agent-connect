@@ -2,6 +2,7 @@ import type { BuildEditRequest, CampusSnapshot, TownObject } from "@acr/shared-t
 
 import { projectBuildEdit } from "../buildProjection";
 import { layoutImportDiff } from "../../features/build-mode/layoutDiff";
+import { layoutPlanCost } from "../../features/build-mode/roomPresets";
 import { DaemonClientError } from "../errors";
 import type { DemoCoinEconomy } from "./coins";
 import {
@@ -137,6 +138,27 @@ export function runDemoCoinTests(): { passed: number } {
     assert(!edits.some((edit) => edit.kind === "remove_object" && edit.objectId === "obj-coin-mint"), "a layout without the Mint keeps it");
     assert(edits.some((edit) => edit.kind === "place_object" && edit.object.id === "n9"), "new decor is placed");
     assert(edits.every((edit) => edit.kind === "remove_object" || edit.kind === "place_object"), "unchanged floor and walls emit nothing");
+    passed += 1;
+  }
+
+  // The total shown before an import is the total its settlement charges, with Creative copies from before in the room.
+  {
+    const economy = createDemoCoinEconomy(snapshot.objects, 0);
+    const lantern = settle(economy, snapshot, place("creative-lantern", "prop_lantern"), true).snapshot;
+    const room = settle(economy, lantern, place("creative-cafe", "prop_cafe"), true).snapshot;
+    const decor = room.objects.filter((item) => item.kind === "decor" && item.projectId === null);
+    const imports: readonly [string, TownObject[], number][] = [
+      ["a Creative copy that only turned stays free", decor.map((item) => (item.id === "creative-lantern" ? { ...item, rot: 1 } : item)), 0],
+      ["another piece under a Creative copy's ID is paid", decor.map((item) => (item.id === "creative-lantern" ? { ...item, assetId: "prop_cafe" } : item)), 1_800],
+      ["a second copy that claims to be Creative is paid", [...decor, object("claimed", "prop_lantern", { creative: true })], 900],
+    ];
+    for (const [message, wanted, coins] of imports) {
+      const edits = layoutImportDiff(room, { schemaVersion: 1, exportedAt: "2026-12-26T00:00:00Z", tiles: room.tiles, decor: wanted, walls: room.walls ?? [] });
+      const after = edits.reduce((view, edit) => projectBuildEdit(view, edit).snapshot, room);
+      const shown = layoutPlanCost(edits, room, demoCoinState(economy, room, 0).furniture, false);
+      const charged = settleDemoFurniture({ ...economy, owned: new Map(economy.owned) }, room, after, false, 0).purchase.coins;
+      assert(shown === coins && charged === coins, `${message}: shown ${shown}, charged ${charged}`);
+    }
     passed += 1;
   }
 

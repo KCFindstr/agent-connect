@@ -1,4 +1,4 @@
-import type { DerivedAnimationState, SeatRole } from "@acr/shared-types";
+import type { DerivedAnimationState, HarnessKind, SeatRole } from "@acr/shared-types";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
@@ -8,6 +8,7 @@ import { cx } from "../lib/cx";
 import { monogramOf } from "../lib/monogram";
 import { toneClass } from "../lib/tones";
 import { useImageFallback } from "../lib/useImageFallback";
+import { CliLogo } from "./CliLogo";
 import { GuildAssetIcon } from "./GuildAssetIcon";
 
 export type PortraitShape = "circle" | "hex";
@@ -28,7 +29,8 @@ export interface CharacterPortraitFrameProps {
   /** Seat display name (accessible label + fallback monogram). */
   name: string;
   seatRole?: SeatRole;
-  roleMonogram?: string | null;
+  /** Shows the logo of the CLI this agent runs on (no badge for BYOK). */
+  harness?: HarnessKind | null;
   animationState?: DerivedAnimationState | null;
   shape?: PortraitShape;
   size?: PortraitSize | number;
@@ -45,14 +47,14 @@ export interface CharacterPortraitFrameProps {
 
 /**
  * PCR portrait medallion: gold filigree ring for leads, silver-sky ring for workers,
- * live state halo, role monogram badge, and a stylized fallback if the art fails.
+ * live state halo, CLI logo badge, and a stylized fallback if the art fails.
  */
 export function CharacterPortraitFrame({
   as: Element = "div",
   family,
   name,
   seatRole = "worker",
-  roleMonogram,
+  harness,
   animationState,
   shape = "circle",
   size = "md",
@@ -81,6 +83,7 @@ export function CharacterPortraitFrame({
       role="img"
       aria-label={usage ? label + " · " + usage.label : label}
       data-state={animationState ?? undefined}
+      data-portrait-family={portraitFamily ?? undefined}
       className={cx(
         "pcr-portrait",
         `pcr-portrait--${shape}`,
@@ -123,11 +126,9 @@ export function CharacterPortraitFrame({
       {isLead && showCrown ? (
         <GuildAssetIcon name="crown" size={Math.round(px * 0.36)} className="pcr-portrait-crown" />
       ) : null}
-      {roleMonogram ? (
-        <span
-          className={cx("pcr-portrait-monogram pcr-text-outline", toneClass(isLead ? "gold" : "sky"))}
-        >
-          {roleMonogram}
+      {harness && harness !== "byok" ? (
+        <span className={cx("pcr-portrait-cli", toneClass(isLead ? "gold" : "sky"))}>
+          <CliLogo harness={harness} />
         </span>
       ) : null}
       {animationState === "awaiting_approval" ? (

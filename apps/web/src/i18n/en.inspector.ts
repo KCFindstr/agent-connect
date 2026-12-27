@@ -438,6 +438,12 @@ export const enInspector = {
   "chat.delivery.failed": "Not delivered",
   "chat.delivery.unknown": "Delivery unconfirmed",
   "chat.scheduledWake": "Check-in · {prompt}",
+  "chat.quotaResume": "Quota recovered, continuing automatically",
+  "quotaResume.waitingUntil": "Auto-continuing after reset · est. {time} (in {remaining})",
+  "quotaResume.checkingNow": "Reset time reached, waiting for quota to recover and continue",
+  "quotaResume.waitingUnknown": "Waiting for quota to recover; will continue automatically",
+  "quotaResume.cancel": "Cancel auto-continue",
+  "quotaResume.cancelling": "Cancelling…",
 
   // ── approvals ─────────────────────────────────────────────
   "approvals.title": "Approval Requests",
@@ -778,6 +784,10 @@ export const enInspector = {
   "composer.contextFill.label": "{percent}%",
   "composer.contextFill.tooltip": "Context window: {used} / {limit} tokens ({percent}%). Click to run /compact.",
   "composer.contextFill.tooltipNoCompact": "Context window: {used} / {limit} tokens ({percent}%).",
+  "composer.contextFill.confirmTitle": "Replace draft with /compact?",
+  "composer.contextFill.confirmBody": "Your current input will be replaced with /compact.",
+  "composer.contextFill.confirmAction": "Replace with /compact",
+  "composer.contextFill.confirmCancel": "Keep draft",
   "composer.stash.restore": "Restore stashed draft",
   "composer.stash.discard": "Discard stashed draft",
   "git.branch.label": "Branch",

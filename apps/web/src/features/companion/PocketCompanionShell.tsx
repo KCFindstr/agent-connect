@@ -37,7 +37,8 @@ export function PocketCompanionShell(): ReactElement {
   }, []);
   useEffect(applyPhonePageEdge, []);
   return (
-    <div className="pcr-sunlit fixed inset-0 flex flex-col bg-parchment">
+    // Not `fixed`, for the color of the strip above the page in Safari (see `GuildPlayground`).
+    <div className="pcr-sunlit absolute inset-0 isolate flex flex-col bg-parchment">
       <PocketTopBar live={live} onSessionAction={onSessionAction} />
       <main id={panelId} aria-label={t(`mobile.tab.${tab}`)} className={cx("flex min-h-0 flex-1 flex-col", fills ? "overflow-hidden" : "pcr-scroll overflow-y-auto px-3 py-3")}>
         {tab === "squad" ? <MobileSquadTab /> : null}

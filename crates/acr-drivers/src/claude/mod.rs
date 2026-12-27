@@ -16,7 +16,7 @@ mod catalog;
 pub(crate) mod transcript;
 pub mod wire;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -53,9 +53,9 @@ use crate::protocol::{
 use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
-    estimate_fenced_event_bytes, spawn_ndjson_reader, spawn_ndjson_reader_cancellable,
-    teardown_supervised_transport, AbortOnDrop, BoundedEventPublisher, EventPublisherMsg,
-    NdjsonWriterHandle, PendingRpcTable, PublisherExitGuard, TryPushBatchErr, FRAME_QUEUED,
+    ProvisionalAckBuffer, spawn_ndjson_reader, spawn_ndjson_reader_cancellable,
+    teardown_supervised_transport, AbortOnDrop, BoundedEventPublisher,
+    NdjsonWriterHandle, PendingRpcTable, TryPushBatchErr, FRAME_QUEUED,
     FRAME_WRITING,
 };
 
@@ -562,10 +562,6 @@ impl ClaudeCodeDriver {
             }
         }
         const MAX_PRE_BIND_EVENTS: usize = 256;
-        const MAX_STAGED_ACK_CONTROL: usize = 128;
-        const MAX_STAGED_ACK_DELTAS: usize = 128;
-        const MAX_STAGED_ACK_CONTROL_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
-        const MAX_STAGED_ACK_DELTA_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
 
         let (control_tx, control_rx) = mpsc::channel::<FencedDriverEvent>(128);
         let (delta_tx, display) = DriverDeltaSender::channel(512);
@@ -605,7 +601,7 @@ impl ClaudeCodeDriver {
             early_fault: None,
         }));
         let pub_queue = BoundedEventPublisher::new();
-        let pending_ack_gate = Arc::new(Mutex::new(HashMap::<String, ClaudeAckBuffer>::new()));
+        let pending_ack_gate = Arc::new(Mutex::new(None::<ClaudePendingAck>));
 
         let fault_pending = pending_controls.clone();
         let fault_bind_gate = Arc::clone(&bind_gate);
@@ -677,197 +673,62 @@ impl ClaudeCodeDriver {
         let pub_seat_mode = Arc::clone(&seat_permission_mode);
         let pub_next_ctrl_id = Arc::clone(&next_ctrl_id);
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
-            let _exit_guard = PublisherExitGuard::new(pub_queue_task.clone());
-            while let Some(msg) = pub_queue_task.recv().await {
-                match msg {
-                    EventPublisherMsg::StartupFlush(events) => {
-                        for (is_ctrl, ev) in events {
-                            if let Err(err) =
-                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
-                            {
-                                let reason = format!("claude control publisher faulted: {err}");
-                                pub_queue_task.mark_faulted();
-                                let _ = pub_reader_cancel.send(true);
-                                pub_writer.close();
-                                pub_pending.fail_all(&reason).await;
-                                let fence_snap = pub_fence.lock().await.clone();
-                                emit_fault_bounded(
-                                    &pub_control_tx,
-                                    fence_snap,
-                                    reason.clone(),
-                                    false,
-                                )
-                                .await;
-                                let _ = pub_startup_done_tx.send(true);
-                                let _ = pub_fault_tx.send(Some(reason));
-                                return;
-                            }
-                        }
-                        pub_queue_task.finish_startup();
-                        let _ = pub_startup_done_tx.send(true);
+            let prepare_live = |events: crate::transport::EventBatch| async {
+                let restore_turn = match events.last().map(|(_, event)| &event.event) {
+                    Some(DriverEvent::TurnTerminal { turn_id, .. })
+                        if pub_normalizer.lock().await.plan_turn_id.as_ref()
+                            == Some(turn_id) =>
+                    {
+                        Some(turn_id)
                     }
-                    EventPublisherMsg::LiveBatch { events, .. } => {
-                        let restore_turn = match events.last().map(|(_, event)| &event.event) {
-                            Some(DriverEvent::TurnTerminal { turn_id, .. })
-                                if pub_normalizer.lock().await.plan_turn_id.as_ref()
-                                    == Some(turn_id) =>
-                            {
-                                Some(turn_id)
-                            }
-                            _ => None,
-                        };
-                        if let Some(turn_id) = restore_turn {
-                            let _dispatch = pub_dispatch_lock.lock().await;
-                            let still_planning =
-                                pub_normalizer.lock().await.plan_turn_id.as_ref() == Some(turn_id);
-                            if still_planning {
-                                let mode = pub_seat_mode.lock().await.clone();
-                                let restored = send_claude_control(
-                                    &pub_writer,
-                                    &pub_pending,
-                                    format!(
-                                        "ctrl_{}",
-                                        pub_next_ctrl_id.fetch_add(1, Ordering::Relaxed)
-                                    ),
-                                    ClaudeControlBodyOut::SetPermissionMode { mode: mode.clone() },
-                                    false,
-                                )
-                                .await;
-                                if let Err(error) = restored {
-                                    let reason =
-                                        format!("Could not restore Claude plan mode: {error}");
-                                    pub_queue_task.mark_faulted();
-                                    let _ = pub_reader_cancel.send(true);
-                                    pub_writer.close();
-                                    pub_pending.fail_all(&reason).await;
-                                    let fence_snap = pub_fence.lock().await.clone();
-                                    emit_fault_bounded(
-                                        &pub_control_tx,
-                                        fence_snap,
-                                        reason.clone(),
-                                        false,
-                                    )
-                                    .await;
-                                    let _ = pub_fault_tx.send(Some(reason));
-                                    return;
-                                }
-                                let mut norm = pub_normalizer.lock().await;
-                                norm.expected_permission_mode = Some(mode);
-                                norm.plan_turn_id = None;
-                            }
+                    _ => None,
+                };
+                if let Some(turn_id) = restore_turn {
+                    let _dispatch = pub_dispatch_lock.lock().await;
+                    let still_planning =
+                        pub_normalizer.lock().await.plan_turn_id.as_ref() == Some(turn_id);
+                    if still_planning {
+                        let mode = pub_seat_mode.lock().await.clone();
+                        let restored = send_claude_control(
+                            &pub_writer,
+                            &pub_pending,
+                            format!(
+                                "ctrl_{}",
+                                pub_next_ctrl_id.fetch_add(1, Ordering::Relaxed)
+                            ),
+                            ClaudeControlBodyOut::SetPermissionMode { mode: mode.clone() },
+                            false,
+                        )
+                        .await;
+                        if let Err(error) = restored {
+                            return Err(format!("Could not restore Claude plan mode: {error}"));
                         }
-                        let mut to_emit = Vec::with_capacity(events.len());
-                        let stage_res: DriverResult<()> = {
-                            let mut ag = pub_ack_gate.lock().await;
-                            let mut err_out = Ok(());
-                            for (is_ctrl, ev) in events {
-                                let matched_uuid = claude_event_turn_id(&ev.event)
-                                    .filter(|tid| ag.contains_key(*tid))
-                                    .map(String::from);
-                                if let Some(uuid) = matched_uuid {
-                                    if let Some(staged) = ag.get_mut(&uuid) {
-                                        // R10 P2 #1: Charge conservative OWNED payload bytes per staged event!
-                                        let charge = estimate_fenced_event_bytes(&ev);
-                                        if is_ctrl {
-                                            if staged.control.len() >= MAX_STAGED_ACK_CONTROL
-                                                || staged.control_bytes.saturating_add(charge)
-                                                    > MAX_STAGED_ACK_CONTROL_BYTES
-                                            {
-                                                err_out = Err(DriverError::ControlBackpressure(format!(
-                                                    "claude provisional ack control buffer exceeded budget ({MAX_STAGED_ACK_CONTROL} events / {MAX_STAGED_ACK_CONTROL_BYTES} bytes)"
-                                                )));
-                                                break;
-                                            }
-                                            staged.control_bytes =
-                                                staged.control_bytes.saturating_add(charge);
-                                            staged.control.push(ev);
-                                        } else if staged.deltas.len() < MAX_STAGED_ACK_DELTAS
-                                            && staged.delta_bytes.saturating_add(charge)
-                                                <= MAX_STAGED_ACK_DELTA_BYTES
-                                        {
-                                            staged.delta_bytes =
-                                                staged.delta_bytes.saturating_add(charge);
-                                            staged.deltas.push(ev);
-                                        } else {
-                                            pub_delta_tx.mark_loss();
-                                        }
-                                        continue;
-                                    }
-                                }
-                                to_emit.push((is_ctrl, ev));
-                            }
-                            err_out
-                        };
-                        if let Err(err) = stage_res {
-                            let reason = format!("claude control publisher faulted: {err}");
-                            pub_queue_task.mark_faulted();
-                            let _ = pub_reader_cancel.send(true);
-                            pub_writer.close();
-                            pub_pending.fail_all(&reason).await;
-                            let fence_snap = pub_fence.lock().await.clone();
-                            emit_fault_bounded(&pub_control_tx, fence_snap, reason.clone(), false)
-                                .await;
-                            let _ = pub_fault_tx.send(Some(reason));
-                            return;
-                        }
-                        for (is_ctrl, ev) in to_emit {
-                            if let Err(err) =
-                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
-                            {
-                                let reason = format!("claude control publisher faulted: {err}");
-                                pub_queue_task.mark_faulted();
-                                let _ = pub_reader_cancel.send(true);
-                                pub_writer.close();
-                                pub_pending.fail_all(&reason).await;
-                                let fence_snap = pub_fence.lock().await.clone();
-                                emit_fault_bounded(
-                                    &pub_control_tx,
-                                    fence_snap,
-                                    reason.clone(),
-                                    false,
-                                )
-                                .await;
-                                let _ = pub_fault_tx.send(Some(reason));
-                                return;
-                            }
-                        }
-                    }
-                    EventPublisherMsg::TransportFault { fence, reason } => {
-                        let _ = pub_reader_cancel.send(true);
-                        pub_writer.close();
-                        pub_pending.fail_all(&reason).await;
-                        emit_fault_bounded(&pub_control_tx, fence, reason.clone(), false).await;
-                        let _ = pub_startup_done_tx.send(true);
-                        let _ = pub_fault_tx.send(Some(reason));
-                        return;
-                    }
-                    EventPublisherMsg::OrderedEvents { events, done } => {
-                        for (is_ctrl, ev) in events {
-                            if let Err(err) =
-                                emit_fenced_event(&pub_control_tx, &pub_delta_tx, is_ctrl, ev).await
-                            {
-                                let _ = done.send(false);
-                                let reason = format!("claude control publisher faulted: {err}");
-                                pub_queue_task.mark_faulted();
-                                let _ = pub_reader_cancel.send(true);
-                                pub_writer.close();
-                                pub_pending.fail_all(&reason).await;
-                                let fence_snap = pub_fence.lock().await.clone();
-                                emit_fault_bounded(
-                                    &pub_control_tx,
-                                    fence_snap,
-                                    reason.clone(),
-                                    false,
-                                )
-                                .await;
-                                let _ = pub_startup_done_tx.send(true);
-                                let _ = pub_fault_tx.send(Some(reason));
-                                return;
-                            }
-                        }
-                        let _ = done.send(true);
+                        let mut norm = pub_normalizer.lock().await;
+                        norm.expected_permission_mode = Some(mode);
+                        norm.plan_turn_id = None;
                     }
                 }
+                let mut gate = pub_ack_gate.lock().await;
+                match gate.as_mut() {
+                    Some(ack) => ack.prepare(events, &pub_delta_tx)
+                        .map_err(|err| format!("claude control publisher faulted: {err}")),
+                    None => Ok(events),
+                }
+            };
+            if let Some(fault) = pub_queue_task
+                .drain_to("claude", &pub_control_tx, &pub_delta_tx, &pub_startup_done_tx, prepare_live)
+                .await
+            {
+                let _ = pub_reader_cancel.send(true);
+                pub_writer.close();
+                pub_pending.fail_all(&fault.reason).await;
+                let fence = match fault.fence {
+                    Some(fence) => fence,
+                    None => pub_fence.lock().await.clone(),
+                };
+                emit_fault_bounded(&pub_control_tx, fence, fault.reason.clone(), false).await;
+                let _ = pub_startup_done_tx.send(true);
+                let _ = pub_fault_tx.send(Some(fault.reason));
             }
         }));
 
@@ -1252,31 +1113,41 @@ impl ClaudeCodeDriver {
             .unwrap_or(&verified_cli_version)
             .to_string();
 
-        {
-            let mut norm = normalizer.lock().await;
-            norm.pre_dispatch_verified = true;
-            norm.world_server_verified = world_server_verified;
-            norm.observed_session_id = verified_session_id.clone();
-            // If provider already gave an authoritative session_id (or resume_binding), mark
-            // initial_init_verified and emit SessionBound now; otherwise wait for real `system:init`.
-            norm.initial_init_verified = verified_session_id.is_some();
-        }
-
-        // Atomically hold `bind_gate` once: verify no early fault/overflow/closed writer, send fixed
-        // startup events into empty `control_tx` (propagating errors to verified teardown!), enqueue
-        // `StartupFlush` onto the bounded publisher task, then flip `g.bound = true`!
+        // The reader can already have verified system:init and staged SessionBound.
+        // Merge the handshake under the same lock; missing initialize fields must
+        // never undo the reader's session fence or cause a second bind.
         let startup_commands = claude_initial_commands(&init_resp, request.trust_profile);
         let reported_commands = init_resp["commands"]
             .as_array()
             .is_some_and(|entries| !entries.is_empty());
-        {
+        let (publish_binding, publish_commands, binding_conflict) = {
             let mut norm = normalizer.lock().await;
-            norm.command_entries = startup_commands.clone();
-            norm.command_catalog_reported = reported_commands;
-        }
+            norm.pre_dispatch_verified = true;
+            norm.world_server_verified = world_server_verified;
+            let conflict = matches!(
+                (&verified_session_id, &norm.observed_session_id),
+                (Some(expected), Some(actual)) if expected != actual
+            );
+            let publish = !norm.initial_init_verified;
+            if let Some(id) = &verified_session_id {
+                norm.observed_session_id.get_or_insert_with(|| id.clone());
+                norm.initial_init_verified = true;
+            }
+            let publish_commands = !norm.command_catalog_reported && reported_commands;
+            if !norm.command_catalog_reported {
+                norm.command_entries = startup_commands.clone();
+                norm.command_catalog_reported = reported_commands;
+            }
+            (publish, publish_commands, conflict)
+        };
+
         let publish_res: DriverResult<()> = {
             let mut g = bind_gate.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(reason) = g.early_fault.clone() {
+            if binding_conflict {
+                Err(DriverError::VerificationFailed(
+                    "Claude initialization returned conflicting session identities".into(),
+                ))
+            } else if let Some(reason) = g.early_fault.clone() {
                 Err(DriverError::Transport(reason))
             } else if writer.is_closed() {
                 Err(DriverError::Closed)
@@ -1286,7 +1157,7 @@ impl ClaudeCodeDriver {
                     crate::transport::MAX_RETAINED_INBOUND_BYTES
                 )))
             } else {
-                if let Some(ref sid) = verified_session_id {
+                if let Some(sid) = verified_session_id.as_ref().filter(|_| publish_binding) {
                     control_tx
                         .try_send(FencedDriverEvent {
                             fence: immutable_fence.clone(),
@@ -1302,18 +1173,21 @@ impl ClaudeCodeDriver {
                         })
                         .map_err(|_| DriverError::Closed)?;
                 }
-                if reported_commands {
-                    control_tx
-                        .try_send(FencedDriverEvent {
-                            fence: immutable_fence.clone(),
-                            thread_scope: ThreadScope::Lead,
-                            origin: EventOrigin::LiveTurn,
-                            emitted_at: Utc::now(),
-                            event: DriverEvent::CommandCatalogDiscovered {
-                                entries: startup_commands,
-                            },
-                        })
-                        .map_err(|_| DriverError::Closed)?;
+                if publish_commands {
+                    let catalog = FencedDriverEvent {
+                        fence: immutable_fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event: DriverEvent::CommandCatalogDiscovered {
+                            entries: startup_commands,
+                        },
+                    };
+                    if g.events.iter().any(|(_, ev)| matches!(ev.event, DriverEvent::SessionBound { .. })) {
+                        g.events.push((true, catalog));
+                    } else {
+                        control_tx.try_send(catalog).map_err(|_| DriverError::Closed)?;
+                    }
                 }
                 let startup_batch: Vec<(bool, FencedDriverEvent)> = std::mem::take(&mut g.events)
                     .into_iter()
@@ -2160,39 +2034,31 @@ async fn run_claude_btw_once(
     run_result.map_err(|err| (err, emitted_output))
 }
 
-/// Per-prompt-UUID provisional ACK buffer for Claude so a fast turn completing before stdin flush
-/// returns NEVER drops or reorders `TurnTerminal` ahead of `TurnAcknowledged` (R9 P1 #1).
-#[derive(Default)]
-struct ClaudeAckBuffer {
-    control: Vec<FencedDriverEvent>,
-    control_bytes: usize,
-    deltas: Vec<FencedDriverEvent>,
-    delta_bytes: usize,
+/// Only one human prompt can be in the write/ACK window under turn_dispatch_lock.
+/// Once its first output has been staged, preserve FIFO even for later frames
+/// without a turn ID (e.g. approval withdrawal or subagent completion).
+struct ClaudePendingAck {
+    turn_id: String,
+    buffer: ProvisionalAckBuffer,
 }
 
-fn claude_event_turn_id(ev: &DriverEvent) -> Option<&str> {
-    match ev {
-        DriverEvent::TurnAcknowledged { turn_id, .. }
-        | DriverEvent::TurnStarted { turn_id }
-        | DriverEvent::TurnModelReported { turn_id, .. }
-        | DriverEvent::TurnTerminal { turn_id, .. }
-        | DriverEvent::AssistantDelta { turn_id, .. }
-        | DriverEvent::AssistantSnapshot { turn_id, .. }
-        | DriverEvent::Thinking { turn_id, .. }
-        | DriverEvent::TurnActivity { turn_id, .. }
-        | DriverEvent::TaskSummary { turn_id, .. }
-        | DriverEvent::ChildPrompt { turn_id, .. }
-        | DriverEvent::ToolStarted { turn_id, .. }
-        | DriverEvent::ToolCompleted { turn_id, .. }
-        | DriverEvent::DiffUpdated { turn_id, .. }
-        | DriverEvent::FileEdited { turn_id, .. }
-        | DriverEvent::PlanUpdated { turn_id, .. }
-        | DriverEvent::TaskListUpdated { turn_id, .. }
-        | DriverEvent::CheckpointRecorded { turn_id } => Some(turn_id.as_str()),
-        DriverEvent::ApprovalRequested { payload } => payload.turn_id.as_deref(),
-        DriverEvent::UserInputRequested { payload } => payload.turn_id.as_deref(),
-        DriverEvent::UsageReported { sample } => Some(sample.harness_turn_id.as_str()),
-        _ => None,
+impl ClaudePendingAck {
+    fn prepare(
+        &mut self,
+        events: crate::transport::EventBatch,
+        display: &DriverDeltaSender,
+    ) -> DriverResult<crate::transport::EventBatch> {
+        if self.buffer.control.is_empty() && self.buffer.deltas.is_empty()
+            && !events.iter().any(|(_, ev)| {
+                ev.event.output_turn_id() == Some(self.turn_id.as_str())
+                    || ev.origin == EventOrigin::LiveTurn
+            }) {
+            return Ok(events);
+        }
+        for (control, event) in events {
+            self.buffer.stage("claude", display, control, event)?;
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -2206,7 +2072,7 @@ struct ClaudeSession {
     /// Serializes `StartTurn` admission against `InterruptTurn` so a new turn cannot race
     /// between target check and interrupt write (`P1.2`).
     turn_dispatch_lock: Arc<Mutex<()>>,
-    pending_ack_gate: Arc<Mutex<HashMap<String, ClaudeAckBuffer>>>,
+    pending_ack_gate: Arc<Mutex<Option<ClaudePendingAck>>>,
     next_ctrl_id: Arc<AtomicU64>,
     control_tx: mpsc::Sender<FencedDriverEvent>,
     delta_tx: DriverDeltaSender,
@@ -2508,11 +2374,10 @@ impl DriverSession for ClaudeSession {
                 };
                 // R9 P1 #1: Stage any fast lifecycle notifications for `msg_uuid` until
                 // `TurnAcknowledged` is emitted so `TurnTerminal` can NEVER precede ACK!
-                self.pending_ack_gate
-                    .lock()
-                    .await
-                    .entry(msg_uuid.clone())
-                    .or_default();
+                *self.pending_ack_gate.lock().await = Some(ClaudePendingAck {
+                    turn_id: msg_uuid.clone(),
+                    buffer: ProvisionalAckBuffer::default(),
+                });
 
                 if let Err(err) = self
                     .writer
@@ -2527,7 +2392,7 @@ impl DriverSession for ClaudeSession {
                     })
                     .await
                 {
-                    self.pending_ack_gate.lock().await.remove(&msg_uuid);
+                    self.pending_ack_gate.lock().await.take();
                     let mut norm = self.normalizer.lock().await;
                     norm.in_flight_human_uuids.remove(&msg_uuid);
                     norm.acknowledged_human_uuids.remove(&msg_uuid);
@@ -2542,7 +2407,7 @@ impl DriverSession for ClaudeSession {
                 }
 
                 let mut ag = self.pending_ack_gate.lock().await;
-                let staged = ag.remove(&msg_uuid).unwrap_or_default();
+                let staged = ag.take().expect("serialized start installed its ACK gate").buffer;
                 self.emit_control_or_fence(FencedDriverEvent {
                     fence: self.fence.clone(),
                     thread_scope: ThreadScope::Lead,
@@ -3328,6 +3193,27 @@ mod project_settings_tests {
     use crate::protocol::ResumeBinding;
     use acr_core::domain::{AutonomyMode, CollaborationMode};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn claude_ack_preserves_idless_controls_after_the_first_live_event() {
+        let (display, _rx) = DriverDeltaSender::channel(1);
+        let mut ack = ClaudePendingAck { turn_id: "t".into(), buffer: Default::default() };
+        let event = |origin, event| (true, FencedDriverEvent {
+            fence: SessionFence { seat_id: "s".into(), connection_id: "c".into(),
+                daemon_epoch: 1, conn_gen: 1, harness_session_id: None },
+            thread_scope: ThreadScope::Lead, origin, emitted_at: Utc::now(), event,
+        });
+        let previous = event(EventOrigin::AutonomousWake, DriverEvent::TurnStarted { turn_id: "w".into() });
+        assert_eq!(ack.prepare(vec![previous], &display).unwrap().len(), 1);
+        let live = event(EventOrigin::LiveTurn, DriverEvent::TurnStarted { turn_id: "t".into() });
+        assert!(ack.prepare(vec![live], &display).unwrap().is_empty());
+        let revoked = event(EventOrigin::AutonomousWake, DriverEvent::ApprovalResolvedExternally {
+            native_request_id: acr_core::ids::NativeRequestId::Str { value: "request".into() },
+        });
+        assert!(ack.prepare(vec![revoked], &display).unwrap().is_empty());
+        assert_eq!(ack.buffer.control.len(), 2);
+        assert!(matches!(ack.buffer.control[1].event, DriverEvent::ApprovalResolvedExternally { .. }));
+    }
 
     pub(super) fn request() -> DriverLaunchRequest {
         DriverLaunchRequest {

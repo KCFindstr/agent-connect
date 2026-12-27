@@ -431,6 +431,7 @@ impl SqliteStore {
         &self,
         principal: &Principal,
         fence: &SessionFence,
+        operation_id: &str,
         turn_id: &str,
         request_id: &str,
     ) -> CoreResult<bool> {
@@ -439,21 +440,7 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let action = if principal.is_remote() {
-            "companion:read"
-        } else {
-            "companion:write"
-        };
-        if let Principal::RemoteDevice { scopes, .. } = principal {
-            let action = if crate::policy::scopes_permit_action(scopes, "companion:write") {
-                "companion:write"
-            } else {
-                action
-            };
-            queue_access(&mut tx, principal, &fence.seat_id, action).await?;
-        } else {
-            queue_access(&mut tx, principal, &fence.seat_id, action).await?;
-        }
+        stop_access(&mut tx, principal, &fence.seat_id).await?;
         if fence.daemon_epoch != self.daemon_epoch() {
             return Ok(false);
         }
@@ -461,7 +448,7 @@ impl SqliteStore {
         // its dispatching row has acquired a persisted native turn ID.
         let updated = sqlx::query(
             "UPDATE operations SET stop_request_id = COALESCE(stop_request_id, ?)
-             WHERE seat_id = ? AND daemon_epoch = ? AND (
+             WHERE seat_id = ? AND daemon_epoch = ? AND op_id = ? AND (
                (state IN ('accepted', 'cancelling') AND connection_id = ?
                 AND conn_gen = ? AND harness_turn_id = ?)
                OR (state = 'dispatching' AND (connection_id IS NULL OR connection_id = ?)
@@ -475,6 +462,7 @@ impl SqliteStore {
         .bind(request_id)
         .bind(&fence.seat_id)
         .bind(self.daemon_epoch())
+        .bind(operation_id)
         .bind(&fence.connection_id)
         .bind(fence.conn_gen)
         .bind(turn_id)
@@ -488,14 +476,56 @@ impl SqliteStore {
         .rows_affected()
             == 1;
         if updated {
-            sqlx::query("UPDATE seat_instances SET user_paused = 1 WHERE seat_id = ?")
-                .bind(&fence.seat_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
+            pause_seat(&mut tx, &fence.seat_id).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(updated)
+    }
+
+    /// Records a user stop for a prompt whose turn does not run yet, so there is nothing to
+    /// interrupt. The dispatcher checks `stop_request` before it sends the prompt and again when the
+    /// turn starts. Returns false once the prompt is past that point.
+    pub async fn request_dispatching_stop(
+        &self,
+        principal: &Principal,
+        seat_id: &str,
+        operation_id: &str,
+        request_id: &str,
+    ) -> CoreResult<bool> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        stop_access(&mut tx, principal, seat_id).await?;
+        let updated = sqlx::query(
+            "UPDATE operations SET stop_request_id = COALESCE(stop_request_id, ?)
+             WHERE op_id = ? AND seat_id = ? AND daemon_epoch = ? AND state = 'dispatching'",
+        )
+        .bind(request_id)
+        .bind(operation_id)
+        .bind(seat_id)
+        .bind(self.daemon_epoch())
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected()
+            == 1;
+        if updated {
+            pause_seat(&mut tx, seat_id).await?;
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(updated)
+    }
+
+    /// The request ID of a user stop recorded for this operation.
+    pub async fn stop_request(&self, operation_id: &str) -> CoreResult<Option<String>> {
+        sqlx::query_scalar("SELECT stop_request_id FROM operations WHERE op_id = ?")
+            .bind(operation_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map(Option::flatten)
+            .map_err(storage)
     }
 
     /// Authorizes a user stop against an autonomous wake running on an open pinned harness session
@@ -511,21 +541,7 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let action = if principal.is_remote() {
-            "companion:read"
-        } else {
-            "companion:write"
-        };
-        if let Principal::RemoteDevice { scopes, .. } = principal {
-            let action = if crate::policy::scopes_permit_action(scopes, "companion:write") {
-                "companion:write"
-            } else {
-                action
-            };
-            queue_access(&mut tx, principal, &fence.seat_id, action).await?;
-        } else {
-            queue_access(&mut tx, principal, &fence.seat_id, action).await?;
-        }
+        stop_access(&mut tx, principal, &fence.seat_id).await?;
         if fence.daemon_epoch != self.daemon_epoch() {
             return Ok(false);
         }
@@ -546,11 +562,7 @@ impl SqliteStore {
         .await
         .map_err(storage)?;
         if open {
-            sqlx::query("UPDATE seat_instances SET user_paused = 1 WHERE seat_id = ?")
-                .bind(&fence.seat_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
+            pause_seat(&mut tx, &fence.seat_id).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(open)
@@ -585,6 +597,32 @@ pub(super) async fn priority_front(
 ) -> CoreResult<i64> {
     sqlx::query_scalar("SELECT COALESCE(MIN(queue_priority), 0) - 1 FROM operations WHERE seat_id = ? AND state = 'queued'")
         .bind(seat).fetch_one(&mut **tx).await.map_err(storage)
+}
+
+/// Stopping needs less than sending: a device that may only read a seat may still stop it.
+pub(super) async fn stop_access(
+    tx: &mut Transaction<'_, Sqlite>,
+    principal: &Principal,
+    seat: &str,
+) -> CoreResult<()> {
+    let action = match principal {
+        Principal::RemoteDevice { scopes, .. }
+            if !crate::policy::scopes_permit_action(scopes, "companion:write") =>
+        {
+            "companion:read"
+        }
+        _ => "companion:write",
+    };
+    queue_access(tx, principal, seat, action).await
+}
+
+async fn pause_seat(tx: &mut Transaction<'_, Sqlite>, seat: &str) -> CoreResult<()> {
+    sqlx::query("UPDATE seat_instances SET user_paused = 1 WHERE seat_id = ?")
+        .bind(seat)
+        .execute(&mut **tx)
+        .await
+        .map_err(storage)?;
+    super::quota_resume::drop_quota_resume_tx(tx, seat, None).await
 }
 
 async fn queue_access(

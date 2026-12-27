@@ -16,6 +16,7 @@ pub mod fake;
 pub mod health;
 pub mod home;
 mod launch_inspection;
+pub mod lifecycle;
 pub mod manifest;
 pub mod ndjson;
 pub mod peer_access;

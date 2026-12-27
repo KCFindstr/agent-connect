@@ -5,7 +5,7 @@ import type { DaemonClient, UsageTotals } from "../../services";
 import { getClient } from "../../stores/guild/support";
 import { readAllPages } from "../shared/pages";
 import type { UsageColumns, UsageGroup, UsageRange, UsageSlice } from "./usageMath";
-import { csvText, emptyColumns, rangeStart, shareOut } from "./usageMath";
+import { cacheHitRatioOf, csvText, emptyColumns, rangeStart, shareOut, totalUsageTokens } from "./usageMath";
 
 const HALF_HOUR = 1_800_000;
 const HALF_DAY = 12 * 3_600_000;
@@ -65,7 +65,7 @@ export function reportOf(rows: readonly UsageRow[], range: UsageRange, now: numb
     const middle = row.bucketStart === null ? Number.NaN : Date.parse(row.bucketStart) + (range === "day" ? HALF_HOUR : HALF_DAY);
     const column = chart.columns.find(({ start, end }) => middle >= start && middle < end);
     if (!column) continue;
-    column.tokens += row.input + row.output;
+    column.tokens += totalUsageTokens(row);
     column.turns += row.turns;
     if (row.costUsd !== null) column.costUsd = (column.costUsd ?? 0) + row.costUsd;
   }
@@ -103,14 +103,13 @@ export function slicesOf(rows: readonly UsageRow[], group: UsageGroup): UsageSli
     [...groups.entries()].map(([key, own]): UsageSlice => {
       const totals = emptyTotals();
       for (const row of own) addRow(totals, row);
-      const prompt = totals.input + totals.cacheRead;
       return {
         key,
         totals,
         seatId: group === "seat" || group === "child" ? own[0]?.keys.seat ?? null : null,
         models: [...new Set(own.map(({ keys }) => keys.model ?? "").filter(Boolean))],
         share: 0,
-        cacheHitRatio: prompt > 0 ? totals.cacheRead / prompt : null,
+        cacheHitRatio: cacheHitRatioOf(totals),
         costUsd: rowsCost(own),
       };
     }),

@@ -676,10 +676,11 @@
     filter: drop-shadow(0 1px 0 rgb(74 53 40 / 0.35));
   }
 
-  /* Icon-only gold buttons (Pocket pod-header Projects folder, Whiteboard send): crisp chestnut
+  /* Icon-only gold buttons (Pocket pod-header Projects folder, Whiteboard send) and a lead's CLI logo: crisp chestnut
    * glyph on the gold jewel (6.8:1 on #f5a623) instead of washed-out white. Modern / Cyberpunk keep
    * their own `.pcr-tone-gold` ink via higher-specificity theme scopes. */
-  .pcr-btn--icon.pcr-tone-gold {
+  .pcr-btn--icon.pcr-tone-gold,
+  .pcr-portrait-cli.pcr-tone-gold {
     --tone-on: #3d281a;
     --tone-outline: rgb(255 240 200 / 0.55);
   }

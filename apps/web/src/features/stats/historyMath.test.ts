@@ -14,6 +14,7 @@ import { dailyColumns } from "./ProviderUsageSection";
 import { forecastQuota, formatQuotaPercent, harnessOfProvider, mergeQuotaWindows, pointRuns, quotaLeft, quotaPoints, windowLabel, windowLength, windowName } from "./quotaMath";
 import { outcomeOf, statesOf, summarizeTurns } from "./turnMath";
 import { groupKeysFor, reportOf, slicesOf, usageRowsCsv } from "./usageQuery";
+import { UsageSampleTable, UsageSliceTable } from "./UsageTables";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`historyMath: ${message}`);
@@ -48,8 +49,49 @@ export async function runHistoryMathTests(): Promise<{ passed: number }> {
   assert(children.map(({ key }) => key).join() === "s2|k1,s1|k1" && Math.abs(children.reduce((sum, { share }) => sum + share, 0) - 1) < 1e-9, "the lead's own turns stay out");
   const seats = slicesOf([row({ keys: { seat: "s1", model: "m1" } }), row({ keys: { seat: "s1", model: "m2" } })], "seat");
   assert(seats.length === 1 && seats[0]?.totals.turns === 2 && seats[0].models.join() === "m1,m2", "one line per agent");
-  const csv = usageRowsCsv([row({ keys: { seat: "s9", model: "=x" }, bucketStart: new Date(2026, 11, 3).toISOString() })], [], new Map());
-  assert(csv.includes("2026-12-03,s9,,,'=x,,1,100,50,0,0,,1\r\n"), "export names the local day and stays text");
+  const csv = usageRowsCsv([row({ keys: { seat: "s9", model: "=x" }, bucketStart: new Date(2026, 11, 3).toISOString(), input: 2246, output: 1_112_251, cacheRead: 196_973_754, cacheWrite: 7_782_347, costUsd: 48.25, unpricedTurns: 0 })], [], new Map());
+  assert(csv.includes("2026-12-03,s9,,,'=x,,1,2246,1112251,196973754,7782347,48.25,0\r\n"), "export names the local day, stays text, and preserves raw disjoint columns");
+
+  // Query aggregation & table rendering include cached tokens in total input, chart, share, and hit denominator
+  {
+    const claudeRow = row({
+      keys: { seat: "seat-claude-lead", model: "claude-opus-4-6" },
+      bucketStart: new Date(2026, 11, 3).toISOString(),
+      turns: 78,
+      input: 2246,
+      output: 1_112_251,
+      cacheRead: 196_973_754,
+      cacheWrite: 7_782_347,
+      costUsd: 48.25,
+      unpricedTurns: 0,
+    });
+    const peerRow = row({
+      keys: { seat: "seat-gpt-lead", model: "gpt-5.4" },
+      bucketStart: new Date(2026, 11, 3).toISOString(),
+      turns: 90,
+      input: 185_000_000,
+      output: 1_450_000,
+      cacheRead: 310_000_000,
+      cacheWrite: 0,
+    });
+    const rep = reportOf([claudeRow], "week", now, true);
+    assert(rep.chart.columns[6]?.tokens === 205_870_598 && rep.totals.input === 2246 && rep.costUsd === 48.25, "reportOf puts total tokens on columns while keeping raw totals.input and cost");
+    const split = slicesOf([claudeRow, peerRow], "seat");
+    const claudeSlice = split.find(({ key }) => key === "seat-claude-lead");
+    assert(claudeSlice !== undefined && Math.round(claudeSlice.share * 100) === 29 && Math.round((claudeSlice.cacheHitRatio ?? 0) * 100) === 96, "Claude slice has 29% share and 96% cache hit");
+    const sliceHtml = renderToStaticMarkup(createElement(UsageSliceTable, { slices: split, group: "seat", seatsById: new Map(), projects: [] }));
+    assert(sliceHtml.includes("204.8M") && sliceHtml.includes("96%") && sliceHtml.includes("29%"), "UsageSliceTable renders total input, hit ratio, and share");
+    const sampleHtml = renderToStaticMarkup(createElement(UsageSampleTable, {
+      samples: [{
+        id: "s-claude", seatId: "seat-claude-lead", harness: "claude_code", modelSlug: "claude-opus-4-6",
+        harnessTurnId: "t-1", childId: null, inputTokens: 2246, outputTokens: 1_112_251,
+        cacheReadTokens: 196_973_754, cacheWriteTokens: 7_782_347, estimatedCostUsd: 48.25,
+        isCumulative: false, observedAt: new Date(2026, 11, 3, 12).toISOString(),
+      }],
+      seatsById: new Map(),
+    }));
+    assert(sampleHtml.includes("204.8M") && sampleHtml.includes("197M") && sampleHtml.includes("7.8M"), "UsageSampleTable renders unified total input beside raw cache read and write");
+  }
   passed += 1;
 
   // Pages

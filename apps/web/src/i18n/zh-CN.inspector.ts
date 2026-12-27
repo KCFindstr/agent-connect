@@ -440,6 +440,12 @@ export const zhCNInspector = {
   "chat.delivery.failed": "未送达",
   "chat.delivery.unknown": "送达状态未知",
   "chat.scheduledWake": "定时巡检 · {prompt}",
+  "chat.quotaResume": "额度已恢复，自动继续",
+  "quotaResume.waitingUntil": "额度重置后自动继续 · 预计 {time}（{remaining}后）",
+  "quotaResume.checkingNow": "预计恢复时间已到，正在等待额度恢复后自动继续",
+  "quotaResume.waitingUnknown": "正在等待额度恢复，恢复后将自动继续",
+  "quotaResume.cancel": "取消自动继续",
+  "quotaResume.cancelling": "取消中…",
 
   // ── approvals ─────────────────────────────────────────────
   "approvals.title": "审批请求",
@@ -780,6 +786,10 @@ export const zhCNInspector = {
   "composer.contextFill.label": "{percent}%",
   "composer.contextFill.tooltip": "上下文占用：{used} / {limit} Token（{percent}%）。点击输入 /compact 压缩上下文。",
   "composer.contextFill.tooltipNoCompact": "上下文占用：{used} / {limit} Token（{percent}%）。",
+  "composer.contextFill.confirmTitle": "替换为 /compact？",
+  "composer.contextFill.confirmBody": "输入框中已有内容，继续将替换为 /compact。",
+  "composer.contextFill.confirmAction": "替换为 /compact",
+  "composer.contextFill.confirmCancel": "保留内容",
   "composer.stash.restore": "恢复暂存草稿",
   "composer.stash.discard": "丢弃暂存草稿",
   "git.branch.label": "分支",

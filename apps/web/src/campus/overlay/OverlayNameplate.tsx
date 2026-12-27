@@ -9,7 +9,7 @@ import {
   overlayStateKey,
 } from "../../features/shared/AgentHoverCard";
 import { useI18n } from "../../i18n";
-import { GuildAssetIcon, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
+import { CliLogo, GuildAssetIcon, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
 import type { NameplateOverlayItem } from "../types";
 
 export interface OverlayNameplateProps {
@@ -139,9 +139,7 @@ export function OverlayNameplate({ item, onSelectSeat, onSeatContextMenu, onHove
         {item.isLead ? (
           <GuildAssetIcon name="crown" size={13} />
         ) : (
-          <span className="grid size-[15px] flex-none place-items-center rounded-full bg-oak text-[9px] leading-none text-parchment-elevated">
-            {item.roleMonogram}
-          </span>
+          <CliLogo harness={item.harness} className="size-[13px] flex-none text-ink" />
         )}
         <span className="max-w-[9rem] truncate leading-[1.35]">{item.displayName}</span>
         <span aria-hidden="true" className={cx("size-2 flex-none rounded-full ring-1 ring-ink/30", AGENT_STATE_DOT[item.stateTone])} />
@@ -174,7 +172,7 @@ export function OverlayNameplate({ item, onSelectSeat, onSeatContextMenu, onHove
       <AgentHoverCardContent
         displayName={item.displayName}
         isLead={item.isLead}
-        roleMonogram={item.roleMonogram}
+        harness={item.harness}
         podShapeGlyph={item.podShapeGlyph}
         podAccentColor={item.podAccentColor}
         stateTone={item.stateTone}

@@ -420,7 +420,8 @@ export function planRoomPreset(
 /**
  * Coins a planned layout batch costs, as the daemon charges it: removed copies become spares,
  * spares are used first, net added priced floor tiles and wall segments use spares first then pay
- * per copy, and the rest is one total. Creative Mode places everything free.
+ * per copy, and the rest is one total. Creative Mode places everything free, and a Creative copy the
+ * batch moves stays free.
  */
 export function layoutPlanCost(
   edits: readonly BuildEditRequest[],
@@ -476,6 +477,9 @@ export function layoutPlanCost(
     if (edit.kind !== "place_object") return;
     const price = furniturePrice(edit.object.assetId);
     if (price <= 0) return;
+    // A Creative copy put back under its own ID stays Creative, so it is free after Creative Mode is off too.
+    const was = byId.get(edit.object.id);
+    if (was?.assetId === edit.object.assetId && was.metadata.creative === true) return;
     const left = spares.get(edit.object.assetId) ?? 0;
     if (left > 0) spares.set(edit.object.assetId, left - 1);
     else total += price;

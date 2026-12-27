@@ -4,7 +4,7 @@
  */
 import type { ProjectId } from "@acr/shared-types";
 import { PauseCircle, Play } from "lucide-react";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { useCallback, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
@@ -22,7 +22,7 @@ import { CollaborationModeSwitcher } from "./CollaborationModeSwitcher";
 import { IntegratorQueueCard } from "./IntegratorQueueCard";
 import { PodIdentityHeader } from "./PodIdentityHeader";
 
-export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactElement {
+export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; header?: ReactNode }): ReactElement {
   const { t } = useI18n();
   const pod = usePod(projectId);
   const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, projectId));
@@ -39,6 +39,8 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
   const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
+  const cancelQuotaResume = useGuildStore((state) => state.cancelQuotaResume);
+  const canInterruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
   const target = useMemo(() => (pod ? { kind: "project_talk" as const, projectId: pod.id } : null), [pod]);
   const richContext = useMemo(() => ({ projectId }), [projectId]);
   const handleLoadOlder = useCallback(() => {
@@ -69,11 +71,20 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
     [coordinator?.seatId, target],
   );
 
+  const handleCancelQuotaResume = useCallback(
+    (operationId: string) => {
+      if (!coordinator) return Promise.resolve(false);
+      return cancelQuotaResume(coordinator.seatId, operationId);
+    },
+    [cancelQuotaResume, coordinator],
+  );
+
   if (!pod || !target) return <p className="p-4 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;
   const coordinatorPaused = coordinator ? (coordinator.userPaused || coordinator.userAsleep === true) : false;
 
   return (
     <WorkbenchPaneLayout
+      header={header}
       defaultScroll="bottom"
       footer={
         <div className="flex w-full min-w-0 flex-col gap-1.5">
@@ -114,6 +125,8 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
           onLoadOlder={handleLoadOlder}
           onRetryMessage={handleRetryMessage}
           onEditResendMessage={handleEditResendMessage}
+          quotaResume={coordinatorRuntime?.quotaResume ?? null}
+          onCancelQuotaResume={coordinator && canInterruptTurn ? handleCancelQuotaResume : undefined}
           pendingSince={pendingSince}
         />
       </section>

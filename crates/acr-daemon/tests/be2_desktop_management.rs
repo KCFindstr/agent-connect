@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,9 +14,14 @@ use acr_core::management::{
     UpdateSeatRequest, WorkspaceTrustEntryKind, MAX_ACTIVE_AGENTS_PER_PROJECT,
 };
 use acr_core::policy::{OperationAdmissionRequest, Principal};
-use acr_core::runtime::OperationState;
+use acr_core::runtime::{ExpectedTurn, OperationState, SessionFence, ThreadScope};
 use acr_daemon::{DaemonConfig, DaemonHandle};
 use acr_drivers::fake::{FakeDriver, FaultProfile};
+use acr_drivers::{
+    AgentDriver, DriverError, DriverEventChannels, DriverLaunchRequest, DriverManifest,
+    DriverRequest, DriverSession, ProcessTreeTerminationProof, VerifiedLaunchPlan,
+};
+use tokio::sync::Semaphore;
 
 const PROJECT: &str = "proj-starter-guild";
 const SEAT: &str = "seat-claude-lead";
@@ -1379,7 +1385,6 @@ async fn creating_pods_seats_and_presets_applies_omitted_modes_and_keeps_retries
 #[tokio::test]
 async fn stop_holds_two_prompts_and_the_next_prompt_runs_first() {
     use acr_core::policy::PromptHold;
-    use acr_core::runtime::ThreadScope;
 
     let daemon = boot().await;
     let driver = FakeDriver::new(HarnessKind::ClaudeCode)
@@ -1426,6 +1431,158 @@ async fn stop_holds_two_prompts_and_the_next_prompt_runs_first() {
             .collect::<Vec<_>>(),
         [&first, &second]
     );
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+/// Holds each launch and each prompt at a gate until the test opens it.
+struct GatedDriver {
+    inner: FakeDriver,
+    gates: Arc<Gates>,
+}
+
+struct Gates {
+    launch: Semaphore,
+    send: Semaphore,
+    /// One permit for each launch or prompt that arrived at its gate.
+    arrived: Semaphore,
+    sent: AtomicUsize,
+}
+
+impl Gates {
+    async fn pass(&self, gate: &Semaphore) {
+        self.arrived.add_permits(1);
+        gate.acquire().await.unwrap().forget();
+    }
+
+    async fn arrival(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.arrived.acquire())
+            .await
+            .expect("nothing arrived at a gate")
+            .unwrap()
+            .forget();
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentDriver for GatedDriver {
+    fn manifest(&self) -> &DriverManifest {
+        self.inner.manifest()
+    }
+    async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
+        self.inner.probe_health().await
+    }
+    async fn prepare_launch(
+        &self,
+        request: DriverLaunchRequest,
+    ) -> Result<VerifiedLaunchPlan, DriverError> {
+        self.inner.prepare_launch(request).await
+    }
+    async fn spawn_session(
+        &self,
+        plan: VerifiedLaunchPlan,
+    ) -> Result<(Box<dyn DriverSession>, DriverEventChannels), DriverError> {
+        self.gates.pass(&self.gates.launch).await;
+        let (inner, channels) = self.inner.spawn_session(plan).await?;
+        let gates = Arc::clone(&self.gates);
+        Ok((Box::new(GatedSession { inner, gates }), channels))
+    }
+}
+
+struct GatedSession {
+    inner: Box<dyn DriverSession>,
+    gates: Arc<Gates>,
+}
+
+#[async_trait::async_trait]
+impl DriverSession for GatedSession {
+    fn fence(&self) -> &SessionFence {
+        self.inner.fence()
+    }
+    async fn send_fenced(
+        &self,
+        expected: &SessionFence,
+        request: DriverRequest,
+    ) -> Result<(), DriverError> {
+        if matches!(request, DriverRequest::StartTurn { .. }) {
+            self.gates.sent.fetch_add(1, Ordering::SeqCst);
+            self.gates.pass(&self.gates.send).await;
+        }
+        self.inner.send_fenced(expected, request).await
+    }
+    async fn kill_process_tree(&self) -> Result<ProcessTreeTerminationProof, DriverError> {
+        self.inner.kill_process_tree().await
+    }
+}
+
+#[tokio::test]
+async fn a_stop_before_the_turn_starts_ends_only_that_prompt() {
+    use acr_core::sqlite::chat::{ChatContent, ChatUserDelivery};
+
+    let daemon = boot().await;
+    let gates = Arc::new(Gates {
+        launch: Semaphore::new(0),
+        send: Semaphore::new(0),
+        arrived: Semaphore::new(0),
+        sent: AtomicUsize::new(0),
+    });
+    let driver = GatedDriver {
+        inner: FakeDriver::new(HarnessKind::ClaudeCode)
+            .with_fault_profile(FaultProfile::EmitConcurrentApprovals),
+        gates: Arc::clone(&gates),
+    };
+    daemon
+        .runtime()
+        .register_driver(Arc::new(driver))
+        .await
+        .unwrap();
+    daemon.start_dispatch_worker().await;
+    let stop = |operation_id: &str| {
+        let expected = ExpectedTurn {
+            operation_id: Some(operation_id.to_owned()),
+            turn_id: None,
+        };
+        let daemon = &daemon;
+        async move {
+            daemon
+                .interrupt_turn(&LOCAL, &SEAT.into(), ThreadScope::Lead, expected, None)
+                .await
+                .unwrap()
+        }
+    };
+
+    // The CLI is still starting: the prompt is never sent.
+    let starting = prompt(&daemon, "stopped-while-starting").await;
+    gates.arrival().await;
+    assert!(stop(&starting).await);
+    gates.launch.add_permits(1);
+    wait_for_operation(&daemon, &starting, OperationState::Interrupted).await;
+    assert_eq!(gates.sent.load(Ordering::SeqCst), 0);
+    let entry = daemon.store().chat_user_entry(&starting).await.unwrap();
+    assert!(matches!(
+        entry.unwrap().content,
+        ChatContent::User {
+            delivery: Some(ChatUserDelivery::Canceled),
+            ..
+        }
+    ));
+
+    // The prompt is on its way to the CLI: its turn is interrupted as soon as it exists.
+    let sending = prompt(&daemon, "stopped-while-sending").await;
+    gates.arrival().await;
+    gates.launch.add_permits(1);
+    gates.arrival().await;
+    assert!(stop(&sending).await);
+    gates.send.add_permits(1);
+    wait_for_operation(&daemon, &sending, OperationState::Interrupted).await;
+    assert_eq!(gates.sent.load(Ordering::SeqCst), 1);
+
+    // Neither stop reaches the next prompt.
+    gates.launch.add_permits(1);
+    gates.send.add_permits(1);
+    let next = prompt(&daemon, "next").await;
+    wait_for_operation(&daemon, &next, OperationState::Accepted).await;
+    assert_eq!(gates.sent.load(Ordering::SeqCst), 2);
+    assert_eq!(daemon.store().stop_request(&next).await.unwrap(), None);
     daemon.graceful_shutdown().await.unwrap();
 }
 
