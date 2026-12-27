@@ -279,12 +279,14 @@ export type WorkspacePathMode = "editor" | "reveal" | "workspace_editor" | "term
 
 /** A turn the CLI's usage limit stopped. It continues by itself once the limit resets. */
 export interface QuotaResume {
-  /** What to pass to `cancel_quota_resume`. */
+  /** What to pass to `set_quota_resume`. */
   operationId: OperationId;
   /** The stopped turn, the same as `turnId` on its chat entries. */
   turnId: string;
   /** Null when the CLI gave no reset time: the app then checks now and then. */
   resumeAt: IsoTimestamp | null;
+  /** False after the user turned it off. It can be turned on again until another turn starts. */
+  enabled: boolean;
 }
 
 export interface SeatRuntimeSnapshot {

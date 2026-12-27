@@ -1545,14 +1545,15 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         }
         return { interrupted: running !== null };
       }),
-    cancelQuotaResume: (seatId, operationId) =>
+    setQuotaResume: (seatId, operationId, enabled) =>
       respond(() => {
-        const cancelled = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.quotaResume?.operationId === operationId;
-        if (cancelled) {
-          world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, quotaResume: null }));
+        const quotaResume = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.quotaResume;
+        const updated = quotaResume?.operationId === operationId;
+        if (updated) {
+          world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, quotaResume: { ...quotaResume, enabled } }));
           scheduler.emitSnapshot();
         }
-        return { cancelled };
+        return { updated };
       }),
     startBtwQuestion: (seatId, prompt) =>
       respond(() => {

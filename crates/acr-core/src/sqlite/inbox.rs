@@ -40,7 +40,8 @@ macro_rules! wake_eligible_seat_sql {
          AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM operations pending_wake WHERE pending_wake.project_id = p.id
            AND pending_wake.kind IN ('agent_wake', 'scheduled_wake') AND pending_wake.state = 'dispatching')
-         AND NOT EXISTS (SELECT 1 FROM quota_resumes q WHERE q.seat_id = s.seat_id AND q.continued_by IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM quota_resumes q WHERE q.seat_id = s.seat_id AND q.continued_by IS NULL
+           AND q.paused = 0)
          AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.seat_id = s.seat_id
            AND (o.state IN ('queued', 'dispatching', 'accepted', 'cancelling')
              OR (o.state = 'indeterminate' AND o.process_ended = 0)))"

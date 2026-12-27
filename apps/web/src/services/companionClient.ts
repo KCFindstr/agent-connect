@@ -103,8 +103,8 @@ import {
   isTreatRecord,
   isTreatRecordList,
   isGuildSettings,
-  isCancelQuotaResumeResponse,
   isInterruptResponse,
+  isSetQuotaResumeResponse,
   isQuotaHistoryPage,
   isRecord,
   isRemoveWorktreeOutcome,
@@ -1210,11 +1210,11 @@ export function createCompanionClient(): DaemonClient {
         },
         isInterruptResponse,
       ),
-    cancelQuotaResume: (seatId, operationId) =>
+    setQuotaResume: (seatId, operationId, enabled) =>
       send(
-        "POST /api/v1/seats/:seatId/quota-resume/cancel",
-        { params: { seatId }, body: { operationId } },
-        isCancelQuotaResumeResponse,
+        "POST /api/v1/seats/:seatId/quota-resume",
+        { params: { seatId }, body: { operationId, enabled } },
+        isSetQuotaResumeResponse,
       ),
     startBtwQuestion: (seatId, prompt) =>
       send(

@@ -377,23 +377,24 @@ impl DaemonHandle {
         Ok(outcome)
     }
 
-    /// Stops the automatic continuation of a turn that a usage limit ended. Returns false when it
-    /// was no longer waiting.
-    pub async fn cancel_quota_resume(
+    /// Turns the automatic continuation of a turn that a usage limit ended off or on again.
+    /// Returns false when it was no longer waiting.
+    pub async fn set_quota_resume(
         &self,
         principal: &Principal,
         seat_id: &str,
         operation_id: &str,
+        enabled: bool,
     ) -> CoreResult<bool> {
-        let cancelled = self
+        let updated = self
             .store()
-            .cancel_quota_resume(principal, seat_id, operation_id)
+            .set_quota_resume(principal, seat_id, operation_id, enabled)
             .await?;
-        if cancelled {
+        if updated {
             self.runtime().refresh_prompt_queue(seat_id).await;
             self.runtime().notify_dispatch();
         }
-        Ok(cancelled)
+        Ok(updated)
     }
 
     pub async fn cancel_queued_prompt(

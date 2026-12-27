@@ -10,7 +10,7 @@ import type {
   CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
-  GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, CancelQuotaResumeResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
+  GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, SetQuotaResumeResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy,
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
   WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
@@ -200,8 +200,8 @@ export const isCommandInvokeResponse: Guard<CommandInvokeResponse> = (v): v is C
 export const isInterruptResponse: Guard<InterruptTurnResponse> = (v): v is InterruptTurnResponse =>
   isRecord(v) && isBool(v.interrupted);
 
-export const isCancelQuotaResumeResponse: Guard<CancelQuotaResumeResponse> = (v): v is CancelQuotaResumeResponse =>
-  isRecord(v) && isBool(v.cancelled);
+export const isSetQuotaResumeResponse: Guard<SetQuotaResumeResponse> = (v): v is SetQuotaResumeResponse =>
+  isRecord(v) && isBool(v.updated);
 
 export const isApprovalModeOutcome: Guard<ApprovalModeOutcome> = (v): v is ApprovalModeOutcome =>
   isRecord(v) && (v.appliesFrom === "now" || v.appliesFrom === "next_turn" || v.appliesFrom === "turn_interrupted");

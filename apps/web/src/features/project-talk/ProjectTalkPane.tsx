@@ -39,7 +39,7 @@ export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; h
   const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
-  const cancelQuotaResume = useGuildStore((state) => state.cancelQuotaResume);
+  const setQuotaResume = useGuildStore((state) => state.setQuotaResume);
   const canInterruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
   const target = useMemo(() => (pod ? { kind: "project_talk" as const, projectId: pod.id } : null), [pod]);
   const richContext = useMemo(() => ({ projectId }), [projectId]);
@@ -71,12 +71,11 @@ export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; h
     [coordinator?.seatId, target],
   );
 
-  const handleCancelQuotaResume = useCallback(
-    (operationId: string) => {
-      if (!coordinator) return Promise.resolve(false);
-      return cancelQuotaResume(coordinator.seatId, operationId);
+  const handleSetQuotaResume = useCallback(
+    async (operationId: string, enabled: boolean) => {
+      if (coordinator) await setQuotaResume(coordinator.seatId, operationId, enabled);
     },
-    [cancelQuotaResume, coordinator],
+    [setQuotaResume, coordinator],
   );
 
   if (!pod || !target) return <p className="p-4 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;
@@ -126,7 +125,7 @@ export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; h
           onRetryMessage={handleRetryMessage}
           onEditResendMessage={handleEditResendMessage}
           quotaResume={coordinatorRuntime?.quotaResume ?? null}
-          onCancelQuotaResume={coordinator && canInterruptTurn ? handleCancelQuotaResume : undefined}
+          onSetQuotaResume={coordinator && canInterruptTurn ? handleSetQuotaResume : undefined}
           pendingSince={pendingSince}
         />
       </section>

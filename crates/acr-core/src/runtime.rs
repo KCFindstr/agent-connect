@@ -644,6 +644,8 @@ pub struct QuotaResume {
     pub turn_id: String,
     /// `None` when the CLI gave no reset time.
     pub resume_at: Option<DateTime<Utc>>,
+    /// False after the user turned it off. It can be turned on again until another turn starts.
+    pub enabled: bool,
 }
 
 /// Derived 4-label campus animation state (§5.1).

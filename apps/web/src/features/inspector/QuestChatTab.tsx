@@ -45,7 +45,7 @@ export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatPr
   const loadingOlder = useGuildStore((state) => state.loadingOlderByThread[threadKey] === true);
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
-  const cancelQuotaResume = useGuildStore((state) => state.cancelQuotaResume);
+  const setQuotaResume = useGuildStore((state) => state.setQuotaResume);
   const canInterruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
   const target = useMemo(() => dispatchTargetFor(seat.seatId, child), [seat.seatId, child]);
   const approvals = useSeatApprovals(seat.seatId, childId);
@@ -91,9 +91,9 @@ export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatPr
     },
     [seat.seatId, target],
   );
-  const handleCancelQuotaResume = useCallback(
-    (operationId: string) => cancelQuotaResume(seat.seatId, operationId),
-    [cancelQuotaResume, seat.seatId],
+  const handleSetQuotaResume = useCallback(
+    (operationId: string, enabled: boolean) => setQuotaResume(seat.seatId, operationId, enabled),
+    [setQuotaResume, seat.seatId],
   );
   // The lead's own thread only: undo beside a prompt the CLI can go back to, review beside its changes.
   const renderActions = useCallback(
@@ -128,7 +128,7 @@ export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatPr
         onRetryMessage={target ? handleRetryMessage : undefined}
         onEditResendMessage={target ? handleEditResendMessage : undefined}
         quotaResume={childId ? null : (runtime?.quotaResume ?? null)}
-        onCancelQuotaResume={!childId && canInterruptTurn ? handleCancelQuotaResume : undefined}
+        onSetQuotaResume={!childId && canInterruptTurn ? handleSetQuotaResume : undefined}
         pendingSince={pendingSince}
       />
       <InlineApprovalsSection

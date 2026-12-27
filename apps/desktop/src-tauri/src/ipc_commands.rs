@@ -620,16 +620,17 @@ pub async fn interrupt_turn(
 }
 
 #[tauri::command]
-pub async fn cancel_quota_resume(
+pub async fn set_quota_resume(
     daemon: State<'_, DaemonHandle>,
     seat_id: SeatId,
     operation_id: OperationId,
+    enabled: bool,
 ) -> Result<serde_json::Value, CoreRejection> {
-    let cancelled = daemon
-        .cancel_quota_resume(&Principal::Desktop, &seat_id, &operation_id)
+    let updated = daemon
+        .set_quota_resume(&Principal::Desktop, &seat_id, &operation_id, enabled)
         .await
         .map_err(|e| e.to_wire_rejection())?;
-    Ok(serde_json::json!({ "cancelled": cancelled }))
+    Ok(serde_json::json!({ "updated": updated }))
 }
 
 #[tauri::command]

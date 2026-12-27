@@ -625,7 +625,7 @@ async fn pause_seat(tx: &mut Transaction<'_, Sqlite>, seat: &str) -> CoreResult<
     super::quota_resume::drop_quota_resume_tx(tx, seat, None).await
 }
 
-async fn queue_access(
+pub(super) async fn queue_access(
     tx: &mut Transaction<'_, Sqlite>,
     principal: &Principal,
     seat: &str,

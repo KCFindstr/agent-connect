@@ -287,9 +287,9 @@ export interface CreatePairingChallengeResponse {
 }
 
 /** Live turn interruption payload & response shared by Tauri IPC and Companion HTTP (FE-P0-07). */
-/** `cancelled` is false when that turn was no longer waiting to continue. */
-export interface CancelQuotaResumeResponse {
-  cancelled: boolean;
+/** `updated` is false when that turn was no longer waiting to continue. */
+export interface SetQuotaResumeResponse {
+  updated: boolean;
 }
 
 export interface InterruptTurnPayload {
@@ -631,7 +631,7 @@ export interface TauriIpcContract {
   set_seat_autonomy_mode: { args: { seatId: SeatId; autonomyMode: AutonomyMode; expectedDaemonEpoch: DaemonEpoch }; result: void };
   list_queued_prompts: { args: { seatId: SeatId }; result: QueuedPrompt[] };
   update_queued_prompt: { args: { request: UpdateQueuedPrompt; expectedDaemonEpoch: DaemonEpoch }; result: UpdateQueuedPromptResult };
-  cancel_quota_resume: { args: { seatId: SeatId; operationId: string }; result: CancelQuotaResumeResponse };
+  set_quota_resume: { args: { seatId: SeatId; operationId: string; enabled: boolean }; result: SetQuotaResumeResponse };
   cancel_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; result: CancelQueuedPromptResult };
   steer_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch }; result: SteerQueuedPromptResult };
   list_rewind_points: { args: { seatId: SeatId }; result: RewindPoint[] };
@@ -1030,9 +1030,9 @@ export interface CompanionHttpContract {
     request: SetSeatApprovalModeRequest;
     response: ApprovalModeOutcome;
   };
-  "POST /api/v1/seats/:seatId/quota-resume/cancel": {
-    request: { operationId: string };
-    response: CancelQuotaResumeResponse;
+  "POST /api/v1/seats/:seatId/quota-resume": {
+    request: { operationId: string; enabled: boolean };
+    response: SetQuotaResumeResponse;
   };
   "POST /api/v1/seats/:seatId/interrupt": {
     request: {

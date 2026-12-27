@@ -30,7 +30,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **Peer Read Access:** Agents can find and read a teammate's workspace and conversation transcript, within the project scope setting. Claude Code and ACP agents do this without an approval prompt, except for credential files.
 - **Session Approvals and MCP Forms:** Claude Code tools and Codex MCP tools can now be approved for the rest of the session when the CLI offers it. Forms from MCP servers now appear as question cards with defaults, optional fields and input checks.
 - **Long-Press Menus:** On touch screens, press and hold a workbench tab, a character, a file card, a link or a changed file to open its right-click menu. Holding these, or a portrait to see its details, no longer brings up the browser's own image menu, link preview or text selection.
-- **Continue After a Usage Limit:** When a Claude Code or Codex agent stops at a usage limit, it continues the same conversation by itself once the limit resets, also after an app restart. The error card shows when, with a Cancel button. A new prompt from you takes over instead.
+- **Continue After a Usage Limit:** When a Claude Code or Codex agent stops at a usage limit, it continues the same conversation by itself once the limit resets, also after an app restart. The error card shows when, with a switch to turn this off and on again. A new prompt from you takes over instead.
 
 ### Changed
 

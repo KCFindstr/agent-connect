@@ -756,6 +756,13 @@ const MIGRATIONS: &[MigrationStep] = &[
         sql: include_str!("../../migrations/0011_quota_resumes.sql"),
         min_app_version: "0.2.0",
     },
+    // Additive: a `paused` column with a default on `quota_resumes`.
+    MigrationStep {
+        version: 12,
+        name: "0012_quota_resume_switch",
+        sql: include_str!("../../migrations/0012_quota_resume_switch.sql"),
+        min_app_version: "0.2.0",
+    },
 ];
 
 enum ExistingSchemaState {

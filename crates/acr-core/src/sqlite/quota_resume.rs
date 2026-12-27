@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::history::storage;
 use super::operations::PersistedDispatchIntent;
-use super::prompt_queue::stop_access;
+use super::prompt_queue::{queue_access, stop_access};
 use super::SqliteStore;
 use crate::commands::PromptInputEnvelope;
 use crate::error::CoreResult;
@@ -120,7 +120,7 @@ impl SqliteStore {
     /// The stopped turn this agent still waits to continue, with the limit it met.
     pub async fn quota_resume(&self, seat_id: &str) -> CoreResult<Option<(QuotaResume, AuthState)>> {
         let row = sqlx::query(
-            "SELECT q.operation_id, q.turn_id, q.hold_json FROM quota_resumes q
+            "SELECT q.operation_id, q.turn_id, q.hold_json, q.paused FROM quota_resumes q
              LEFT JOIN operations next ON next.op_id = q.continued_by
              WHERE q.seat_id = ? AND (q.continued_by IS NULL OR next.state = 'queued')",
         )
@@ -137,6 +137,7 @@ impl SqliteStore {
                 operation_id: row.get("operation_id"),
                 turn_id: row.get("turn_id"),
                 resume_at: hold.limit().and_then(|(_, at)| at),
+                enabled: !row.get::<bool, _>("paused"),
             },
             hold,
         )))
@@ -161,7 +162,8 @@ impl SqliteStore {
         .await
         .map_err(storage)?;
         let ready = sqlx::query_scalar(concat!(
-            "SELECT q.seat_id FROM quota_resumes q WHERE q.continued_by IS NULL AND ",
+            "SELECT q.seat_id FROM quota_resumes q
+             WHERE q.continued_by IS NULL AND q.paused = 0 AND ",
             seat_free_sql!(),
         ))
         .fetch_all(&self.pool)
@@ -188,7 +190,7 @@ impl SqliteStore {
              FROM quota_resumes q
              JOIN operations source ON source.op_id = q.operation_id
              JOIN seat_instances seat ON seat.seat_id = q.seat_id
-             WHERE q.seat_id = ? AND q.continued_by IS NULL AND ",
+             WHERE q.seat_id = ? AND q.continued_by IS NULL AND q.paused = 0 AND ",
             seat_free_sql!(),
             " AND ",
             resumable_sql!(),
@@ -242,20 +244,25 @@ impl SqliteStore {
         Ok(true)
     }
 
-    /// Cancels the continuation of `operation_id`. False when it already started, or is not
-    /// waiting any more.
-    pub async fn cancel_quota_resume(
+    /// Turns the continuation of `operation_id` off or on again. False when it already started, or
+    /// another turn took over.
+    pub async fn set_quota_resume(
         &self,
         principal: &Principal,
         seat_id: &str,
         operation_id: &str,
+        enabled: bool,
     ) -> CoreResult<bool> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        stop_access(&mut tx, principal, seat_id).await?;
+        if enabled {
+            queue_access(&mut tx, principal, seat_id, "companion:write").await?;
+        } else {
+            stop_access(&mut tx, principal, seat_id).await?;
+        }
         let waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM quota_resumes q
                  LEFT JOIN operations next ON next.op_id = q.continued_by
@@ -267,21 +274,30 @@ impl SqliteStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(storage)?;
-        if waiting {
-            drop_quota_resume_tx(&mut tx, seat_id, None).await?;
+        if waiting && enabled {
+            sqlx::query("UPDATE quota_resumes SET paused = 0 WHERE seat_id = ?")
+                .bind(seat_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        } else if waiting {
+            interrupt_queued_continuation_tx(&mut tx, seat_id).await?;
+            sqlx::query(
+                "UPDATE quota_resumes SET paused = 1, continued_by = NULL WHERE seat_id = ?",
+            )
+            .bind(seat_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(waiting)
     }
 }
 
-/// Forgets the agent's stopped turn, with its continuation if that still waits in the queue.
-/// `starting` is the operation that starts now: when it is the continuation, the row stays so a
-/// second limit can be compared with the first.
-pub(super) async fn drop_quota_resume_tx(
+async fn interrupt_queued_continuation_tx(
     conn: &mut SqliteConnection,
     seat_id: &str,
-    starting: Option<&str>,
 ) -> CoreResult<()> {
     let now = Utc::now();
     sqlx::query(
@@ -295,6 +311,18 @@ pub(super) async fn drop_quota_resume_tx(
     .execute(&mut *conn)
     .await
     .map_err(storage)?;
+    Ok(())
+}
+
+/// Forgets the agent's stopped turn, with its continuation if that still waits in the queue.
+/// `starting` is the operation that starts now: when it is the continuation, the row stays so a
+/// second limit can be compared with the first.
+pub(super) async fn drop_quota_resume_tx(
+    conn: &mut SqliteConnection,
+    seat_id: &str,
+    starting: Option<&str>,
+) -> CoreResult<()> {
+    interrupt_queued_continuation_tx(conn, seat_id).await?;
     sqlx::query(
         "DELETE FROM quota_resumes
          WHERE seat_id = ?1 AND (?2 IS NULL OR continued_by IS NOT ?2)",

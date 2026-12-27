@@ -2560,24 +2560,80 @@ async fn a_turn_stopped_by_a_usage_limit_continues_once_per_reset() {
 }
 
 #[tokio::test]
-async fn a_cancelled_continuation_does_not_start_after_the_reset() {
+async fn a_new_prompt_replaces_a_continuation_that_was_turned_off() {
     let (fixture, first) = boot_limited(&[Some(Duration::from_secs(1))]).await;
     let daemon = &fixture.daemon;
-    for (operation, cancelled) in [("another-turn", false), (first.as_str(), true)] {
+    for (operation, updated) in [("another-turn", false), (first.as_str(), true)] {
         assert_eq!(
             daemon
-                .cancel_quota_resume(&LOCAL, CLAUDE, operation)
+                .set_quota_resume(&LOCAL, CLAUDE, operation, false)
                 .await
                 .unwrap(),
-            cancelled
+            updated
         );
     }
-    assert_eq!(waiting(daemon).await, None);
+    assert!(!waiting(daemon).await.unwrap().enabled);
     // The next prompt waits for the same reset, and nothing starts before it.
     fixture.run("after the reset").await;
     let launches = fixture.launches.lock().unwrap().clone();
     assert_eq!(launches.len(), 2);
     assert!(launches[1].prompt.ends_with("prompt after the reset"));
+    assert_eq!(waiting(daemon).await, None);
+    assert!(!daemon
+        .set_quota_resume(&LOCAL, CLAUDE, &first, true)
+        .await
+        .unwrap());
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_continuation_turned_on_again_after_the_reset_starts_once() {
+    let (fixture, first) = boot_limited(&[Some(Duration::from_secs(1))]).await;
+    let daemon = &fixture.daemon;
+    let scopes = vec!["companion:read".to_owned()];
+    daemon
+        .store()
+        .enroll_device(&"reader".to_owned(), "Reader", &scopes)
+        .await
+        .unwrap();
+    let reader = Principal::RemoteDevice {
+        device_id: "reader".into(),
+        scopes,
+    };
+    assert!(daemon
+        .set_quota_resume(&reader, CLAUDE, &first, false)
+        .await
+        .unwrap());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while daemon
+            .runtime()
+            .get_snapshot(CLAUDE)
+            .await
+            .unwrap()
+            .auth_state
+            .limit()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the limit resets");
+    // A device that may only read can stop the agent, but not start it.
+    assert!(daemon
+        .set_quota_resume(&reader, CLAUDE, &first, true)
+        .await
+        .is_err());
+    assert!(!waiting(daemon).await.unwrap().enabled);
+    assert!(daemon
+        .set_quota_resume(&LOCAL, CLAUDE, &first, true)
+        .await
+        .unwrap());
+    let ops = ended(daemon, 2).await;
+    assert_eq!(ops[1].kind, OperationKind::QuotaResume);
+    assert_eq!(ops[1].state, OperationState::Completed);
+    assert_eq!(fixture.launches.lock().unwrap().len(), 2);
+    assert_eq!(waiting(daemon).await, None);
     daemon.graceful_shutdown().await.unwrap();
 }
 

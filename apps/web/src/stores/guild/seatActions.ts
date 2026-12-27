@@ -16,6 +16,7 @@ import {
   REMOTE_APPROVE_BLOCK_MESSAGE,
   getCompanionCredGen,
   newClientRequestId,
+  patchRuntime,
   patchSeat,
   remoteApprovalModeBlock,
   remoteApproveBlock,
@@ -407,14 +408,22 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       }
     },
 
-    cancelQuotaResume: async (seatId, operationId) => {
+    setQuotaResume: async (seatId, operationId, enabled) => {
+      const origin = captureScopeOrigin(get);
+      const show = (value: boolean): void =>
+        set((state) => {
+          const shown = findRuntime(state.snapshot, seatId)?.quotaResume;
+          if (!state.snapshot || shown?.operationId !== operationId) return state;
+          return { snapshot: patchRuntime(state.snapshot, seatId, (runtime) => ({ ...runtime, quotaResume: { ...shown, enabled: value } })) };
+        });
+      show(enabled);
       try {
-        const { cancelled } = await getClient().cancelQuotaResume(seatId, operationId);
-        void refreshAuthoritative();
-        return cancelled;
+        await origin.client.setQuotaResume(seatId, operationId, enabled);
+        await refreshAuthoritative(origin);
       } catch (error) {
+        if (!isScopeOriginActive(get, origin)) return;
+        show(!enabled);
         reportError(error);
-        return false;
       }
     },
 

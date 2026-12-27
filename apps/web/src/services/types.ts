@@ -60,7 +60,7 @@ import type {
   InlineHtmlPreviewHandle,
   InterruptTurnPayload,
   InterruptTurnResponse,
-  CancelQuotaResumeResponse,
+  SetQuotaResumeResponse,
   IsoTimestamp,
   MessageMode,
   OpenPreviewWebviewPayload,
@@ -540,8 +540,8 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
 
   /** Stop the seat's in-flight turn (`interrupt_turn` / `POST /seats/:seatId/interrupt`). */
   interruptTurn(payload: InterruptTurnPayload): Promise<InterruptTurnResponse>;
-  /** Do not continue this turn when the usage limit resets. */
-  cancelQuotaResume(seatId: SeatId, operationId: string): Promise<CancelQuotaResumeResponse>;
+  /** Whether this stopped turn continues by itself when the usage limit resets. */
+  setQuotaResume(seatId: SeatId, operationId: string, enabled: boolean): Promise<SetQuotaResumeResponse>;
   /** Start an ephemeral read-only `/btw` side question without touching chat history or active turns. */
   startBtwQuestion(seatId: SeatId, prompt: string): Promise<BtwStartResult>;
   /** Cancel an active `/btw` side question. */

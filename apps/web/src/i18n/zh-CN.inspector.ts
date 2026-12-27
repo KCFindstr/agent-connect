@@ -444,8 +444,8 @@ export const zhCNInspector = {
   "quotaResume.waitingUntil": "额度重置后自动继续 · 预计 {time}（{remaining}后）",
   "quotaResume.checkingNow": "预计恢复时间已到，正在等待额度恢复后自动继续",
   "quotaResume.waitingUnknown": "正在等待额度恢复，恢复后将自动继续",
-  "quotaResume.cancel": "取消自动继续",
-  "quotaResume.cancelling": "取消中…",
+  "quotaResume.off": "额度重置后不会自动继续",
+  "quotaResume.toggle": "额度重置后自动继续",
 
   // ── approvals ─────────────────────────────────────────────
   "approvals.title": "审批请求",

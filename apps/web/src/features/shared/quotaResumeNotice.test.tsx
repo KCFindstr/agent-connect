@@ -70,7 +70,7 @@ function assistantMsg(
   };
 }
 
-const noopCancel = (): void => {};
+const noopSwitch = async (): Promise<void> => {};
 
 function renderHtml(element: Parameters<typeof renderToStaticMarkup>[0]): string {
   return renderToStaticMarkup(element);
@@ -90,14 +90,14 @@ export function runQuotaResumeNoticeTests(): { passed: number } {
       activeErr,
     ];
     const items = timelineItems(entries, chatEntryKey);
-    const activeResume: QuotaResume = { operationId: "op-2", turnId: "turn-2", resumeAt: IN_12M };
+    const activeResume: QuotaResume = { operationId: "op-2", turnId: "turn-2", resumeAt: IN_12M, enabled: true };
 
     assert(
       quotaResumeTargetKey(items, activeResume, chatEntryKey) === chatEntryKey(activeErr),
       "binds to the matching turn-error-* card, never an older settled error",
     );
     assert(
-      quotaResumeTargetKey(items, { operationId: "op-9", turnId: "turn-9", resumeAt: IN_12M }, chatEntryKey) === null,
+      quotaResumeTargetKey(items, { operationId: "op-9", turnId: "turn-9", resumeAt: IN_12M, enabled: true }, chatEntryKey) === null,
       "unrelated later quota hit does not re-activate an older settled error card",
     );
     assert(quotaResumeTargetKey(items, null, chatEntryKey) === null, "cleared quotaResume binds nothing");
@@ -106,7 +106,7 @@ export function runQuotaResumeNoticeTests(): { passed: number } {
     const claudeReply = assistantMsg("msg-claude-limit", "turn-3", "You've hit your limit", 6, "failed");
     const claudeItems = timelineItems([humanMsg("op-3", "turn-3", "keep going", 5), claudeReply], chatEntryKey);
     assert(
-      quotaResumeTargetKey(claudeItems, { operationId: "op-3", turnId: "turn-3", resumeAt: null }, chatEntryKey) ===
+      quotaResumeTargetKey(claudeItems, { operationId: "op-3", turnId: "turn-3", resumeAt: null, enabled: true }, chatEntryKey) ===
         chatEntryKey(claudeReply),
       "falls back to the failed assistant reply when no turn-error-* row exists",
     );
@@ -141,7 +141,7 @@ export function runQuotaResumeNoticeTests(): { passed: number } {
     const workItems = timelineItems(workOnlyEntries, chatEntryKey);
     const workTarget = quotaResumeTargetKey(
       workItems,
-      { operationId: "op-4", turnId: "turn-4", resumeAt: IN_12M },
+      { operationId: "op-4", turnId: "turn-4", resumeAt: IN_12M, enabled: true },
       chatEntryKey,
     );
     assert(
@@ -156,75 +156,85 @@ export function runQuotaResumeNoticeTests(): { passed: number } {
     for (const locale of ["en", "zh-CN"] as const) {
       const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) =>
         translate(locale, key, params);
-      const future = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: IN_12M }, locale, t, NOW);
+      const future = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: IN_12M, enabled: true }, locale, t, NOW);
       assert(future.kind === "waiting_until" && !future.text.includes("NaN") && !future.text.includes("\u2014"), `${locale} future waiting text is clean`);
 
-      const nextDay = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: NEXT_DAY }, locale, t, NOW);
+      const nextDay = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: NEXT_DAY, enabled: true }, locale, t, NOW);
       assert(nextDay.kind === "waiting_until" && nextDay.text.length > 0, `${locale} next-day waiting text formats cleanly`);
 
-      const elapsed = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: PAST }, locale, t, NOW);
+      const elapsed = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: PAST, enabled: true }, locale, t, NOW);
       assert(
         elapsed.kind === "checking_now" && elapsed.text === t("quotaResume.checkingNow"),
         `${locale} elapsed resumeAt switches to waiting-for-recovery copy`,
       );
 
-      const unknown = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: null }, locale, t, NOW);
+      const unknown = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: null, enabled: true }, locale, t, NOW);
       assert(
         unknown.kind === "waiting_unknown" && unknown.text === t("quotaResume.waitingUnknown"),
         `${locale} null resumeAt does not invent a reset time`,
       );
 
-      const invalid = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: "not-a-date" }, locale, t, NOW);
+      const invalid = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: "not-a-date", enabled: true }, locale, t, NOW);
       assert(invalid.kind === "waiting_unknown", `${locale} malformed resumeAt falls back to waiting_unknown`);
+
+      const off = describeQuotaResume({ operationId: "op-1", turnId: "t-1", resumeAt: IN_12M, enabled: false }, locale, t, NOW);
+      assert(off.kind === "off" && off.text === t("quotaResume.off"), `${locale} turned-off continuation promises nothing`);
 
       assert(
         t("chat.quotaResume").length > 0 &&
           t("history.kind.quota_resume").length > 0 &&
-          t("quotaResume.cancel").length > 0 &&
-          t("quotaResume.cancelling").length > 0,
+          t("quotaResume.toggle").length > 0,
         `${locale} quota resume copy keys are populated`,
       );
     }
     passed += 1;
   }
 
-  // 3. Error card render replay: active (with & without cancel capability), unknown reset time, mismatched turnId, cleared state.
+  // 3. Error card render replay: on, off, read-only, unknown reset time, mismatched turnId, cleared state.
   {
     const err = errorMsg("turn-error-active", "turn-2", "Rate limit reached", 4);
-    const activeResume: QuotaResume = { operationId: "op-2", turnId: "turn-2", resumeAt: IN_12M };
-    const cancelLabel = translate("en", "quotaResume.cancel");
+    const activeResume: QuotaResume = { operationId: "op-2", turnId: "turn-2", resumeAt: IN_12M, enabled: true };
+    const switchLabel = translate("en", "quotaResume.toggle");
     const unknownLabel = translate("en", "quotaResume.waitingUnknown");
 
-    const htmlWithCancel = renderHtml(
-      <ChatEntryCard entry={err} quotaResume={activeResume} onCancelQuotaResume={noopCancel} quotaResumeNowMs={NOW} />,
+    const htmlOn = renderHtml(
+      <ChatEntryCard entry={err} quotaResume={activeResume} onSetQuotaResume={noopSwitch} quotaResumeNowMs={NOW} />,
     );
-    assert(htmlWithCancel.includes("Rate limit reached"), "preserves original error text");
-    assert(htmlWithCancel.includes(`dateTime="${IN_12M}"`) || htmlWithCancel.includes(`datetime="${IN_12M}"`), "renders semantic <time> for known reset");
-    assert(htmlWithCancel.includes(cancelLabel), "renders cancel action when transport permits");
+    assert(htmlOn.includes("Rate limit reached"), "preserves original error text");
+    assert(htmlOn.includes(`dateTime="${IN_12M}"`) || htmlOn.includes(`datetime="${IN_12M}"`), "renders semantic <time> for known reset");
+    assert(htmlOn.includes(switchLabel) && htmlOn.includes('aria-checked="true"'), "renders the switch when transport permits");
+
+    const htmlOff = renderHtml(
+      <ChatEntryCard entry={err} quotaResume={{ ...activeResume, enabled: false }} onSetQuotaResume={noopSwitch} quotaResumeNowMs={NOW} />,
+    );
+    assert(
+      htmlOff.includes(translate("en", "quotaResume.off")) && htmlOff.includes('aria-checked="false"'),
+      "a turned-off continuation keeps its switch",
+    );
 
     const htmlReadOnly = renderHtml(
       <ChatEntryCard entry={err} quotaResume={activeResume} quotaResumeNowMs={NOW} />,
     );
-    assert(htmlReadOnly.includes("Rate limit reached") && !htmlReadOnly.includes(cancelLabel), "hides cancel button when transport omits onCancelQuotaResume");
+    assert(htmlReadOnly.includes("Rate limit reached") && !htmlReadOnly.includes(switchLabel), "hides the switch when transport omits onSetQuotaResume");
 
     const htmlUnknown = renderHtml(
-      <ChatEntryCard entry={err} quotaResume={{ operationId: "op-2", turnId: "turn-2", resumeAt: null }} onCancelQuotaResume={noopCancel} quotaResumeNowMs={NOW} />,
+      <ChatEntryCard entry={err} quotaResume={{ operationId: "op-2", turnId: "turn-2", resumeAt: null, enabled: true }} onSetQuotaResume={noopSwitch} quotaResumeNowMs={NOW} />,
     );
-    assert(htmlUnknown.includes(unknownLabel) && htmlUnknown.includes(cancelLabel), "unknown reset time renders waiting notice and cancel");
+    assert(htmlUnknown.includes(unknownLabel) && htmlUnknown.includes(switchLabel), "unknown reset time renders waiting notice and switch");
 
     const htmlMismatch = renderHtml(
-      <ChatEntryCard entry={err} quotaResume={{ operationId: "op-9", turnId: "turn-9", resumeAt: IN_12M }} onCancelQuotaResume={noopCancel} quotaResumeNowMs={NOW} />,
+      <ChatEntryCard entry={err} quotaResume={{ operationId: "op-9", turnId: "turn-9", resumeAt: IN_12M, enabled: true }} onSetQuotaResume={noopSwitch} quotaResumeNowMs={NOW} />,
     );
-    assert(!htmlMismatch.includes(cancelLabel) && !htmlMismatch.includes('role="status"'), "mismatched turnId never shows stale notice");
+    assert(!htmlMismatch.includes(switchLabel) && !htmlMismatch.includes('role="status"'), "mismatched turnId never shows stale notice");
 
     const htmlCleared = renderHtml(
-      <ChatEntryCard entry={err} quotaResume={null} onCancelQuotaResume={noopCancel} quotaResumeNowMs={NOW} />,
+      <ChatEntryCard entry={err} quotaResume={null} onSetQuotaResume={noopSwitch} quotaResumeNowMs={NOW} />,
     );
-    assert(!htmlCleared.includes(cancelLabel) && !htmlCleared.includes('role="status"'), "cleared quotaResume leaves zero stale controls");
+    assert(!htmlCleared.includes(switchLabel) && !htmlCleared.includes('role="status"'), "cleared quotaResume leaves zero stale controls");
     passed += 1;
   }
 
-  // 4. Full timeline replay: old error + active quota error -> single cancel button; after recovery -> marker pill and zero buttons.
+  // 4. Full timeline replay: old error + active quota error -> single switch; after recovery -> marker pill and no switch.
   {
     const oldErr = errorMsg("turn-error-old", "turn-1", "Earlier limit error", 2);
     const activeErr = errorMsg("turn-error-now", "turn-2", "Current limit error", 4);
@@ -234,13 +244,13 @@ export function runQuotaResumeNoticeTests(): { passed: number } {
       humanMsg("op-2", "turn-2", "step 2", 3),
       activeErr,
     ];
-    const activeResume: QuotaResume = { operationId: "op-2", turnId: "turn-2", resumeAt: null };
-    const cancelLabel = translate("en", "quotaResume.cancel");
+    const activeResume: QuotaResume = { operationId: "op-2", turnId: "turn-2", resumeAt: null, enabled: true };
+    const switchLabel = translate("en", "quotaResume.toggle");
     const waitingHtml = renderHtml(
-      <ChatTimeline entries={waitingEntries} quotaResume={activeResume} onCancelQuotaResume={noopCancel} />,
+      <ChatTimeline entries={waitingEntries} quotaResume={activeResume} onSetQuotaResume={noopSwitch} />,
     );
-    const cancelCount = waitingHtml.split(cancelLabel).length - 1;
-    assert(cancelCount === 1, `expected exactly 1 cancel button across old+active errors, got ${cancelCount}`);
+    const switchCount = waitingHtml.split(switchLabel).length - 1;
+    assert(switchCount === 1, `expected exactly 1 switch across old+active errors, got ${switchCount}`);
     assert(waitingHtml.includes("Earlier limit error") && waitingHtml.includes("Current limit error"), "timeline preserves both error cards");
 
     const resumedEntries: ChatEntry[] = [
@@ -256,9 +266,9 @@ export function runQuotaResumeNoticeTests(): { passed: number } {
       assistantMsg("msg-resumed", "turn-3", "Continuing from where we stopped.", 6),
     ];
     const resumedHtml = renderHtml(
-      <ChatTimeline entries={resumedEntries} quotaResume={null} onCancelQuotaResume={noopCancel} />,
+      <ChatTimeline entries={resumedEntries} quotaResume={null} onSetQuotaResume={noopSwitch} />,
     );
-    assert(!resumedHtml.includes(cancelLabel), "recovered timeline leaves zero cancel buttons");
+    assert(!resumedHtml.includes(switchLabel), "recovered timeline leaves no switch");
     assert(resumedHtml.includes(translate("en", "chat.quotaResume")), "recovered timeline shows the quota_resume marker pill");
 
     // Claude fallback render replay: failed assistant reply carries the attached notice when no turn-error-* row exists.
@@ -269,14 +279,14 @@ export function runQuotaResumeNoticeTests(): { passed: number } {
     const fallbackHtml = renderHtml(
       <ChatTimeline
         entries={fallbackEntries}
-        quotaResume={{ operationId: "op-5", turnId: "turn-5", resumeAt: null }}
-        onCancelQuotaResume={noopCancel}
+        quotaResume={{ operationId: "op-5", turnId: "turn-5", resumeAt: null, enabled: true }}
+        onSetQuotaResume={noopSwitch}
       />,
     );
     assert(
       fallbackHtml.includes("5-hour limit") &&
         fallbackHtml.includes(translate("en", "quotaResume.waitingUnknown")) &&
-        fallbackHtml.includes(cancelLabel),
+        fallbackHtml.includes(switchLabel),
       "timeline renders quota auto-resume notice on Claude failed assistant reply fallback",
     );
     passed += 1;

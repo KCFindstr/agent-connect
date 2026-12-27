@@ -71,7 +71,7 @@ function MessageView({
   onRetryMessage,
   onEditResendMessage,
   quotaResume = null,
-  onCancelQuotaResume,
+  onSetQuotaResume,
   quotaResumeNowMs,
 }: {
   entry: ChatMessageEntry;
@@ -81,7 +81,7 @@ function MessageView({
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
   quotaResume?: QuotaResume | null;
-  onCancelQuotaResume?: (operationId: string) => Promise<boolean> | void;
+  onSetQuotaResume?: (operationId: string, enabled: boolean) => Promise<void>;
   quotaResumeNowMs?: number;
 }): ReactElement {
   const { t } = useI18n();
@@ -145,7 +145,7 @@ function MessageView({
           {activeQuotaResume ? (
             <QuotaResumeNotice
               quotaResume={activeQuotaResume}
-              onCancel={onCancelQuotaResume}
+              onToggle={onSetQuotaResume}
               embedded
               nowMs={quotaResumeNowMs}
             />
@@ -262,7 +262,7 @@ function MessageView({
       {activeQuotaResume ? (
         <QuotaResumeNotice
           quotaResume={activeQuotaResume}
-          onCancel={onCancelQuotaResume}
+          onToggle={onSetQuotaResume}
           nowMs={quotaResumeNowMs}
         />
       ) : null}
@@ -560,7 +560,7 @@ export interface ChatEntryCardProps {
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
   /** Pending auto-resume after a usage-limit stop, shown only when `turnId` matches this card. */
   quotaResume?: QuotaResume | null;
-  onCancelQuotaResume?: (operationId: string) => Promise<boolean> | void;
+  onSetQuotaResume?: (operationId: string, enabled: boolean) => Promise<void>;
   /** Deterministic clock override for tests. */
   quotaResumeNowMs?: number;
 }
@@ -577,7 +577,7 @@ export function ChatEntryCard({
   onRetryMessage,
   onEditResendMessage,
   quotaResume = null,
-  onCancelQuotaResume,
+  onSetQuotaResume,
   quotaResumeNowMs,
 }: ChatEntryCardProps): ReactElement {
   if (richContext && "seatId" in entry && entry.seatId) {
@@ -604,7 +604,7 @@ export function ChatEntryCard({
           onRetryMessage={onRetryMessage}
           onEditResendMessage={onEditResendMessage}
           quotaResume={quotaResume}
-          onCancelQuotaResume={onCancelQuotaResume}
+          onSetQuotaResume={onSetQuotaResume}
           quotaResumeNowMs={quotaResumeNowMs}
         />
       );

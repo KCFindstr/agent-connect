@@ -442,8 +442,8 @@ export const enInspector = {
   "quotaResume.waitingUntil": "Auto-continuing after reset · est. {time} (in {remaining})",
   "quotaResume.checkingNow": "Reset time reached, waiting for quota to recover and continue",
   "quotaResume.waitingUnknown": "Waiting for quota to recover; will continue automatically",
-  "quotaResume.cancel": "Cancel auto-continue",
-  "quotaResume.cancelling": "Cancelling…",
+  "quotaResume.off": "Auto-continue after reset is off",
+  "quotaResume.toggle": "Continue automatically after reset",
 
   // ── approvals ─────────────────────────────────────────────
   "approvals.title": "Approval Requests",

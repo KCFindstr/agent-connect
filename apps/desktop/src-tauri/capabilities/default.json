@@ -26,7 +26,7 @@
     "allow-list-queued-prompts",
     "allow-update-queued-prompt",
     "allow-cancel-queued-prompt",
-    "allow-cancel-quota-resume",
+    "allow-set-quota-resume",
     "allow-steer-queued-prompt",
     "allow-list-rewind-points",
     "allow-rewind-seat",

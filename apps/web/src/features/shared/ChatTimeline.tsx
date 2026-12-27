@@ -37,7 +37,7 @@ export interface ChatTimelineProps {
   /** Active usage-limit auto-resume state for this seat, rendered on the matching stopped turn. */
   quotaResume?: QuotaResume | null;
   /** Cancel callback gated by transport capability (`capabilities.interruptTurn`). */
-  onCancelQuotaResume?: (operationId: string) => Promise<boolean> | void;
+  onSetQuotaResume?: (operationId: string, enabled: boolean) => Promise<void>;
   /** ISO timestamp when a turn is running but has not yet produced thinking/tool/reply output. */
   pendingSince?: string | null;
 }
@@ -108,7 +108,7 @@ export function useScrollerNearBottom(): { nearBottomRef: RefObject<boolean>; at
 interface TimelineRowProps
   extends Pick<
     ChatTimelineProps,
-    "renderActions" | "richContext" | "onRetryMessage" | "onEditResendMessage" | "quotaResume" | "onCancelQuotaResume"
+    "renderActions" | "richContext" | "onRetryMessage" | "onEditResendMessage" | "quotaResume" | "onSetQuotaResume"
   > {
   item: TimelineItem;
   hideHeader: boolean;
@@ -133,7 +133,7 @@ const TimelineRow = memo(
     onRetryMessage,
     onEditResendMessage,
     quotaResume = null,
-    onCancelQuotaResume,
+    onSetQuotaResume,
   }: TimelineRowProps): ReactElement {
     const embedsQuotaResume = item.kind === "entry" && item.entry.kind === "message";
     const body =
@@ -151,7 +151,7 @@ const TimelineRow = memo(
           onRetryMessage={onRetryMessage}
           onEditResendMessage={onEditResendMessage}
           quotaResume={embedsQuotaResume ? quotaResume : null}
-          onCancelQuotaResume={embedsQuotaResume ? onCancelQuotaResume : undefined}
+          onSetQuotaResume={embedsQuotaResume ? onSetQuotaResume : undefined}
         />
       );
     return (
@@ -159,7 +159,7 @@ const TimelineRow = memo(
         {quotaResume && !embedsQuotaResume ? (
           <div className="flex max-w-[92%] flex-col gap-1.5 self-start">
             {body}
-            <QuotaResumeNotice quotaResume={quotaResume} onCancel={onCancelQuotaResume} />
+            <QuotaResumeNotice quotaResume={quotaResume} onToggle={onSetQuotaResume} />
           </div>
         ) : (
           body
@@ -174,7 +174,7 @@ const TimelineRow = memo(
     previous.onRetryMessage === next.onRetryMessage &&
     previous.onEditResendMessage === next.onEditResendMessage &&
     sameQuotaResume(previous.quotaResume, next.quotaResume) &&
-    previous.onCancelQuotaResume === next.onCancelQuotaResume &&
+    previous.onSetQuotaResume === next.onSetQuotaResume &&
     sameRichContext(previous.richContext, next.richContext),
 );
 
@@ -192,7 +192,7 @@ export function ChatTimeline({
   onRetryMessage,
   onEditResendMessage,
   quotaResume = null,
-  onCancelQuotaResume,
+  onSetQuotaResume,
   pendingSince = null,
 }: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
@@ -573,7 +573,7 @@ export function ChatTimeline({
                 onRetryMessage={onRetryMessage}
                 onEditResendMessage={onEditResendMessage}
                 quotaResume={rowQuotaResume}
-                onCancelQuotaResume={rowQuotaResume ? onCancelQuotaResume : undefined}
+                onSetQuotaResume={rowQuotaResume ? onSetQuotaResume : undefined}
               />
             );
           })

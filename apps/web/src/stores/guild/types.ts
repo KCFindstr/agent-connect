@@ -222,8 +222,8 @@ export interface GuildSeatActions {
   setSeatAwake: (seatId: SeatId, awake: boolean) => Promise<void>;
   stopSeatBackgroundTasks: (seatId: SeatId) => Promise<void>;
   interruptSeat: (seatId: SeatId, child?: SubagentSummary | null) => Promise<void>;
-  /** Do not continue a turn when the usage limit resets. False when it was no longer waiting. */
-  cancelQuotaResume: (seatId: SeatId, operationId: string) => Promise<boolean>;
+  /** Whether a stopped turn continues when the usage limit resets. Shows at once; reverts if the daemon refuses. */
+  setQuotaResume: (seatId: SeatId, operationId: string, enabled: boolean) => Promise<void>;
   /** Two-Layer Drag Guard outcome: re-seat in-pod, summary-fork move, or summon a new seat. */
   relocateSeat: (request: SeatRelocationRequest) => Promise<boolean>;
   /** Pass the same `clientRequestId` on a retry so the daemon never creates the agent twice. */

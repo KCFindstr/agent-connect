@@ -2034,8 +2034,8 @@ pub fn build_companion_router(
             post(interrupt_seat_turn_handler),
         )
         .route(
-            "/api/v1/seats/{seat_id}/quota-resume/cancel",
-            post(cancel_quota_resume_handler),
+            "/api/v1/seats/{seat_id}/quota-resume",
+            post(set_quota_resume_handler),
         )
         .route(
             "/api/v1/seats/{seat_id}/btw",
@@ -3666,42 +3666,48 @@ async fn interrupt_seat_turn_handler(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CompanionCancelQuotaResumeRequest {
+struct CompanionSetQuotaResumeRequest {
     operation_id: acr_core::ids::OperationId,
+    enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CompanionCancelQuotaResumeResponse {
-    cancelled: bool,
+struct CompanionSetQuotaResumeResponse {
+    updated: bool,
 }
 
-async fn cancel_quota_resume_handler(
+async fn set_quota_resume_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
     Path(seat_id): Path<String>,
-    Json(body): Json<CompanionCancelQuotaResumeRequest>,
-) -> Result<Json<CompanionCancelQuotaResumeResponse>, (StatusCode, Json<CoreRejection>)> {
+    Json(body): Json<CompanionSetQuotaResumeRequest>,
+) -> Result<Json<CompanionSetQuotaResumeResponse>, (StatusCode, Json<CoreRejection>)> {
     let principal = state
         .auth
         .authenticate_device(&headers)
         .await
         .map_err(map_error_response)?;
-    // A device that may stop a turn may also stop it from continuing.
+    // A device that may stop a turn may also stop it from continuing, but not start it again.
     if require_scope(&principal, "companion:write").is_err() {
-        require_scope(&principal, "companion:read").map_err(map_error_response)?;
+        let needed = if body.enabled {
+            "companion:write"
+        } else {
+            "companion:read"
+        };
+        require_scope(&principal, needed).map_err(map_error_response)?;
     }
     state
         .auth
         .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
         .await
         .map_err(map_error_response)?;
-    let cancelled = state
+    let updated = state
         .daemon
-        .cancel_quota_resume(&principal, &seat_id, &body.operation_id)
+        .set_quota_resume(&principal, &seat_id, &body.operation_id, body.enabled)
         .await
         .map_err(map_error_response)?;
-    Ok(Json(CompanionCancelQuotaResumeResponse { cancelled }))
+    Ok(Json(CompanionSetQuotaResumeResponse { updated }))
 }
 
 #[derive(Debug, Deserialize)]
