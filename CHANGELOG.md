@@ -65,6 +65,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - One-time Claude Code timers leave the background task bar after they run. Before, they stayed there as waiting and kept the agent's CLI process open.
 - Stop now also works while a prompt is still starting. Before, nothing happened and the prompt ran.
 - A stop request that arrives late no longer stops the next prompt or a turn the agent started itself.
+- The time until a usage limit resets no longer stays at an old value when you hover over an agent again after a few minutes.
 - A Whiteboard post to several agents shows once in the sender's chat, with every recipient, instead of once per recipient.
 - The portrait bar at the bottom of the Guildhouse no longer scrolls up and down, and its portraits stay inside the rounded or cut corners.
 - A message between agents always shows in both of their chats. Before, one that was delivered right away could be missing until the app restarted.
