@@ -3308,10 +3308,11 @@
    * 26. Unified angular geometry across ALL settings / modal / drawer cards & radio options
    *     Eliminates mixed rounded-2xl pills next to hard-edged tactical cards (e.g. disabled
    *     TransportModeCard, Graphics Quality cards, ApprovalPolicyCard, callout notes, check badges).
+   *     Controls that carry their own selected look (filter pills, badges, buttons) are left out.
    * ========================================================================== */
   :root[data-guild-theme="cyberpunk"] .pcr-filter-pill,
-  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"],
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"] {
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)),
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)) {
     border-width: 1px;
     border-radius: 2px;
     border-color: rgb(0 240 255 / 0.34);
@@ -3327,17 +3328,16 @@
       background-color 120ms ease;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-filter-pill:hover:not([aria-checked="true"], [aria-pressed="true"]),
-  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:hover:not([aria-checked="true"]):not(:disabled),
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:hover:not([aria-checked="true"]):not(:disabled) {
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)):hover:not([aria-checked="true"]):not(:disabled),
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)):hover:not([aria-checked="true"]):not(:disabled) {
     translate: none;
     border-color: rgb(0 240 255 / 0.65);
     box-shadow:
       inset 0 0 0 1px rgb(0 240 255 / 0.16),
       0 0 14px -6px rgb(0 240 255 / 0.5);
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-pill:is([aria-checked="true"], [aria-pressed="true"]),
-  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"][aria-checked="true"],
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"][aria-checked="true"] {
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn))[aria-checked="true"],
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn))[aria-checked="true"] {
     scale: none;
     border-color: var(--cy-cyan-hi);
     background:
@@ -3349,6 +3349,16 @@
     box-shadow:
       inset 3px 0 0 var(--cy-cyan-hi),
       0 0 18px -6px rgb(0 240 255 / 0.65);
+  }
+  /* Filter pills lock like the tabs beside them: tone wash, tone rim, and a beam along the bottom edge. */
+  :root[data-guild-theme="cyberpunk"] .pcr-filter-pill:is([aria-checked="true"], [aria-pressed="true"]) {
+    border-color: color-mix(in srgb, var(--tone-hi) 70%, transparent);
+    background:
+      linear-gradient(var(--tone-hi), var(--tone-hi)) center bottom / 100% 2px no-repeat,
+      linear-gradient(0deg, color-mix(in srgb, var(--tone) 34%, transparent), transparent 9px) bottom / 100% 9px no-repeat,
+      linear-gradient(180deg, var(--tone-wash) 0%, var(--tone-wash-2) 100%);
+    color: var(--tone-on);
+    box-shadow: none;
   }
   /* Keep project hover dossier & coin cards sharp & angular in Cyberpunk too. */
   :root[data-guild-theme="cyberpunk"] .pcr-project-tag-card,
