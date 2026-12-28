@@ -61,6 +61,7 @@ pub(super) struct PinnedSessionResources {
     pub conversation: Option<String>,
     pub locale: String,
     pub policy_revision: acr_core::ids::PolicyRevision,
+    pub prompt_suggestions: bool,
 }
 
 type TakeReply = oneshot::Sender<Option<PinnedSessionResources>>;
@@ -212,6 +213,7 @@ impl RuntimeManager {
     /// Stops and reaps any parked pinned session for `seat_id` and clears its background tasks
     /// and subagents.
     pub async fn stop_pinned_session(&self, seat_id: &str) {
+        self.forget_prediction(seat_id).await;
         self.stop_pinned_handle_only(seat_id).await;
         self.clear_background_tasks(seat_id).await;
         self.clear_seat_subagents(seat_id).await;
@@ -219,6 +221,7 @@ impl RuntimeManager {
 
     /// Gracefully stops and reaps every parked pinned session (used on daemon shutdown).
     pub async fn shutdown_all_pinned_sessions(&self) {
+        self.reset_predictions(None).await;
         let handles: Vec<PinnedSessionHandle> = self
             .pinned_sessions
             .lock()
@@ -372,6 +375,7 @@ impl RuntimeManager {
                 session: Arc::clone(&res.session),
                 fence: res.fence.clone(),
                 operation_id: None,
+                target_thread: ThreadScope::Lead,
                 canonical_cwd: res.cwd.clone(),
                 trust_profile: res.trust_profile,
                 active_turn_id: Arc::clone(&live_turn_id),
@@ -458,7 +462,12 @@ impl RuntimeManager {
                 }
                 _ = shutdown_rx.recv() => break,
                 _ = policy_stop.notified() => break,
-                _ = wait_for_deadline(deadline) => break,
+                _ = async {
+                    wait_for_deadline(deadline).await;
+                    if takeover.is_none() {
+                        self.wait_native_prediction(&seat_id).await;
+                    }
+                } => break,
                 _ = chat_tick.tick(), if wake_chat.is_some() || child_chat.is_some() => {
                     if let Some((_, chat)) = wake_chat.as_mut() {
                         chat.flush_live();
@@ -701,7 +710,7 @@ impl RuntimeManager {
                     TurnOutcome::Interrupted | TurnOutcome::Cancelled => {
                         acr_core::sqlite::chat::ChatTurnStatus::Interrupted
                     }
-                    TurnOutcome::Failed { .. } => acr_core::sqlite::chat::ChatTurnStatus::Failed,
+                    TurnOutcome::Failed { .. } | TurnOutcome::UsageLimit { .. } => acr_core::sqlite::chat::ChatTurnStatus::Failed,
                 },
                 Some(&wake_id),
             )
@@ -879,6 +888,9 @@ impl RuntimeManager {
     }
 
     async fn set_pinned_autonomous_turn(&self, seat_id: &str, turn_id: Option<String>) {
+        if turn_id.is_some() {
+            self.cancel_prediction(seat_id).await;
+        }
         let now = Utc::now();
         let user_asleep = self
             .seat_user_asleep
@@ -1014,6 +1026,7 @@ mod tests {
             conversation: Some("fake-late-sid".into()),
             locale: "en".into(),
             policy_revision: 1,
+            prompt_suggestions: false,
         };
         (daemon, res)
     }
@@ -1611,6 +1624,7 @@ mod tests {
                     session: Arc::clone(&res.session),
                     fence: res.fence.clone(),
                     operation_id: None,
+                    target_thread: ThreadScope::Lead,
                     canonical_cwd: res.cwd.clone(),
                     trust_profile: res.seat.trust_profile,
                     active_turn_id: Arc::clone(&live_turn_id),
@@ -1890,6 +1904,7 @@ mod tests {
                     session: Arc::clone(&res.session),
                     fence: res.fence.clone(),
                     operation_id: None,
+                    target_thread: ThreadScope::Lead,
                     canonical_cwd: res.cwd.clone(),
                     trust_profile: res.seat.trust_profile,
                     active_turn_id: Arc::clone(&live_turn_id),

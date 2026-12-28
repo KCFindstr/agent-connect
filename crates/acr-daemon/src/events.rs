@@ -86,12 +86,8 @@ pub enum DaemonEvent {
         btw_id: String,
         seat_id: SeatId,
         phase: acr_core::btw::BtwPhase,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        delta_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        final_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tool_activity: Option<String>,
+        #[serde(default)]
+        entries: Vec<acr_core::sqlite::chat::ChatEntry>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         forked_from_session: bool,

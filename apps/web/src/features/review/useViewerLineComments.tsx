@@ -6,6 +6,7 @@
 import type { ReactNode, RefObject } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { useViewAction } from "../../hooks/useViewAction";
 import { useI18n } from "../../i18n";
 import { randomId } from "../../services/requestId";
 import type { DraftLineComment } from "../inspector/composer/drafts";
@@ -98,13 +99,13 @@ export function useViewerLineComments({
   const clearRangeRef = useRef(clearRange);
   clearRangeRef.current = clearRange;
 
-  useEffect(() => {
+  useViewAction(() => {
     setPopover(null);
     clearRangeRef.current(true);
     wasDragging.current = false;
   }, [reviewKey, enabled]);
 
-  useEffect(() => {
+  useViewAction(() => {
     if (contentKey === undefined) return;
     clearRangeRef.current(true);
     wasDragging.current = false;

@@ -20,6 +20,7 @@ pub mod lifecycle;
 pub mod manifest;
 pub mod ndjson;
 pub mod peer_access;
+pub mod prediction;
 pub mod process;
 pub mod process_identity;
 pub mod protocol;

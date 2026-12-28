@@ -84,51 +84,12 @@ impl RuntimeManager {
             ));
         }
 
-        let project = self.store.get_project(&seat.project_id).await?;
-        if project
-            .repo_trust_hash
-            .as_deref()
-            .is_some_and(acr_core::management::is_workspace_review_hash)
-        {
-            let identity = project.repo_path.as_deref().and_then(|path| {
-                crate::workspaces::project_directory_identity(std::path::Path::new(path)).ok()
-            });
-            let Some(identity) = identity else {
-                return Err(CoreError::rejected(
-                    RejectionCode::WorkspaceUnreadable,
-                    "project folder could not be read",
-                ));
-            };
-            if !self
-                .store
-                .verify_project_trust_identity(&project, &identity)
-                .await?
-            {
-                if self
-                    .store
-                    .save_project_trust(&project, None, None, &Default::default())
-                    .await
-                    .is_ok()
-                {
-                    let _ = self.interrupt_project_for_trust(&project.id).await;
-                    self.invalidate_project_resume_bindings(&project.id).await;
-                    let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
-                        daemon_epoch: self.store.daemon_epoch(),
-                        reason: "project_trust_changed".into(),
-                    });
-                }
-                return Err(CoreError::rejected(
-                    RejectionCode::UntrustedWorkspace,
-                    "project folder identity changed",
-                ));
-            }
-        }
-
+        let project = self.verified_side_project(&seat).await?;
         let trust_profile = launch_trust(
             seat.trust_profile,
             project.repo_trust_hash.as_deref(),
         );
-        let canonical_cwd = self.resolve_btw_workspace_cwd(&seat, &project).await?;
+        let canonical_cwd = self.resolve_side_workspace_cwd(&seat, &project).await?;
 
         let path_matches = |a: &str, b: &str| {
             a == b
@@ -268,9 +229,7 @@ impl RuntimeManager {
             btw_id: btw_id.clone(),
             seat_id: seat.seat_id.clone(),
             phase: BtwPhase::Starting,
-            delta_text: None,
-            final_text: None,
-            tool_activity: None,
+            entries: Vec::new(),
             error: None,
             forked_from_session: initial_forked,
         });
@@ -293,199 +252,84 @@ impl RuntimeManager {
         let task_btw_id = btw_id.clone();
         let task_seat_id = seat.seat_id.clone();
 
+        let mut transcript = crate::chat::ChatTranscript::new(&seat);
         tokio::spawn(async move {
+            use acr_core::sqlite::chat::ChatTurnStatus;
             let (ev_tx, mut ev_rx) = mpsc::channel::<BtwDriverEvent>(128);
-            let mut cancel_watch = cancel_rx.clone();
-            let mut driver_fut = Box::pin(driver.run_btw(req, ev_tx, cancel_rx));
+            let cancel_watch = cancel_rx.clone();
+            let driver_fut = driver.run_btw(req, ev_tx, cancel_rx);
+            tokio::pin!(driver_fut);
 
             let mut forked = initial_forked;
-            let mut accumulated = String::new();
-            let mut terminal_emitted = false;
-            let deadline = tokio::time::Instant::now() + BTW_TIMEOUT;
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(sleep);
-
-            let mut driver_done = false;
-            let mut driver_err: Option<String> = None;
-
-            loop {
+            let publish = |phase, entries, error, forked_from_session| {
+                let _ = events_tx.send(DaemonEvent::BtwUpdated {
+                    daemon_epoch,
+                    btw_id: task_btw_id.clone(),
+                    seat_id: task_seat_id.clone(),
+                    phase,
+                    entries,
+                    error,
+                    forked_from_session,
+                });
+            };
+            // Batch streaming snapshots; terminal delivery drains the same transcript.
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut dirty = false;
+            let mut driver_result = None;
+            let mut receive = true;
+            let mut completed = false;
+            let timeout = tokio::time::sleep(BTW_TIMEOUT);
+            tokio::pin!(timeout);
+            let error = loop {
+                if !receive {
+                    if let Some(error) = driver_result.take() {
+                        break error;
+                    }
+                }
                 tokio::select! {
                     biased;
-                    maybe_ev = ev_rx.recv() => {
-                        match maybe_ev {
-                            Some(BtwDriverEvent::Started { forked_from_session }) => {
-                                forked = forked_from_session;
-                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                                    daemon_epoch,
-                                    btw_id: task_btw_id.clone(),
-                                    seat_id: task_seat_id.clone(),
-                                    phase: BtwPhase::Streaming,
-                                    delta_text: None,
-                                    final_text: None,
-                                    tool_activity: None,
-                                    error: None,
-                                    forked_from_session: forked,
-                                });
-                            }
-                            Some(BtwDriverEvent::Delta { text }) => {
-                                accumulated.push_str(&text);
-                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                                    daemon_epoch,
-                                    btw_id: task_btw_id.clone(),
-                                    seat_id: task_seat_id.clone(),
-                                    phase: BtwPhase::Streaming,
-                                    delta_text: Some(text),
-                                    final_text: None,
-                                    tool_activity: None,
-                                    error: None,
-                                    forked_from_session: forked,
-                                });
-                            }
-                            Some(BtwDriverEvent::ToolActivity { label }) => {
-                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                                    daemon_epoch,
-                                    btw_id: task_btw_id.clone(),
-                                    seat_id: task_seat_id.clone(),
-                                    phase: BtwPhase::Streaming,
-                                    delta_text: None,
-                                    final_text: None,
-                                    tool_activity: Some(label),
-                                    error: None,
-                                    forked_from_session: forked,
-                                });
-                            }
-                            Some(BtwDriverEvent::Completed { final_text }) => {
-                                let text = final_text
-                                    .filter(|t| !t.is_empty())
-                                    .or_else(|| (!accumulated.is_empty()).then(|| accumulated.clone()));
-                                terminal_emitted = true;
-                                let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                                    daemon_epoch,
-                                    btw_id: task_btw_id.clone(),
-                                    seat_id: task_seat_id.clone(),
-                                    phase: BtwPhase::Completed,
-                                    delta_text: None,
-                                    final_text: text,
-                                    tool_activity: None,
-                                    error: None,
-                                    forked_from_session: forked,
-                                });
-                            }
-                            None if driver_done => break,
-                            None => {}
+                    _ = &mut timeout => break Some("Side question timed out after 120s".to_owned()),
+                    _ = tick.tick(), if dirty => {
+                        let batch = transcript.side_question_batch(None);
+                        if !batch.is_empty() {
+                            publish(BtwPhase::Streaming, batch, None, forked);
                         }
+                        dirty = false;
                     }
-                    res = &mut driver_fut, if !driver_done => {
-                        driver_done = true;
-                        if let Err(err) = res {
-                            driver_err = Some(err.to_string());
+                    event = ev_rx.recv(), if receive => match event {
+                        Some(BtwDriverEvent::Started { forked_from_session }) => {
+                            forked = forked_from_session;
+                            publish(BtwPhase::Streaming, Vec::new(), None, forked);
                         }
-                        if ev_rx.is_closed() && ev_rx.is_empty() {
-                            break;
+                        Some(BtwDriverEvent::Chat(event)) => {
+                            transcript.push_side_question(&task_btw_id, *event);
+                            dirty = true;
                         }
-                    }
-                    _ = &mut sleep => {
-                        driver_err = Some("Side question timed out after 120s".to_string());
-                        break;
-                    }
-                    _ = cancel_watch.changed(), if !*cancel_watch.borrow() => {}
-                }
-            }
-
-            // Drain any remaining queued events before emitting terminal status.
-            while let Ok(ev) = ev_rx.try_recv() {
-                match ev {
-                    BtwDriverEvent::Started { forked_from_session } => {
-                        forked = forked_from_session;
-                    }
-                    BtwDriverEvent::Delta { text } => {
-                        accumulated.push_str(&text);
-                        let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                            daemon_epoch,
-                            btw_id: task_btw_id.clone(),
-                            seat_id: task_seat_id.clone(),
-                            phase: BtwPhase::Streaming,
-                            delta_text: Some(text),
-                            final_text: None,
-                            tool_activity: None,
-                            error: None,
-                            forked_from_session: forked,
-                        });
-                    }
-                    BtwDriverEvent::ToolActivity { label } => {
-                        let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                            daemon_epoch,
-                            btw_id: task_btw_id.clone(),
-                            seat_id: task_seat_id.clone(),
-                            phase: BtwPhase::Streaming,
-                            delta_text: None,
-                            final_text: None,
-                            tool_activity: Some(label),
-                            error: None,
-                            forked_from_session: forked,
-                        });
-                    }
-                    BtwDriverEvent::Completed { final_text } => {
-                        let text = final_text
-                            .filter(|t| !t.is_empty())
-                            .or_else(|| (!accumulated.is_empty()).then(|| accumulated.clone()));
-                        terminal_emitted = true;
-                        let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                            daemon_epoch,
-                            btw_id: task_btw_id.clone(),
-                            seat_id: task_seat_id.clone(),
-                            phase: BtwPhase::Completed,
-                            delta_text: None,
-                            final_text: text,
-                            tool_activity: None,
-                            error: None,
-                            forked_from_session: forked,
-                        });
+                        Some(BtwDriverEvent::Completed) => completed = true,
+                        None => receive = false,
+                    },
+                    result = &mut driver_fut, if driver_result.is_none() => {
+                        // The last poll may itself have enqueued events. Drain them in order.
+                        ev_rx.close();
+                        driver_result = Some(result.err().map(|err| acr_core::redaction::redact_sensitive_text(&err.to_string())));
                     }
                 }
-            }
-
+            };
             active_btws.lock().await.remove(&task_btw_id);
-
-            if !terminal_emitted {
-                if *cancel_watch.borrow() {
-                    let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                        daemon_epoch,
-                        btw_id: task_btw_id,
-                        seat_id: task_seat_id,
-                        phase: BtwPhase::Cancelled,
-                        delta_text: None,
-                        final_text: (!accumulated.is_empty()).then_some(accumulated),
-                        tool_activity: None,
-                        error: None,
-                        forked_from_session: forked,
-                    });
-                } else if let Some(err_msg) = driver_err {
-                    let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                        daemon_epoch,
-                        btw_id: task_btw_id,
-                        seat_id: task_seat_id,
-                        phase: BtwPhase::Failed,
-                        delta_text: None,
-                        final_text: (!accumulated.is_empty()).then_some(accumulated),
-                        tool_activity: None,
-                        error: Some(err_msg),
-                        forked_from_session: forked,
-                    });
-                } else {
-                    let _ = events_tx.send(DaemonEvent::BtwUpdated {
-                        daemon_epoch,
-                        btw_id: task_btw_id,
-                        seat_id: task_seat_id,
-                        phase: BtwPhase::Completed,
-                        delta_text: None,
-                        final_text: Some(accumulated),
-                        tool_activity: None,
-                        error: None,
-                        forked_from_session: forked,
-                    });
-                }
-            }
+            let (phase, status, error) = if *cancel_watch.borrow() {
+                (BtwPhase::Cancelled, ChatTurnStatus::Interrupted, None)
+            } else if !completed && error.is_some() {
+                (BtwPhase::Failed, ChatTurnStatus::Failed, error)
+            } else {
+                (BtwPhase::Completed, ChatTurnStatus::Completed, None)
+            };
+            publish(
+                phase,
+                transcript.side_question_batch(Some(status)),
+                error,
+                forked,
+            );
         });
 
         Ok(BtwStartResult {
@@ -557,7 +401,56 @@ impl RuntimeManager {
         }
     }
 
-    async fn resolve_btw_workspace_cwd(
+    /// Under the project policy lock, apply the same identity checks to every
+    /// read-only side request as to a regular launch.
+    pub(super) async fn verified_side_project(
+        &self,
+        seat: &SeatInstance,
+    ) -> CoreResult<acr_core::domain::ProjectPod> {
+        let project = self.store.get_project(&seat.project_id).await?;
+        if project
+            .repo_trust_hash
+            .as_deref()
+            .is_some_and(acr_core::management::is_workspace_review_hash)
+        {
+            let identity = project.repo_path.as_deref().and_then(|path| {
+                crate::workspaces::project_directory_identity(std::path::Path::new(path)).ok()
+            });
+            let Some(identity) = identity else {
+                return Err(CoreError::rejected(
+                    RejectionCode::WorkspaceUnreadable,
+                    "project folder could not be read",
+                ));
+            };
+            if !self
+                .store
+                .verify_project_trust_identity(&project, &identity)
+                .await?
+            {
+                if self
+                    .store
+                    .save_project_trust(&project, None, None, &Default::default())
+                    .await
+                    .is_ok()
+                {
+                    let _ = self.interrupt_project_for_trust(&project.id).await;
+                    self.invalidate_project_resume_bindings(&project.id).await;
+                    let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+                        daemon_epoch: self.store.daemon_epoch(),
+                        reason: "project_trust_changed".into(),
+                    });
+                }
+                return Err(CoreError::rejected(
+                    RejectionCode::UntrustedWorkspace,
+                    "project folder identity changed",
+                ));
+            }
+        }
+
+        Ok(project)
+    }
+
+    pub(super) async fn resolve_side_workspace_cwd(
         &self,
         seat: &SeatInstance,
         project: &acr_core::domain::ProjectPod,
@@ -694,8 +587,7 @@ mod tests {
             if let Ok(Ok(DaemonEvent::BtwUpdated {
                 btw_id,
                 phase,
-                final_text,
-                tool_activity,
+                entries,
                 ..
             })) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
             {
@@ -703,11 +595,26 @@ mod tests {
                     continue;
                 }
                 phases.push(phase);
-                if tool_activity.is_some() {
-                    saw_tool = true;
+                for entry in entries {
+                    use acr_core::sqlite::chat::ChatContent;
+                    assert_eq!(entry.turn_id, started.btw_id);
+                    assert!(entry.seq > 0, "wire entries require a positive sequence");
+                    match entry.content {
+                        ChatContent::ToolCall {
+                            tool_name,
+                            succeeded: Some(true),
+                            ..
+                        } => {
+                            assert_eq!(tool_name, "Read");
+                            saw_tool = true;
+                        }
+                        ChatContent::Assistant { text, .. } if phase == BtwPhase::Completed => {
+                            final_reply = Some(text)
+                        }
+                        _ => {}
+                    }
                 }
                 if phase == BtwPhase::Completed {
-                    final_reply = final_text;
                     break;
                 }
             }
@@ -1001,6 +908,7 @@ mod tests {
                 session: session.into(),
                 fence: live_fence.clone(),
                 operation_id: None,
+                target_thread: acr_core::runtime::ThreadScope::Lead,
                 canonical_cwd: current_cwd.clone(),
                 trust_profile: acr_core::domain::TrustProfile::Untrusted,
                 active_turn_id: Arc::new(RwLock::new(None)),

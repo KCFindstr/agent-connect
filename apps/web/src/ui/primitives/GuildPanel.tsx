@@ -21,6 +21,8 @@ const PADDING_CLASS: Readonly<Record<GuildPanelPadding, string | null>> = {
 };
 
 export interface GuildPanelProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
+  /** Keep children mounted when a responsive layout drops the panel chrome. */
+  unstyled?: boolean;
   variant?: GuildPanelVariant;
   as?: "section" | "div" | "article" | "aside";
   /** Renders a sunlit oak-wood header strip. */
@@ -37,6 +39,7 @@ export interface GuildPanelProps extends Omit<HTMLAttributes<HTMLElement>, "titl
 
 /** Ornate parchment card with gold filigree inner border and corner flourishes. */
 export function GuildPanel({
+  unstyled = false,
   variant = "parchment",
   as: Tag = "section",
   title,
@@ -55,7 +58,7 @@ export function GuildPanel({
   const hasHeader = title !== undefined || headerActions !== undefined;
 
   return (
-    <Tag className={cx("pcr-panel", VARIANT_CLASS[variant], !innerBorder && "pcr-panel--no-inner", className)} {...rest}>
+    <Tag className={cx(!unstyled && "pcr-panel", !unstyled && VARIANT_CLASS[variant], !innerBorder && "pcr-panel--no-inner", className)} {...rest}>
       {flourishes ? <CornerFlourishes /> : null}
       {hasHeader ? (
         <header className="pcr-panel-header pcr-wood-grain">
@@ -70,7 +73,7 @@ export function GuildPanel({
           {headerActions ? <div className="flex flex-none items-center gap-2">{headerActions}</div> : null}
         </header>
       ) : null}
-      <div className={cx("pcr-panel-body", PADDING_CLASS[padding], bodyClassName)}>{children}</div>
+      <div className={cx(!unstyled && "pcr-panel-body", PADDING_CLASS[padding], bodyClassName)}>{children}</div>
     </Tag>
   );
 }

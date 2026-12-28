@@ -1,18 +1,85 @@
-/** Canonical `@Seat·pod` mention handles, shared by the composer, the store, and the sandbox. */
+/**
+ * Canonical `@Seat·pod` mention handles and the one rule for finding them in text. Highlights, completion,
+ * rendered chips, and routing all read text through `mentionStarts` and `mentionToken`; the daemon's
+ * `mention_targets` (acr-core `sqlite/inbox.rs`) follows the same rule and shares its test cases.
+ */
 import type { ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 
 export const MENTION_SEPARATOR = "·";
 
-/** Global so `matchAll` works; handles are `@Name·Pod` with no whitespace. */
-const MENTION_PATTERN = /@([^\s@]+)/gu;
+// Scripts written without spaces between words: an `@` right after them still starts a mention.
+const NO_SPACE_SCRIPTS = [
+  "Han",
+  "Hiragana",
+  "Katakana",
+  "Bopomofo",
+  "Yi",
+  "Thai",
+  "Lao",
+  "Khmer",
+  "Myanmar",
+  "Tibetan",
+  "Tai_Le",
+  "New_Tai_Lue",
+  "Tai_Tham",
+  "Tai_Viet",
+  "Javanese",
+  "Balinese",
+]
+  .map((script) => `\\p{Script=${script}}`)
+  .join("");
+// The Japanese long vowel mark (and its halfwidth form) belongs to no script of its own.
+const NO_SPACE_LETTER = `[${NO_SPACE_SCRIPTS}\\u30FC\\uFF70]`;
+/**
+ * What may stand right before `#`: nothing, a space, a letter of a script written without spaces, or a
+ * non-ASCII mark such as `，` `「` or an emoji.
+ */
+export const ARTIFACT_LEAD = `(?:^|\\s|${NO_SPACE_LETTER}|[^\\u0000-\\u007F\\p{Alphabetic}\\p{N}])`;
+/** An `@` right after one of these continues a word, an address, a path, or code (`name@site.com`, `site.com/@name`). */
+const MENTION_BLOCKER = new RegExp(`(?!${NO_SPACE_LETTER})[\\p{Alphabetic}\\p{N}_/\\\\=\`@]$`, "u");
+/** What a handle is made of, and the ASCII marks that turn a longer word into something else (`@scope/name`, `@site.com`). */
+const MENTION_TOKEN = /[\p{Alphabetic}\p{N}_\-·./\\=]*/uy;
+const URL_END = /[\s<>"'`，。！？；、（）【】“”]/u;
 
+/** End of the URL whose body starts at `from`. A `)` that closes a bracket opened before the URL ends it. */
+export function urlEnd(text: string, from: number): number {
+  let depth = 0;
+  let at = from;
+  for (; at < text.length; at += 1) {
+    const ch = text[at] ?? "";
+    if (URL_END.test(ch)) break;
+    if (ch === "(") depth += 1;
+    else if (ch === ")" && (depth -= 1) < 0) break;
+  }
+  return at;
+}
+
+/** Offsets of every `@` that may start a mention: outside URLs, and not inside a word, path, or address. */
+export function mentionStarts(text: string): number[] {
+  const starts: number[] = [];
+  const marks = /:\/\/|@/gu;
+  for (let match = marks.exec(text); match; match = marks.exec(text)) {
+    if (match[0] !== "@") marks.lastIndex = urlEnd(text, marks.lastIndex);
+    // Two code units are enough to see one whole character.
+    else if (!MENTION_BLOCKER.test(text.slice(Math.max(0, match.index - 2), match.index))) starts.push(match.index);
+  }
+  return starts;
+}
+
+/** The name written after the `@` at `at`, without a full stop or slash that follows it. */
+export function mentionToken(text: string, at: number): string {
+  MENTION_TOKEN.lastIndex = at + 1;
+  return (MENTION_TOKEN.exec(text)?.[0] ?? "").replace(/[./]+$/u, "");
+}
+
+// Letters and digits as the daemon counts them, so both sides build the same handle.
 function compactWord(value: string): string {
-  return value.replace(/\(.*?\)/g, "").replace(/[^\p{L}\p{N}_-]+/gu, "");
+  return value.replace(/\(.*?\)/g, "").replace(/[^\p{Alphabetic}\p{N}_-]+/gu, "");
 }
 
 /** Short pod slug: the last alphanumeric word of the pod name (`Agent Connect · Core` → `Core`). */
 export function podSlug(pod: Pick<ProjectPod, "name"> | null | undefined): string {
-  const words = (pod?.name ?? "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const words = (pod?.name ?? "").split(/[^\p{Alphabetic}\p{N}]+/u).filter(Boolean);
   return words.at(-1) ?? "Guild";
 }
 
@@ -55,7 +122,11 @@ export function sortMentionDirectory(
   return [...mine, ...rest];
 }
 
-/** Resolve one typed handle: exact `seatId` first, then exact `Name·Pod`, then a unique bare `Name` in `preferredProjectId`, then globally. */
+/**
+ * Resolve one typed handle: exact `seatId` first, then `Name·Pod` or a bare `Name` in `preferredProjectId`,
+ * then in any one project. When agents of that project share the name, the lead is meant if all of them run
+ * the same model family, as in the daemon, and nobody otherwise.
+ */
 export function resolveMention(
   token: string,
   directory: readonly MentionDirectoryEntry[],
@@ -64,22 +135,16 @@ export function resolveMention(
   const byId = directory.find((entry) => entry.seat.seatId === token);
   if (byId) return byId;
   const lower = token.toLowerCase();
-  const exactMatches = directory.filter((entry) => entry.handle.toLowerCase() === lower);
-  if (exactMatches.length === 1) return exactMatches[0] ?? null;
-  if (exactMatches.length > 1) {
-    if (preferredProjectId) {
-      const inProject = exactMatches.filter((entry) => entry.seat.projectId === preferredProjectId);
-      if (inProject.length === 1) return inProject[0] ?? null;
-    }
-    return exactMatches[0] ?? null;
-  }
-  const bare = directory.filter((entry) => entry.handle.split(MENTION_SEPARATOR)[0]?.toLowerCase() === lower);
-  if (bare.length === 1) return bare[0] ?? null;
-  if (preferredProjectId && bare.length > 1) {
-    const inProject = bare.filter((entry) => entry.seat.projectId === preferredProjectId);
-    if (inProject.length === 1) return inProject[0] ?? null;
-  }
-  return null;
+  const named = directory.filter(({ handle }) => {
+    const known = handle.toLowerCase();
+    return known === lower || known.split(MENTION_SEPARATOR)[0] === lower;
+  });
+  const preferred = named.filter((entry) => entry.seat.projectId === preferredProjectId);
+  const [first, ...others] = preferred.length > 0 ? preferred : named;
+  if (!first) return null;
+  const alike = others.every(({ seat }) => seat.projectId === first.seat.projectId && seat.canonicalModelFamily === first.seat.canonicalModelFamily);
+  if (!alike) return null;
+  return [first, ...others].find((entry) => entry.seat.seatRole === "lead") ?? first;
 }
 
 /** Every distinct seat mentioned in `text`, in order of appearance. */
@@ -90,9 +155,8 @@ export function parseMentions(
 ): SeatInstance[] {
   const seen = new Set<SeatId>();
   const result: SeatInstance[] = [];
-  for (const match of text.matchAll(MENTION_PATTERN)) {
-    const token = (match[1] ?? "").replace(/[.,!?;:，。！？；：]+$/u, "");
-    const entry = resolveMention(token, directory, preferredProjectId);
+  for (const start of mentionStarts(text)) {
+    const entry = resolveMention(mentionToken(text, start), directory, preferredProjectId);
     if (entry && !seen.has(entry.seat.seatId)) {
       seen.add(entry.seat.seatId);
       result.push(entry.seat);
@@ -107,6 +171,6 @@ export function leadingMention(
   directory: readonly MentionDirectoryEntry[],
   preferredProjectId?: string | null,
 ): MentionDirectoryEntry | null {
-  const match = /^\s*@([^\s@]+)/u.exec(text);
-  return match ? resolveMention(match[1] ?? "", directory, preferredProjectId) : null;
+  const start = text.search(/\S/u);
+  return text[start] === "@" ? resolveMention(mentionToken(text, start), directory, preferredProjectId) : null;
 }

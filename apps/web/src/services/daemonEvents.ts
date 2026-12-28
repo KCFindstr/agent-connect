@@ -85,6 +85,7 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
       sinks.refreshLedgers();
       return;
     case "settings_updated":
+      emitter.emit(event);
       sinks.refreshSettings?.();
       return;
     case "setup_state_updated":

@@ -14,6 +14,7 @@ import type { TransportCapabilities } from "../../services";
 import {
   DaemonClientError,
   REMOTE_APPROVE_BLOCK_MESSAGE,
+  childThreadKey,
   getCompanionCredGen,
   newClientRequestId,
   patchRuntime,
@@ -29,12 +30,12 @@ import {
 import { assignmentFor } from "../../persona/personaModel";
 import { usePersonaStore } from "../../persona/personaStore";
 import { DEFAULT_PERSONA_ID } from "../../persona/presets";
-import { resolveLeadStopTarget } from "../../features/inspector/seatStopTarget";
+import { canInterrupt, resolveStopTarget } from "../../features/inspector/seatStopTarget";
 import type { PersonaStrength } from "../../persona/types";
 import { pushToast } from "../../ui";
 import type { PortraitFamily } from "../../ui/lib/assets";
 import { resolvePortraitFamily, seatVisualFamily } from "../../ui/lib/assets";
-import { selectConfirmedRemotePolicy, selectConfirmedRequireStepUp } from "../companionConfigStore";
+import { selectConfirmedRemotePolicy, selectConfirmedRequireStepUp } from "./remotePolicy";
 import { clearQuestionDraft, questionDraftKey } from "../questionDraftStore";
 import {
   authoritativeAllowedChoices,
@@ -372,13 +373,17 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       }
     },
 
-    interruptSeat: async (seatId, child) => {
+    interruptSeat: async (seatId, conversation) => {
       if (!capable("interruptTurn", translateCurrent("inspector.interrupt"))) return;
-      const target = child ? null : resolveLeadStopTarget(findRuntime(get().snapshot, seatId));
-      if (!child && target === null && get().capabilities.runtimeDetail === "full") return;
-      const expectedOperationId = target?.expectedOperationId ?? null;
-      const expectedTurnId = target?.expectedTurnId ?? null;
-      const retryKey = `interrupt|${seatId}|${child?.childId ?? ""}|${expectedOperationId ?? ""}|${expectedTurnId ?? ""}`;
+      const runtime = findRuntime(get().snapshot, seatId);
+      if (!canInterrupt(runtime, true, get().capabilities.runtimeDetail, conversation)) return;
+      const { threadScope, expectedOperationId, expectedTurnId } = resolveStopTarget(runtime, conversation) ?? {
+        threadScope: { kind: "lead" as const },
+        expectedOperationId: null,
+        expectedTurnId: null,
+      };
+      const childKey = threadScope.kind === "child" ? childThreadKey(seatId, threadScope.childId) : null;
+      const retryKey = `interrupt|${childKey ?? seatId}|${expectedOperationId ?? ""}|${expectedTurnId ?? ""}`;
       if (submitting.has(retryKey)) return;
       submitting.add(retryKey);
       const clientRequestId = retryIds.get(retryKey) ?? newClientRequestId();
@@ -386,14 +391,16 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       try {
         await getClient().interruptTurn({
           seatId,
-          threadScope: child ? { kind: "child", childId: child.childId, nativeThreadId: child.nativeThreadId } : { kind: "lead" },
+          threadScope,
           expectedOperationId,
           expectedTurnId,
           clientRequestId,
         });
         retryIds.delete(retryKey);
-        if (!child) set((state) => {
-          const entries = Object.entries(state.pendingSubmitByThread).filter(([, rec]) => rec.seatId !== seatId);
+        set((state) => {
+          const entries = Object.entries(state.pendingSubmitByThread).filter(
+            ([threadKey, rec]) => rec.seatId !== seatId || (childKey !== null && threadKey !== childKey),
+          );
           return entries.length === Object.keys(state.pendingSubmitByThread).length
             ? state
             : { pendingSubmitByThread: Object.fromEntries(entries) };

@@ -7,7 +7,7 @@ use crate::policy::{
     Principal, PromptHold, PromptOrigin, PromptQueueOutcome as Outcome, QueuedPrompt,
     UpdateQueuedPrompt,
 };
-use crate::runtime::SessionFence;
+use crate::runtime::{SessionFence, ThreadScope};
 
 use super::operations::PersistedDispatchIntent;
 use super::prompt_attachments::{
@@ -448,7 +448,7 @@ impl SqliteStore {
         // its dispatching row has acquired a persisted native turn ID.
         let updated = sqlx::query(
             "UPDATE operations SET stop_request_id = COALESCE(stop_request_id, ?)
-             WHERE seat_id = ? AND daemon_epoch = ? AND op_id = ? AND (
+             WHERE seat_id = ? AND daemon_epoch = ? AND op_id = ? AND target_thread_key = 'lead' AND (
                (state IN ('accepted', 'cancelling') AND connection_id = ?
                 AND conn_gen = ? AND harness_turn_id = ?)
                OR (state = 'dispatching' AND (connection_id IS NULL OR connection_id = ?)
@@ -490,6 +490,7 @@ impl SqliteStore {
         principal: &Principal,
         seat_id: &str,
         operation_id: &str,
+        thread: &ThreadScope,
         request_id: &str,
     ) -> CoreResult<bool> {
         let mut tx = self
@@ -500,18 +501,21 @@ impl SqliteStore {
         stop_access(&mut tx, principal, seat_id).await?;
         let updated = sqlx::query(
             "UPDATE operations SET stop_request_id = COALESCE(stop_request_id, ?)
-             WHERE op_id = ? AND seat_id = ? AND daemon_epoch = ? AND state = 'dispatching'",
+             WHERE op_id = ? AND seat_id = ? AND daemon_epoch = ? AND state = 'dispatching'
+               AND target_thread_key = ?",
         )
         .bind(request_id)
         .bind(operation_id)
         .bind(seat_id)
         .bind(self.daemon_epoch())
+        .bind(thread.storage_key())
         .execute(&mut *tx)
         .await
         .map_err(storage)?
         .rows_affected()
             == 1;
-        if updated {
+        // Stopping a child must not pause the seat or its background work.
+        if updated && matches!(thread, ThreadScope::Lead) {
             pause_seat(&mut tx, seat_id).await?;
         }
         tx.commit().await.map_err(storage)?;

@@ -5,7 +5,7 @@ import type { DaemonClient } from "../../services";
 import { DaemonClientError } from "../../services";
 import { createDemoSandboxClient } from "../../services/demoSandbox";
 import { SEAT_CLAUDE } from "../../services/demo/constants";
-import { canInterrupt } from "../../features/inspector/useSeatControls";
+import { canInterrupt } from "../../features/inspector/seatStopTarget";
 import { useGuildStore } from "../guildStore";
 import { installClient } from "./support";
 
@@ -234,13 +234,13 @@ export async function runSeatActionsTests(): Promise<{ passed: number }> {
     // 4) Active human operation continues to bind `activeOperation.harnessTurnId`.
     {
       const seatId = SEAT_CLAUDE;
-      const received: Array<string | null | undefined> = [];
+      const received: InterruptTurnPayload[] = [];
       const client: DaemonClient = {
         ...baseDemo,
         subscribe: () => () => undefined,
         dispose: () => undefined,
         interruptTurn: async (req) => {
-          received.push(req.expectedTurnId);
+          received.push(req);
           return { interrupted: true };
         },
       };
@@ -276,7 +276,27 @@ export async function runSeatActionsTests(): Promise<{ passed: number }> {
         },
       });
       await useGuildStore.getState().interruptSeat(seatId);
-      assert(received.length === 1 && received[0] === "human-turn-99", `expected human-turn-99, got ${String(received[0])}`);
+      assert(received.length === 1 && received[0]?.expectedTurnId === "human-turn-99", `expected human-turn-99, got ${String(received[0]?.expectedTurnId)}`);
+
+      // The user writes to a subagent while the main chat is idle: the main chat sends no stop, and the
+      // seat's own controls stop that subagent on its thread instead of the lead.
+      const targetThread = { kind: "child", childId: "c1", nativeThreadId: "c1" } as const;
+      const childRuntime: SeatRuntimeSnapshot = {
+        ...humanRuntime,
+        activeOperation: { ...humanRuntime.activeOperation!, kind: "subagent_direct_turn", harnessTurnId: "child-turn", targetThread },
+      };
+      useGuildStore.setState({
+        snapshot: { ...demoSnapshot, runtimes: demoSnapshot.runtimes.map((r) => (r.seatId === seatId ? childRuntime : r)) },
+        pendingSubmitByThread: { [seatId]: { startedAt: "2026-01-01T00:00:00Z", seatId, sawActiveOp: true } },
+      });
+      await useGuildStore.getState().interruptSeat(seatId, { kind: "seat" });
+      assert(received.length === 1, "the idle main chat must not stop a subagent's turn");
+      await useGuildStore.getState().interruptSeat(seatId);
+      assert(
+        received.length === 2 && JSON.stringify(received[1]?.threadScope) === JSON.stringify(targetThread) && received[1]?.expectedTurnId === "child-turn",
+        "the seat's stop names the subagent's thread",
+      );
+      assert(seatId in useGuildStore.getState().pendingSubmitByThread, "stopping a subagent keeps the main chat's pending prompt");
       passed += 1;
     }
 

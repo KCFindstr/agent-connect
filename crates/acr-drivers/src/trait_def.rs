@@ -134,6 +134,15 @@ pub trait DriverSession: Send + Sync {
     /// Returns the immutable connection fence owned by this session.
     fn fence(&self) -> &SessionFence;
 
+    /// Receive a native suggestion on this connection.
+    async fn predict_next_prompt(
+        &self,
+        _req: crate::prediction::PredictionRequest,
+        _cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        None
+    }
+
     /// Resolve only an independently interruptible child in this live session.
     async fn child_turn_id(
         &self,
@@ -310,6 +319,18 @@ pub trait AgentDriver: Send + Sync {
         &self,
         plan: VerifiedLaunchPlan,
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)>;
+
+    /// Run a detached prediction when the main connection has already exited.
+    async fn predict_next_prompt(
+        &self,
+        _req: crate::prediction::PredictionRequest,
+        _cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Release any per-conversation helper after a session is discarded.
+    async fn forget_predictions(&self, _seat_id: &str) {}
 
     /// Executes a single-turn, read-only ephemeral `/btw` side question concurrently with any
     /// active lead session. Harnesses that do not support `/btw` return `DriverError::Unsupported`.

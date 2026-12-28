@@ -20,6 +20,7 @@ import {
   draftHighlights,
   filterArtifacts,
   filterCommands,
+  matchCommandInvocation,
   insertArtifactChipReference,
   toArtifactDraftRef,
 } from "./composerModel";
@@ -89,7 +90,8 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
   assert(detectToken("「#spec", 6).kind === "artifact", "# right after a CJK bracket triggers");
   assert(detectToken("привет@claude", 13).kind === "none", "@ after Cyrillic, which uses spaces, still needs one");
   assert(detectToken("안녕@claude", 9).kind === "none", "@ after Korean, which uses spaces, still needs one");
-  assert(detectToken("(@claude", 8).kind === "none", "@ after ASCII punctuation still needs a space");
+  assert(detectToken("(@claude", 8).kind === "mention", "@ right after an opening bracket triggers");
+  assert(detectToken("(#spec", 6).kind === "none", "# after ASCII punctuation still needs a space");
   const cmd = detectToken("/review", 7);
   assert(cmd.kind === "command" && cmd.query === "review", "/command keeps working");
   passed += 1;
@@ -477,8 +479,16 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
   const emptyCommandList = filterCommands(manyEntries, "");
   assert(emptyCommandList.length === 13, `expected all 13 commands visible in scrollable popover, got ${emptyCommandList.length}`);
   assert(emptyCommandList[0]?.commandId === "claude:compact", "native CLI commands rank ahead of skills on bare `/`");
-  const compactMatch = filterCommands(manyEntries, "comp");
-  assert(compactMatch.length === 1 && compactMatch[0]?.commandId === "claude:compact", "prefix query matches /compact");
+  const misleadingEntry = { ...manyEntries[0]!, commandId: "skill:other", displayName: "/other", nativeSpelling: "/other", description: "Compact conversation history" };
+  const compactMatch = filterCommands([...manyEntries, misleadingEntry], "comp");
+  assert(compactMatch.length === 1 && compactMatch[0]?.commandId === "claude:compact", "prefix query matches /compact without unrelated description matches");
+  assert(filterCommands([misleadingEntry], "compact").length === 0, "description text does not create command candidates");
+  const short = { ...misleadingEntry, commandId: "ui", nativeSpelling: "/ui", displayName: "/ui" };
+  const longer = { ...misleadingEntry, commandId: "ui-uitk", nativeSpelling: "/ui-uitk", displayName: "/ui-uitk" };
+  const prefixItems = filterCommands([longer, short], "ui");
+  assert(prefixItems.length === 2 && prefixItems[0]?.commandId === "ui", "exact command ranks before its longer prefix match");
+  const exactInvocation = matchCommandInvocation("/ui", [short, longer]);
+  assert(exactInvocation?.kind === "match" && exactInvocation.entry.commandId === "ui", "exact command remains invokable when a longer command shares its prefix");
   passed += 1;
 
   return { passed };

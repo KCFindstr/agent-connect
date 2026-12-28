@@ -10,19 +10,23 @@ import { useCallback, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatMessageEntry } from "../../services";
 import { podThreadKey } from "../../services";
-import { useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore } from "../../stores";
+import { useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore, useSeatApprovals } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
+import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
+import type { ApprovalSurface } from "../inspector/approvals/useApprovalSurface";
 import { draftKey } from "../inspector/composer/drafts";
 import { editResendChatMessage } from "../inspector/composer/editResendMessage";
-import { ChatTimeline } from "../shared/ChatTimeline";
+import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
+import type { Conversation } from "../shared/conversations";
+import { approvalWaitsIn } from "../shared/conversations";
 import { pendingTurnSince } from "../shared/workSummary";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
 import { CollaborationModeSwitcher } from "./CollaborationModeSwitcher";
 import { IntegratorQueueCard } from "./IntegratorQueueCard";
 import { PodIdentityHeader } from "./PodIdentityHeader";
 
-export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; header?: ReactNode }): ReactElement {
+export function ProjectTalkPane({ projectId, header, surface = "inspector" }: { projectId: ProjectId; header?: ReactNode; surface?: ApprovalSurface }): ReactElement {
   const { t } = useI18n();
   const pod = usePod(projectId);
   const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, projectId));
@@ -31,9 +35,17 @@ export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; h
   const threadKey = pod ? podThreadKey(pod.id) : null;
   const feed = useChatThread(threadKey);
   const pendingSubmittedAt = useGuildStore((state) => (threadKey ? (state.pendingSubmitByThread[threadKey]?.startedAt ?? null) : null));
+  const { nearBottomRef, attachRef } = useScrollerNearBottom();
+  const conversation = useMemo<Conversation>(() => ({ kind: "pod", projectId }), [projectId]);
   const pendingSince = useMemo(
-    () => (pod ? pendingTurnSince(feed, coordinatorRuntime, { kind: "pod", projectId: pod.id }, pendingSubmittedAt) : null),
-    [pod, feed, coordinatorRuntime, pendingSubmittedAt],
+    () => (pod ? pendingTurnSince(feed, coordinatorRuntime, conversation, pendingSubmittedAt) : null),
+    [pod, feed, coordinatorRuntime, conversation, pendingSubmittedAt],
+  );
+  const seatRequests = useSeatApprovals(coordinator?.seatId ?? null, null);
+  const activeOperation = coordinatorRuntime?.activeOperation ?? null;
+  const approvals = useMemo(
+    () => seatRequests.filter((approval) => approvalWaitsIn(approval, activeOperation, conversation)),
+    [seatRequests, activeOperation, conversation],
   );
   const hasOlder = useGuildStore((state) => (threadKey ? (state.chatCursorByThread[threadKey] ?? null) !== null : false));
   const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
@@ -114,10 +126,11 @@ export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; h
       <PodIdentityHeader pod={pod} />
       <CollaborationModeSwitcher key={pod.id} pod={pod} collapsible />
       <IntegratorQueueCard pod={pod} />
-      <section className="flex min-h-0 flex-1 flex-col gap-2">
+      <section ref={attachRef} className="flex min-h-0 flex-1 flex-col gap-2">
         <h3 className="pcr-display text-[13px] text-ink-soft">{t("projectTalk.feed")}</h3>
         <ChatTimeline
           entries={feed}
+          nearBottomRef={nearBottomRef}
           richContext={richContext}
           hasOlder={hasOlder}
           loadingOlder={loadingOlder}
@@ -128,6 +141,15 @@ export function ProjectTalkPane({ projectId, header }: { projectId: ProjectId; h
           onSetQuotaResume={coordinator && canInterruptTurn ? handleSetQuotaResume : undefined}
           pendingSince={pendingSince}
         />
+        {coordinator ? (
+          <InlineApprovalsSection
+            seatId={coordinator.seatId}
+            approvals={approvals}
+            focusedApprovalId={null}
+            nearBottomRef={nearBottomRef}
+            surface={surface}
+          />
+        ) : null}
       </section>
     </WorkbenchPaneLayout>
   );

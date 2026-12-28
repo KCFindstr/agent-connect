@@ -1,7 +1,7 @@
-import type { ApprovalRecord, OperationRecord, SeatRuntimeSnapshot } from "@acr/shared-types";
+import type { ApprovalRecord, OperationRecord, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 
 import { SUMMARY_OP_ID_PREFIX } from "../../services/companionSnapshot";
-import { canInterrupt, isSeatTurnRunning, resolveLeadStopTarget } from "./useSeatControls";
+import { canInterrupt, isSeatTurnRunning, resolveStopTarget } from "./seatStopTarget";
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(`useSeatControls.test: ${message}`);
@@ -71,6 +71,23 @@ function makeApproval(
   };
 }
 
+function makeChild(childId: string, lifecycleState: SubagentSummary["lifecycleState"]): SubagentSummary {
+  return {
+    childId,
+    parentSeatId: "seat-claude",
+    nickname: childId,
+    roleLabel: "worker",
+    nativeThreadId: childId,
+    interactionTier: "direct_native_thread",
+    supportedActions: ["direct_chat", "cancel"],
+    depth: 1,
+    statusLabel: "",
+    activeTool: null,
+    pendingApprovalCount: 0,
+    lifecycleState,
+  };
+}
+
 export function runSeatControlsTests(): { passed: number } {
   // 1) Active autonomous wake with turn ID is recognized and binds its exact wake ID.
   const autoWake = makeRuntime({
@@ -81,9 +98,9 @@ export function runSeatControlsTests(): { passed: number } {
   assert(isSeatTurnRunning(autoWake), "autonomous wake with turn ID is recognized as running");
   assert(canInterrupt(autoWake, true, "full"), "full runtime offers interrupt during autonomous wake");
   assert(!canInterrupt(autoWake, false, "full"), "disabled capability still suppresses interrupt");
-  const autoTarget = resolveLeadStopTarget(autoWake);
+  const autoTarget = resolveStopTarget(autoWake);
   assert(
-    autoTarget?.kind === "autonomous" && autoTarget.expectedTurnId === "claude-wake-1",
+    autoTarget?.expectedOperationId === null && autoTarget.expectedTurnId === "claude-wake-1",
     "autonomous wake target carries its exact turn ID",
   );
 
@@ -94,9 +111,9 @@ export function runSeatControlsTests(): { passed: number } {
     activeAutonomousTurnId: null,
     pendingApprovals: [makeApproval(null, "pending", "wake-appr-W")],
   });
-  const apprTarget = resolveLeadStopTarget(leadApprovalFirst);
+  const apprTarget = resolveStopTarget(leadApprovalFirst);
   assert(
-    apprTarget?.kind === "autonomous" && apprTarget.expectedTurnId === "wake-appr-W",
+    apprTarget?.expectedOperationId === null && apprTarget.expectedTurnId === "wake-appr-W",
     "lead approval ahead of chat binds its turnId",
   );
   assert(canInterrupt(leadApprovalFirst, true, "full"), "canInterrupt true while lead awaits approval with turnId");
@@ -107,7 +124,7 @@ export function runSeatControlsTests(): { passed: number } {
     pendingApprovals: [makeApproval(null, "pending", null)],
   });
   assert(
-    resolveLeadStopTarget(leadApprovalWithoutTurnId) === null && !canInterrupt(leadApprovalWithoutTurnId, true, "full"),
+    resolveStopTarget(leadApprovalWithoutTurnId) === null && !canInterrupt(leadApprovalWithoutTurnId, true, "full"),
     "lead approval without turnId must not offer untargeted stop in full mode",
   );
 
@@ -117,7 +134,7 @@ export function runSeatControlsTests(): { passed: number } {
     activeAutonomousTurnId: null,
   });
   assert(
-    resolveLeadStopTarget(animationWithoutId) === null && !canInterrupt(animationWithoutId, true, "full"),
+    resolveStopTarget(animationWithoutId) === null && !canInterrupt(animationWithoutId, true, "full"),
     "bare running_turn animation without operation or turnId must not allow untargeted stop",
   );
 
@@ -127,7 +144,7 @@ export function runSeatControlsTests(): { passed: number } {
     pendingApprovals: [makeApproval("sub-1", "pending", "child-turn-7")],
   });
   assert(
-    resolveLeadStopTarget(childApprovalOnly) === null && !canInterrupt(childApprovalOnly, true, "full"),
+    resolveStopTarget(childApprovalOnly) === null && !canInterrupt(childApprovalOnly, true, "full"),
     "subagent approval turnId must never be borrowed for lead stop",
   );
 
@@ -162,7 +179,7 @@ export function runSeatControlsTests(): { passed: number } {
   for (const state of ["dispatching", "accepted", "cancelling"] as const) {
     const human = makeRuntime({ derivedAnimation: "ready_hot", activeOperation: makeOp(state, state === "dispatching" ? null : "human-1") });
     assert(isSeatTurnRunning(human) && canInterrupt(human, true, "full"), `active op (${state}) is interruptible`);
-    const target = resolveLeadStopTarget(human);
+    const target = resolveStopTarget(human);
     assert(
       target?.expectedOperationId === "op-1" && target.expectedTurnId === (state === "dispatching" ? null : "human-1"),
       `active op (${state}) names itself, with its turn once it has one`,
@@ -175,11 +192,49 @@ export function runSeatControlsTests(): { passed: number } {
   assert(canInterrupt(null, true, "summary"), "summary runtime delegates to daemon");
   assert(!canInterrupt(null, true, "full"), "null full runtime is not interruptible");
   const summary = makeRuntime({ activeOperation: { ...makeOp("accepted"), opId: `${SUMMARY_OP_ID_PREFIX}seat-claude:turn-1` } });
-  const summaryTarget = resolveLeadStopTarget(summary);
+  const summaryTarget = resolveStopTarget(summary);
   assert(
     summaryTarget?.expectedOperationId === null && summaryTarget.expectedTurnId === "turn-1",
     "a summary view names the turn, never its made-up operation ID",
   );
 
-  return { passed: 5 };
+  // 6) A stop names the conversation the turn runs in. The seat runs one turn, so its own controls follow it.
+  const chat = { kind: "seat" } as const;
+  const scout = { kind: "child", childId: "c1" } as const;
+  const other = { kind: "child", childId: "c2" } as const;
+  const talk = { kind: "pod", projectId: "pod-1" } as const;
+  assert(
+    !canInterrupt(null, true, "summary", chat) && !canInterrupt(null, true, "summary", talk),
+    "a summary without a turn cannot authorize a conversation-specific stop",
+  );
+  const scoutThread = { kind: "child", childId: "c1", nativeThreadId: "c1" } as const;
+  const directTurn = makeRuntime({
+    activeOperation: { ...makeOp("accepted", "child-turn"), kind: "subagent_direct_turn", targetThread: scoutThread },
+    subagents: [makeChild("c1", "running"), makeChild("c2", "running"), makeChild("c3", "idle")],
+  });
+  assert(resolveStopTarget(directTurn, chat) === null && !canInterrupt(directTurn, true, "full", chat), "an idle main chat offers no stop for a subagent's turn");
+  assert(!canInterrupt(directTurn, true, "summary", chat), "a summary view does not send an untargeted stop for a turn it shows elsewhere");
+  for (const target of [resolveStopTarget(directTurn, scout), resolveStopTarget(directTurn)]) {
+    assert(
+      target?.threadScope.kind === "child" && target.threadScope.childId === "c1" && target.expectedOperationId === "op-1" && target.expectedTurnId === "child-turn",
+      "the subagent's own chat and the seat's controls name the subagent's thread",
+    );
+  }
+  const background = resolveStopTarget(directTurn, other);
+  assert(
+    background?.threadScope.kind === "child" && background.threadScope.childId === "c2" && background.expectedTurnId === null,
+    "a background subagent is stopped by its own thread, never with another turn's ID",
+  );
+  assert(resolveStopTarget(directTurn, { kind: "child", childId: "c3" }) === null, "an idle subagent has nothing to stop");
+
+  const projectTalk = makeRuntime({
+    activeOperation: { ...makeOp("accepted"), kind: "project_talk", targetThread: { kind: "lead" } },
+    pendingApprovals: [makeApproval(null, "pending", "turn-1")],
+  });
+  assert(resolveStopTarget(projectTalk, chat) === null, "the main chat does not stop Project Talk, even through its approval");
+  assert(resolveStopTarget(projectTalk, talk)?.expectedOperationId === "op-1", "Project Talk stops its own turn");
+  const promptTurn = makeRuntime({ activeOperation: makeOp("accepted") });
+  assert(resolveStopTarget(promptTurn, chat) !== null && resolveStopTarget(promptTurn, talk) === null, "Project Talk does not stop a main chat turn");
+
+  return { passed: 6 };
 }

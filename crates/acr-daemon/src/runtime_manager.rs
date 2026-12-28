@@ -47,9 +47,11 @@ use crate::ipc::LocalIpcAuthStore;
 mod approvals;
 mod auto_wake;
 mod btw;
+mod dispatch;
 mod forks;
 mod inbox;
 mod pinned;
+mod prediction;
 mod quota;
 mod session_events;
 
@@ -59,6 +61,7 @@ struct LiveSessionHandle {
     /// The operation whose turn runs here. `None` between prompts, when only the CLI itself can
     /// start a turn.
     operation_id: Option<OperationId>,
+    target_thread: ThreadScope,
     canonical_cwd: String,
     trust_profile: acr_core::domain::TrustProfile,
     active_turn_id: Arc<RwLock<Option<String>>>,
@@ -168,6 +171,7 @@ pub struct RuntimeManager {
     scheduled_wake_pass: Mutex<()>,
     /// Active ephemeral read-only `/btw` side questions keyed by `btw_id`.
     active_btws: Arc<Mutex<HashMap<String, btw::ActiveBtw>>>,
+    predictions: Mutex<HashMap<SeatId, Arc<prediction::Prediction>>>,
     /// Shared live peer read-only access registry consulted by Claude/ACP drivers (Issue #3).
     peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry,
     /// Serializes peer snapshot resolution & publication so stale refreshes cannot revert
@@ -260,6 +264,7 @@ impl RuntimeManager {
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
             scheduled_wake_pass: Mutex::new(()),
             active_btws: Arc::new(Mutex::new(HashMap::new())),
+            predictions: Mutex::default(),
             peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry::default(),
             peer_refresh_lock: Mutex::new(()),
             coin_signals_tx: std::sync::OnceLock::new(),
@@ -607,6 +612,9 @@ impl RuntimeManager {
         if seat_ids.is_empty() {
             return;
         }
+        for id in seat_ids {
+            self.forget_prediction(id).await;
+        }
         let mut active_conns: HashMap<SeatId, Vec<String>> = HashMap::new();
         {
             let sessions = self.live_sessions.read().await;
@@ -765,6 +773,7 @@ impl RuntimeManager {
             self.refresh_peer_read_access().await;
             return;
         }
+        self.forget_prediction(seat_id).await;
         let broadcast = {
             let mut seats = self.seats.write().await;
             seats.get_mut(seat_id).and_then(|snapshot| {
@@ -1452,6 +1461,7 @@ impl RuntimeManager {
         &self,
         principal: &acr_core::policy::Principal,
         seat_id: &SeatId,
+        thread: &ThreadScope,
         expected: &ExpectedTurn,
         request_id: &str,
     ) -> CoreResult<bool> {
@@ -1459,7 +1469,7 @@ impl RuntimeManager {
             return Ok(false);
         };
         self.store
-            .request_dispatching_stop(principal, seat_id, op_id, request_id)
+            .request_dispatching_stop(principal, seat_id, op_id, thread, request_id)
             .await
     }
 
@@ -1505,16 +1515,23 @@ impl RuntimeManager {
             let live = guard.get(seat_id);
             // The prompt has no session yet, or a wake still holds it. Under this lock the prompt
             // cannot register one, and the dispatcher looks for a stop after it does.
-            let stopped_early = !for_child
-                && live.and_then(|h| h.operation_id.as_ref()) != expected.operation_id.as_ref()
+            let stopped_early = live.and_then(|h| h.operation_id.as_ref())
+                != expected.operation_id.as_ref()
                 && self
-                    .record_early_stop(principal, seat_id, &expected, &correlation_id)
+                    .record_early_stop(
+                        principal,
+                        seat_id,
+                        &target_thread,
+                        &expected,
+                        &correlation_id,
+                    )
                     .await?;
             let live = live.map(|h| {
                 (
                     Arc::clone(&h.session),
                     h.fence.clone(),
                     h.operation_id.clone(),
+                    h.target_thread.clone(),
                     Arc::clone(&h.active_turn_id),
                 )
             });
@@ -1524,19 +1541,65 @@ impl RuntimeManager {
             self.refresh_prompt_queue(seat_id).await;
             return Ok(true);
         }
-        let Some((session, fence, live_operation_id, active_turn_lock)) = maybe_live else {
+        let Some((session, fence, live_operation_id, live_thread, active_turn_lock)) = maybe_live
+        else {
             return self.nothing_to_interrupt(seat_id, &expected).await;
         };
 
-        // Child work may outlive the lead. Never read or mark the lead operation for it.
+        // A managed child has an operation and follows the same ACK boundary as the
+        // lead. A background child instead belongs to the driver's live lineage.
         if for_child {
             self.store.authorize_child_stop(principal, seat_id).await?;
-            let Some(turn_id) = session
-                .child_turn_id(&target_thread)
-                .await
-                .map_err(|err| CoreError::rejected(RejectionCode::Conflict, err.to_string()))?
-            else {
-                return Ok(false);
+            let (target_thread, turn_id) = if expected.operation_id.is_some() {
+                if expected.operation_id != live_operation_id
+                    || !thread_scope_matches(&target_thread, &live_thread)
+                {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Conflict,
+                        "Subagent operation changed",
+                    ));
+                }
+                let active = active_turn_lock.read().await;
+                let Some(turn_id) = active.clone() else {
+                    let recorded = self
+                        .record_early_stop(
+                            principal,
+                            seat_id,
+                            &target_thread,
+                            &expected,
+                            &correlation_id,
+                        )
+                        .await?;
+                    drop(active);
+                    if recorded {
+                        self.refresh_prompt_queue(seat_id).await;
+                        return Ok(true);
+                    }
+                    return self.nothing_to_interrupt(seat_id, &expected).await;
+                };
+                (live_thread, turn_id)
+            } else {
+                // Summary clients can omit the native thread ID.
+                let scope = if thread_scope_matches(&target_thread, &live_thread)
+                    && matches!(
+                        live_thread,
+                        ThreadScope::Child {
+                            native_thread_id: Some(_),
+                            ..
+                        }
+                    ) {
+                    live_thread
+                } else {
+                    target_thread
+                };
+                let Some(turn_id) = session
+                    .child_turn_id(&scope)
+                    .await
+                    .map_err(|err| CoreError::rejected(RejectionCode::Conflict, err.to_string()))?
+                else {
+                    return Ok(false);
+                };
+                (scope, turn_id)
             };
             if expected
                 .turn_id
@@ -1574,6 +1637,12 @@ impl RuntimeManager {
             return Ok(true);
         }
 
+        if live_thread != ThreadScope::Lead {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "The current operation belongs to a child",
+            ));
+        }
         let live_turn = active_turn_lock.read().await;
         // The turn that runs here may be another prompt's, or a wake that the expected prompt is
         // still waiting for. Stopping either would stop work the user did not point at.
@@ -1585,7 +1654,13 @@ impl RuntimeManager {
             // write half of this lock when the turn starts.
             let stopped_early = live_operation_id == expected.operation_id
                 && self
-                    .record_early_stop(principal, seat_id, &expected, &correlation_id)
+                    .record_early_stop(
+                        principal,
+                        seat_id,
+                        &target_thread,
+                        &expected,
+                        &correlation_id,
+                    )
                     .await?;
             drop(live_turn);
             if stopped_early {
@@ -2197,1825 +2272,6 @@ impl RuntimeManager {
             .await;
     }
 
-    async fn dispatch_one_operation(
-        self: &Arc<Self>,
-        op: OperationRecord,
-        intent: PersistedDispatchIntent,
-        mut shutdown_rx: broadcast::Receiver<()>,
-    ) {
-        // Acquire per-seat supervisor lock for the entire session lifecycle through cleanup (P0-01).
-        let seat_lock = self.seat_supervisor_lock(&op.seat_id).await;
-        let _seat_guard = seat_lock.lock_owned().await;
-        let retirement = self.retirement_signal(&op.seat_id).await;
-
-        let seat = match self.store.get_seat(&op.seat_id).await {
-            Ok(s) => s,
-            Err(err) => {
-                self.settle_pre_send_failure(&op.op_id, &format!("seat lookup failed: {err}"))
-                    .await;
-                return;
-            }
-        };
-        if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
-            self.settle_pre_send_failure(&op.op_id, "seat is retired")
-                .await;
-            return;
-        }
-        let policy_guard = self.lock_project_policy(&seat.project_id).await;
-        let seat = match self.store.get_seat(&op.seat_id).await {
-            Ok(seat) => seat,
-            Err(err) => {
-                self.settle_pre_send_failure(&op.op_id, &format!("seat lookup failed: {err}"))
-                    .await;
-                return;
-            }
-        };
-        let project = match self.store.get_project(&seat.project_id).await {
-            Ok(p) => p,
-            Err(err) => {
-                self.settle_pre_send_failure(&op.op_id, &format!("project lookup failed: {err}"))
-                    .await;
-                return;
-            }
-        };
-
-        // Validate RegistryCommand target seat matches resolved dispatch seat (P1-04).
-        if let PromptInputEnvelope::RegistryCommand { ref request } = intent.input {
-            if request.target_seat_id != seat.seat_id {
-                self.settle_pre_send_failure(
-                    &op.op_id,
-                    "registry command targetSeatId does not match dispatch seat",
-                )
-                .await;
-                return;
-            }
-        }
-        // Reject steer targeting an expected_turn_id when no live session is active on this seat (P1-03).
-        if intent.expected_turn_id.is_some()
-            && !self.live_sessions.read().await.contains_key(&seat.seat_id)
-        {
-            self.settle_pre_send_failure(
-                &op.op_id,
-                "cannot steer expected_turn_id without an active live turn session",
-            )
-            .await;
-            return;
-        }
-
-        if project
-            .repo_trust_hash
-            .as_deref()
-            .is_some_and(acr_core::management::is_workspace_review_hash)
-        {
-            let identity = project.repo_path.as_deref().and_then(|path| {
-                crate::workspaces::project_directory_identity(std::path::Path::new(path)).ok()
-            });
-            let matches = match identity {
-                Some(identity) => {
-                    self.store
-                        .verify_project_trust_identity(&project, &identity)
-                        .await
-                }
-                None => {
-                    let message = "project folder could not be read";
-                    let code = RejectionCode::WorkspaceUnreadable;
-                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                        daemon_epoch: self.store.daemon_epoch(),
-                        seat_id: op.seat_id.clone(),
-                        rejection: CoreError::rejected(code, message).to_wire_rejection(),
-                    });
-                    self.settle_pre_send_rejection(&op.op_id, message, code)
-                        .await;
-                    return;
-                }
-            };
-            match matches {
-                Ok(true) => {}
-                Ok(false) => {
-                    if self
-                        .store
-                        .save_project_trust(&project, None, None, &Default::default())
-                        .await
-                        .is_ok()
-                    {
-                        let _ = self.interrupt_project_for_trust(&project.id).await;
-                        self.invalidate_project_resume_bindings(&project.id).await;
-                        let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
-                            daemon_epoch: self.store.daemon_epoch(),
-                            reason: "project_trust_changed".into(),
-                        });
-                    }
-                    self.settle_pre_send_rejection(
-                        &op.op_id,
-                        "project folder identity changed",
-                        RejectionCode::UntrustedWorkspace,
-                    )
-                    .await;
-                    return;
-                }
-                Err(err) => {
-                    self.refuse_launch(&op, err).await;
-                    return;
-                }
-            }
-        }
-
-        let prompt_files = match self.stage_prompt_files(&op.op_id).await {
-            Ok(files) => files,
-            Err(error) => {
-                let rejection = error.to_wire_rejection();
-                self.settle_pre_send_rejection(&op.op_id, &rejection.message, rejection.code)
-                    .await;
-                let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                    daemon_epoch: self.store.daemon_epoch(),
-                    seat_id: op.seat_id.clone(),
-                    rejection,
-                });
-                return;
-            }
-        };
-
-        let trust_profile = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
-        // Load persisted GuildSettings.locale for localized World Skill, Project-Talk & relay prompts (#11).
-        let locale = self
-            .store
-            .load_guild_settings()
-            .await
-            .map(|s| s.locale)
-            .unwrap_or_else(|_| DEFAULT_LOCALE.to_string());
-        let canonical_locale = acr_core::prompt_templates::normalize_locale(&locale);
-        let persona = self
-            .store
-            .seat_persona(&seat.seat_id)
-            .await
-            .unwrap_or_default();
-        let persona_section = persona
-            .as_ref()
-            .and_then(|record| record.persona.as_ref())
-            .and_then(|persona| {
-                acr_core::persona::render_section(persona, seat.autonomy_mode, &locale)
-            });
-
-        // If this seat already has a live pinned session (holding timers/schedules/background
-        // tasks), reuse it when config and project policy_revision still match so running
-        // background jobs stay alive without carrying a stale SeatMcp fence.
-        let reused_pinned = if let Some(pinned) = self.take_pinned_session(&seat.seat_id).await {
-            if is_pinned_session_compatible(
-                &pinned,
-                &seat,
-                trust_profile,
-                canonical_locale,
-                project.policy_revision,
-            ) {
-                Some(pinned)
-            } else {
-                self.teardown_pinned_resources(pinned).await;
-                None
-            }
-        } else {
-            None
-        };
-
-        let (
-            session,
-            mut channels,
-            fence,
-            cwd,
-            leased_worktree,
-            mcp_config_path,
-            world_skill_dir,
-            current_briefing,
-            isolate_project_config,
-            pre_spawn_marker,
-            active_worktree,
-            resumed_session,
-            session_policy_revision,
-        ) = if let Some(pinned) = reused_pinned {
-            if !intent.mentions.is_empty() {
-                if let Err(err) = crate::file_mentions::validate_paths(
-                    std::path::Path::new(&pinned.cwd),
-                    &intent.mentions,
-                ) {
-                    self.park_pinned_session(pinned, shutdown_rx.resubscribe())
-                        .await;
-                    self.refuse_launch(&op, err).await;
-                    return;
-                }
-            }
-            if matches!(&intent.input, PromptInputEnvelope::RegistryCommand { request } if acr_core::command_registry::skill_name(&request.command_id).is_some())
-            {
-                let scoped = if let Some(catalogs) = self.command_catalogs.read().await.clone() {
-                    catalogs
-                        .read()
-                        .await
-                        .get(&seat.seat_id)
-                        .is_some_and(|catalog| catalog.native_trust == Some(trust_profile))
-                } else {
-                    false
-                };
-                if !scoped {
-                    self.park_pinned_session(pinned, shutdown_rx.resubscribe())
-                        .await;
-                    self.settle_pre_send_rejection(
-                        &op.op_id,
-                        "Skill trust changed before dispatch",
-                        RejectionCode::UntrustedWorkspace,
-                    )
-                    .await;
-                    return;
-                }
-            }
-            let _ = self
-                .store
-                .note_turn_options(&op.op_id, &seat.model_slug, seat.effort.as_deref())
-                .await;
-            let resumed = pinned
-                .conversation
-                .clone()
-                .or_else(|| pinned.fence.harness_session_id.clone());
-            (
-                pinned.session,
-                pinned.channels,
-                pinned.fence,
-                pinned.cwd,
-                pinned.leased_worktree,
-                pinned.mcp_config_path,
-                pinned.world_skill_dir,
-                pinned.briefing,
-                pinned.isolate_project_config,
-                pinned.pre_spawn_marker,
-                pinned.active_worktree,
-                resumed,
-                pinned.policy_revision,
-            )
-        } else {
-            let workspace = match crate::workspaces::choose_workspace(
-                &self.store,
-                &self.worktrees,
-                &seat,
-                &project,
-            )
-            .await
-            {
-                Ok(workspace) => workspace,
-                Err(err) => {
-                    self.refuse_launch(&op, err).await;
-                    return;
-                }
-            };
-            let cwd = workspace.path.clone();
-            let active_worktree = Some(cwd.clone());
-            if !intent.mentions.is_empty() {
-                if let Err(err) = crate::file_mentions::validate_paths(
-                    std::path::Path::new(&cwd),
-                    &intent.mentions,
-                ) {
-                    self.refuse_launch(&op, err).await;
-                    return;
-                }
-            }
-
-            if matches!(&intent.input, PromptInputEnvelope::RegistryCommand { request } if acr_core::command_registry::skill_name(&request.command_id).is_some())
-            {
-                let scoped = if let Some(catalogs) = self.command_catalogs.read().await.clone() {
-                    catalogs
-                        .read()
-                        .await
-                        .get(&seat.seat_id)
-                        .is_some_and(|catalog| catalog.native_trust == Some(trust_profile))
-                } else {
-                    false
-                };
-                if !scoped {
-                    self.settle_pre_send_rejection(
-                        &op.op_id,
-                        "Skill trust changed before dispatch",
-                        RejectionCode::UntrustedWorkspace,
-                    )
-                    .await;
-                    return;
-                }
-            }
-
-            let driver = self.drivers.read().await.get(seat.harness);
-            let Some(driver) = driver else {
-                self.settle_pre_send_failure(&op.op_id, "no driver registered for seat harness")
-                    .await;
-                return;
-            };
-
-            let conn_gen = self.next_conn_gen.fetch_add(1, Ordering::SeqCst);
-            let connection_id = format!("conn-{}-{}", seat.seat_id, Uuid::new_v4().simple());
-            let daemon_epoch = self.store.daemon_epoch();
-            let port_base = match self.allocate_seat_port_base(&seat.seat_id).await {
-                Ok(p) => p,
-                Err(err) => {
-                    self.settle_pre_send_failure(
-                        &op.op_id,
-                        &format!("port allocation failed: {err}"),
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            // A native session is bound to its working folder and trust profile.
-            let cached_resume = self
-                .resume_bindings
-                .read()
-                .await
-                .get(&seat.seat_id)
-                .cloned();
-            let mut prior_resume = if seat.trust_profile != trust_profile {
-                self.resume_bindings.write().await.remove(&seat.seat_id);
-                None
-            } else {
-                match cached_resume {
-                    Some(b) if b.canonical_cwd == cwd && b.trust_profile == trust_profile => {
-                        Some(b)
-                    }
-                    stale_or_none => {
-                        if stale_or_none.is_some() {
-                            self.resume_bindings.write().await.remove(&seat.seat_id);
-                        }
-                        match self.store.load_latest_resume_tuple(&seat.seat_id).await {
-                            Ok(Some((sid, prev_cwd, prev_profile)))
-                                if prev_cwd == cwd && prev_profile == trust_profile =>
-                            {
-                                let b = ResumeBinding {
-                                    claude_fork: None,
-                                    harness_session_id: sid,
-                                    canonical_cwd: prev_cwd,
-                                    trust_profile: prev_profile,
-                                    fork_session: false,
-                                };
-                                self.resume_bindings
-                                    .write()
-                                    .await
-                                    .insert(seat.seat_id.clone(), b.clone());
-                                Some(b)
-                            }
-                            _ => None,
-                        }
-                    }
-                }
-            };
-
-            if prior_resume.is_none() {
-                match self.store.load_seat_fork_origin(&seat.seat_id).await {
-                    Ok(Some(fork)) => {
-                        if fork.trust_profile == trust_profile {
-                            prior_resume = Some(forks::binding(fork, &cwd));
-                        } else {
-                            self.record_fork_trust_changed_notice(&seat, &op.op_id, &locale)
-                                .await;
-                            self.settle_pre_send_rejection(
-                                &op.op_id,
-                                "Project trust changed since the fork. Restore the previous trust setting or add a new agent.",
-                                RejectionCode::UntrustedWorkspace,
-                            )
-                            .await;
-                            return;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.settle_pre_send_failure(
-                            &op.op_id,
-                            &format!("Could not read native fork: {error}"),
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            }
-
-            if seat.harness == HarnessKind::ClaudeCode {
-                match self.store.pending_claude_rewind(&seat.seat_id).await {
-                    Ok(Some(rewind)) => {
-                        if prior_resume.as_ref().is_some_and(|binding| {
-                            binding.harness_session_id == rewind.source_session
-                        }) {
-                            prior_resume = match (prior_resume, rewind.resume_at) {
-                                (Some(mut binding), Some(resume_at)) => {
-                                    binding.claude_fork = Some(acr_drivers::protocol::ClaudeFork {
-                                        resume_at: Some(resume_at),
-                                        session_id: rewind.fork_id,
-                                    });
-                                    Some(binding)
-                                }
-                                _ => None,
-                            };
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.settle_pre_send_failure(
-                            &op.op_id,
-                            &format!("Could not read native conversation binding: {error}"),
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            }
-
-            // A stopped turn continues only in its own conversation, never in a new or forked one.
-            if op.kind == OperationKind::QuotaResume
-                && !prior_resume.as_ref().is_some_and(|binding| {
-                    binding.claude_fork.is_none()
-                        && !binding.fork_session
-                        && op.harness_session_id.as_ref() == Some(&binding.harness_session_id)
-                })
-            {
-                self.settle_pre_send_rejection(
-                    &op.op_id,
-                    "The conversation of the stopped turn is gone",
-                    RejectionCode::Conflict,
-                )
-                .await;
-                return;
-            }
-
-            // Issue a real per-session seat MCP bootstrap nonce + owner-only config file (P0-08)
-            // and localized out-of-repo World Skill directory (`world_prompt.txt`).
-            let (mcp_config_path, session_policy_revision) = self
-                .provision_seat_mcp_config(
-                    &seat.seat_id,
-                    &connection_id,
-                    daemon_epoch,
-                    conn_gen,
-                    project.policy_revision,
-                )
-                .await;
-            let launch_prompt = crate::briefing::world_prompt(
-                &locale,
-                project.collaboration_mode,
-                seat.autonomy_mode,
-                persona_section.as_deref(),
-                Some(&cwd),
-                (workspace.kind == acr_core::runtime::WorkspaceKind::Worktree)
-                    .then_some((&workspace.branch_ref, &workspace.base_oid)),
-            );
-            let world_skill_dir = self
-                .provision_world_skill_dir(&connection_id, &launch_prompt)
-                .await;
-            let resumed_session = prior_resume
-                .as_ref()
-                .map(|resume| resume.harness_session_id.clone());
-
-            let launch_req = DriverLaunchRequest {
-                connection_id: connection_id.clone(),
-                seat_id: seat.seat_id.clone(),
-                harness: seat.harness,
-                daemon_epoch,
-                conn_gen,
-                canonical_cwd: cwd.clone(),
-                model_slug: seat.model_slug.clone(),
-                effort: seat.effort.clone(),
-                approval_mode: if seat.trust_profile == trust_profile {
-                    seat.approval_mode
-                } else {
-                    acr_core::domain::ApprovalMode::Manual
-                },
-                autonomy_mode: seat.autonomy_mode,
-                collaboration_mode: project.collaboration_mode,
-                trust_profile,
-                resume_binding: prior_resume,
-                mcp_config_path: mcp_config_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                world_skill_dir: world_skill_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                port_base,
-                env_allowlist: BTreeMap::new(),
-            };
-
-            let _ = self
-                .store
-                .note_turn_options(
-                    &op.op_id,
-                    &launch_req.model_slug,
-                    launch_req.effort.as_deref(),
-                )
-                .await;
-            let mut current_briefing = crate::briefing::snapshot(
-                &launch_req,
-                persona_section.as_deref(),
-                world_skill_dir.as_ref().map(|_| launch_prompt.as_str()),
-                Vec::new(),
-            );
-            let launch_tools = crate::briefing::world_tools(&launch_req, true);
-            let plan = match driver.prepare_launch(launch_req).await {
-                Ok(p) => p,
-                Err(err) => {
-                    self.back_off_wake_launch(&op).await;
-                    if matches!(err, DriverError::AuthRequired) {
-                        self.record_cli_sign_out(&seat).await;
-                    }
-                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                    tracing::debug!(op_id = %op.op_id, error = %err, "could not prepare harness launch");
-                    self.refuse_launch(&op, err.to_core_error()).await;
-                    return;
-                }
-            };
-
-            // Record the open harness_sessions row & acquire the workspace writer lease BEFORE
-            // `spawn_session` executes ANY child process in the worktree (P0-03).
-            if let Err(err) = self
-                .store
-                .record_harness_session(
-                    &connection_id,
-                    &seat.seat_id,
-                    seat.harness,
-                    plan.verified_cli_version(),
-                    &driver.manifest().schema_hash,
-                    None,
-                    &cwd,
-                    trust_profile,
-                    None,
-                    conn_gen,
-                )
-                .await
-            {
-                cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                self.settle_pre_send_failure(
-                    &op.op_id,
-                    &format!("failed recording harness session: {err}"),
-                )
-                .await;
-                return;
-            }
-
-            let pre_spawn_marker = format!("pre-spawn:{connection_id}");
-            let leased_worktree = if let Some(ref wt_path) = active_worktree {
-                if let Err(err) = self
-                    .store
-                    .acquire_worktree_lease(
-                        &seat.seat_id,
-                        &workspace.repo_common_dir,
-                        wt_path,
-                        &workspace.branch_ref,
-                        &workspace.base_oid,
-                        &connection_id,
-                        Some(&pre_spawn_marker),
-                    )
-                    .await
-                {
-                    let _ = self.store.close_harness_session(&connection_id).await;
-                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                    self.handle_lease_acquisition_failure(&op, err).await;
-                    return;
-                }
-                true
-            } else {
-                false
-            };
-
-            let project_settings_change = crate::project_settings::change_for_launch(
-                &self.store,
-                &project,
-                seat.harness,
-                trust_profile,
-                &cwd,
-            )
-            .await;
-            // Project settings changes are visual notices only: never isolate or restrict native
-            // harness MCPs, skills, hooks, plugins, or settings.
-            let isolate_project_config = false;
-            let (session_box, mut channels) = match driver.spawn_session(plan).await {
-                Ok(pair) => pair,
-                Err(DriverError::PostSpawnFailed {
-                    reason,
-                    rejection_code,
-                    termination_proof,
-                }) => {
-                    self.back_off_wake_launch(&op).await;
-                    if reason == DriverError::AuthRequired.to_string() {
-                        self.record_cli_sign_out(&seat).await;
-                    }
-                    let unsupported_model = reason
-                        == DriverError::HarnessRejected(RejectionCode::UnsupportedModel)
-                            .to_string();
-                    if let Some(code) = rejection_code {
-                        let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                            daemon_epoch,
-                            seat_id: seat.seat_id.clone(),
-                            rejection: CoreError::rejected(
-                                code,
-                                PROJECT_CONFIG_VERIFICATION_FAILED,
-                            )
-                            .to_wire_rejection(),
-                        });
-                    } else if unsupported_model {
-                        let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                            daemon_epoch,
-                            seat_id: seat.seat_id.clone(),
-                            rejection: CoreError::rejected(
-                                RejectionCode::UnsupportedModel,
-                                format!("The CLI rejected model {}.", seat.model_slug),
-                            )
-                            .to_wire_rejection(),
-                        });
-                    }
-                    // R8 P1 #4: A child process WAS spawned before failure - NEVER fabricate
-                    // `PreSpawnNoProcess`! Only release a workspace lease with a verified OS reap
-                    // proof carrying a real `process_tree_id`; otherwise keep the lease AND op
-                    // fenced as `Indeterminate` so no second writer can enter while the tree may live!
-                    let mut lease_released_cleanly = !leased_worktree;
-                    let mut reap_verified_dead = false;
-                    if let Some(ref proof) = termination_proof {
-                        if proof.verified_dead {
-                            reap_verified_dead = true;
-                            let fence_ok = proof.connection_id == connection_id
-                                && proof
-                                    .fence
-                                    .as_ref()
-                                    .map(|f| {
-                                        f.conn_gen == conn_gen && f.daemon_epoch == daemon_epoch
-                                    })
-                                    .unwrap_or(true);
-                            if leased_worktree && fence_ok {
-                                if let Some(real_tree_id) = proof.process_tree_id.as_deref() {
-                                    if let Ok(sealed) = VerifiedProcessTreeDeath::from_verified_reap(
-                                        connection_id.clone(),
-                                        conn_gen,
-                                        real_tree_id,
-                                        OsReapMechanism::DriverSessionReap,
-                                    ) {
-                                        if self
-                                            .store
-                                            .release_worktree_lease(&seat.seat_id, &sealed)
-                                            .await
-                                            .is_ok()
-                                        {
-                                            lease_released_cleanly = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = self.store.close_harness_session(&connection_id).await;
-                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                    if reap_verified_dead && lease_released_cleanly {
-                        if let Some(code) = rejection_code {
-                            self.settle_pre_send_rejection(
-                                &op.op_id,
-                                PROJECT_CONFIG_VERIFICATION_FAILED,
-                                code,
-                            )
-                            .await;
-                            return;
-                        }
-                        if unsupported_model {
-                            self.update_seat_axes_with_fence(
-                                &seat.seat_id,
-                                TransportState::Faulted,
-                                SessionBindingState::Unbound,
-                                None,
-                                None,
-                                Vec::new(),
-                                None,
-                                Vec::new(),
-                            )
-                            .await;
-                            self.settle_pre_send_rejection(
-                                &op.op_id,
-                                &format!("The CLI rejected model {}.", seat.model_slug),
-                                RejectionCode::UnsupportedModel,
-                            )
-                            .await;
-                            return;
-                        }
-                        self.settle_pre_send_failure(
-                            &op.op_id,
-                            &format!("driver post-spawn bootstrap failed (reaped): {reason}"),
-                        )
-                        .await;
-                    } else {
-                        tracing::error!(
-                            op_id = %op.op_id,
-                            seat_id = %seat.seat_id,
-                            reap_verified_dead,
-                            lease_released_cleanly,
-                            reason = %reason,
-                            "post-spawn teardown unverified; holding lease and marking op Indeterminate"
-                        );
-                        let _ = self
-                            .store
-                            .mark_operation_indeterminate_recovery(&op.op_id)
-                            .await;
-                        if let Ok(updated) = self.store.get_operation(&op.op_id).await {
-                            let held_lease =
-                                active_worktree.as_ref().map(|wt| WorkspaceWriterLease {
-                                    worktree_path: wt.clone(),
-                                    holder_seat_id: seat.seat_id.clone(),
-                                    holder_connection_id: connection_id.clone(),
-                                    lease_epoch: daemon_epoch,
-                                    process_tree_id: Some(pre_spawn_marker.clone()),
-                                    process_tree_verified_dead: false,
-                                    acquired_at: Utc::now(),
-                                    released_at: None,
-                                });
-                            self.update_seat_axes_with_fence(
-                                &seat.seat_id,
-                                TransportState::Faulted,
-                                SessionBindingState::Unbound,
-                                None,
-                                Some(updated),
-                                self.store
-                                    .list_pending_approvals(Some(&seat.seat_id))
-                                    .await
-                                    .unwrap_or_default(),
-                                held_lease,
-                                Vec::new(),
-                            )
-                            .await;
-                        }
-                    }
-                    return;
-                }
-                Err(err) => {
-                    self.back_off_wake_launch(&op).await;
-                    if leased_worktree {
-                        if let Ok(proof) = VerifiedProcessTreeDeath::from_verified_reap(
-                            connection_id.clone(),
-                            conn_gen,
-                            pre_spawn_marker.clone(),
-                            OsReapMechanism::PreSpawnNoProcess,
-                        ) {
-                            let _ = self
-                                .store
-                                .release_worktree_lease(&seat.seat_id, &proof)
-                                .await;
-                        }
-                    }
-                    let _ = self.store.close_harness_session(&connection_id).await;
-                    cleanup_temp_mcp_config(mcp_config_path.as_deref());
-                    cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                    if let DriverError::HarnessRejected(
-                        code @ (RejectionCode::CodexProjectConfigActive
-                        | RejectionCode::UnsupportedModel),
-                    ) = err
-                    {
-                        let reason = if code == RejectionCode::UnsupportedModel {
-                            format!("The CLI rejected model {}.", seat.model_slug)
-                        } else {
-                            PROJECT_CONFIG_VERIFICATION_FAILED.to_owned()
-                        };
-                        let rejection = CoreError::rejected(code, &reason);
-                        let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
-                            daemon_epoch,
-                            seat_id: seat.seat_id.clone(),
-                            rejection: rejection.to_wire_rejection(),
-                        });
-                        self.settle_pre_send_rejection(&op.op_id, &reason, code)
-                            .await;
-                    } else {
-                        self.settle_pre_send_failure(
-                            &op.op_id,
-                            &format!("driver spawn_session failed: {err}"),
-                        )
-                        .await;
-                    }
-                    return;
-                }
-            };
-            let session: Arc<dyn DriverSession> = Arc::from(session_box);
-            if session.fork_fell_back() {
-                self.record_fork_fallback_notice(&seat, &op.op_id, &locale)
-                    .await;
-                // Do not send the prompt to an empty fallback. Preserve the fork for retry.
-                self.teardown_and_finalize(
-                    &seat.seat_id,
-                    &op.op_id,
-                    OperationState::Dispatching,
-                    Some(OperationState::Failed),
-                    None,
-                    None,
-                    &session,
-                    session.fence(),
-                    leased_worktree,
-                    mcp_config_path.as_deref(),
-                    world_skill_dir.as_deref(),
-                )
-                .await;
-                return;
-            }
-            let fence = session.fence().clone();
-            if let Some(snapshot) = self.seats.write().await.get_mut(&seat.seat_id) {
-                snapshot.rewind = Some(rewind_support(seat.harness));
-            }
-            if let Some(ref native_sid) = fence.harness_session_id {
-                if self
-                    .store
-                    .bind_harness_session_id(&fence.connection_id, native_sid)
-                    .await
-                    .is_ok()
-                {
-                    let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
-                }
-            }
-
-            // Register live session so concurrent approval decisions and turn interrupts route
-            // directly to this DriverSession with exact turn fencing (P0-04, FE-P0-07).
-            current_briefing.launch = channels.launch_details.take().unwrap_or_default();
-            self.record_launch_notices(
-                &seat,
-                &fence,
-                &mut current_briefing,
-                project_settings_change,
-            )
-            .await;
-            current_briefing.native_session_id = fence.harness_session_id.clone();
-            current_briefing.actual_model = session.reported_model().await;
-            current_briefing.actual_effort = session.reported_effort();
-            if channels.world_tools_available {
-                current_briefing.tools = launch_tools;
-            }
-            (
-                session,
-                channels,
-                fence,
-                cwd,
-                leased_worktree,
-                mcp_config_path,
-                world_skill_dir,
-                current_briefing,
-                isolate_project_config,
-                pre_spawn_marker,
-                active_worktree,
-                resumed_session,
-                session_policy_revision,
-            )
-        };
-        let live_turn_id = Arc::new(RwLock::new(None));
-        let policy_stop = Arc::new(Notify::new());
-        let (steer_boundary_tx, mut steer_boundary_rx) =
-            mpsc::unbounded_channel::<oneshot::Sender<()>>();
-        self.live_sessions.write().await.insert(
-            seat.seat_id.clone(),
-            LiveSessionHandle {
-                session: Arc::clone(&session),
-                fence: fence.clone(),
-                operation_id: Some(op.op_id.clone()),
-                canonical_cwd: cwd.clone(),
-                trust_profile,
-                active_turn_id: Arc::clone(&live_turn_id),
-                steer_inflight: Arc::new(Mutex::new(())),
-                steer_boundary_tx: Some(steer_boundary_tx),
-                briefing: current_briefing.clone(),
-                isolate_project_config,
-                policy_stop: Arc::clone(&policy_stop),
-            },
-        );
-
-        drop(policy_guard);
-        self.refresh_peer_read_access().await;
-
-        let held_lease_snapshot = active_worktree.as_ref().map(|wt| WorkspaceWriterLease {
-            worktree_path: wt.clone(),
-            holder_seat_id: seat.seat_id.clone(),
-            holder_connection_id: fence.connection_id.clone(),
-            lease_epoch: fence.daemon_epoch,
-            process_tree_id: Some(pre_spawn_marker.clone()),
-            process_tree_verified_dead: false,
-            acquired_at: Utc::now(),
-            released_at: None,
-        });
-
-        self.update_seat_axes_with_fence(
-            &seat.seat_id,
-            TransportState::Connected,
-            SessionBindingState::Bound,
-            Some(fence.clone()),
-            Some(op.clone()),
-            self.store
-                .list_pending_approvals(Some(&seat.seat_id))
-                .await
-                .unwrap_or_default(),
-            held_lease_snapshot.clone(),
-            Vec::new(),
-        )
-        .await;
-
-        // Build typed DriverRequest preserving child_handle, attributed context, expected_turn_id,
-        // RegistryCommand dispatch semantics, and localized Project-Talk / subagent relay framing (P1-03, P1-04, #11).
-        let wake = op.kind == OperationKind::AgentWake;
-        let scheduled_wake = op.kind == OperationKind::ScheduledWake;
-        let mut peer_items = Vec::new();
-        let starts_turn = op.kind != OperationKind::SlashCommand
-            && intent.expected_turn_id.is_none()
-            && op.target_thread == ThreadScope::Lead;
-        // The user can stop the prompt while its CLI starts or a wake gives way to it. It is then
-        // never sent, and messages from other agents stay in the inbox.
-        let stopped_unsent = matches!(self.store.stop_request(&op.op_id).await, Ok(Some(_)));
-        if starts_turn && !stopped_unsent {
-            let claimed = if scheduled_wake {
-                match self
-                    .store
-                    .claim_scheduled_wake_turn(&seat.seat_id, &op.op_id, Utc::now())
-                    .await
-                {
-                    Ok(Some(items)) => Ok(items),
-                    Ok(None) => Err(None),
-                    Err(error) => Err(Some(error)),
-                }
-            } else {
-                match self
-                    .store
-                    .claim_inbox_turn(&seat.seat_id, &op.op_id, wake, Utc::now())
-                    .await
-                {
-                    Ok(items) if !wake || !items.is_empty() => Ok(items),
-                    Ok(_) => Err(None),
-                    Err(error) => Err(Some(error)),
-                }
-            };
-            match claimed {
-                Ok(items) => peer_items = items,
-                Err(maybe_err) => {
-                    if let Some(error) = maybe_err {
-                        tracing::warn!(%error, "could not prepare the inbox for dispatch");
-                    }
-                    self.teardown_and_finalize(
-                        &seat.seat_id,
-                        &op.op_id,
-                        OperationState::Dispatching,
-                        Some(if scheduled_wake {
-                            OperationState::Interrupted
-                        } else {
-                            OperationState::Failed
-                        }),
-                        None,
-                        None,
-                        &session,
-                        &fence,
-                        leased_worktree,
-                        mcp_config_path.as_deref(),
-                        world_skill_dir.as_deref(),
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
-        let raw_prompt = match &intent.input {
-            PromptInputEnvelope::RegistryCommand { request } if starts_turn => {
-                // The driver supplies the native spelling. Keep review data distinct from the task.
-                match &request.structured_args {
-                    Some(acr_core::commands::CommandArgs::Context { blocks })
-                        if !blocks.is_empty() =>
-                    {
-                        let data = serde_json::to_string(blocks).unwrap_or_default();
-                        format!(
-                            "{}\n\n{}",
-                            request.args,
-                            acr_drivers::ndjson::format_attributed_context("context", &data)
-                        )
-                    }
-                    _ => request.args.clone(),
-                }
-            }
-            _ => intent.prompt_text(),
-        };
-        let localized_prompt = match op.kind {
-            OperationKind::ProjectTalk => {
-                render_project_talk_prompt(&locale, &project.name, &raw_prompt)
-            }
-            OperationKind::SubagentRelaySteer => {
-                let child_label = intent
-                    .relay_child_id
-                    .as_deref()
-                    .or(match &op.target_thread {
-                        ThreadScope::Child { child_id, .. } => Some(child_id.as_str()),
-                        ThreadScope::Lead => None,
-                    })
-                    .unwrap_or("subagent");
-                render_subagent_steer_relay(&locale, child_label, &raw_prompt)
-            }
-            _ => raw_prompt,
-        };
-        // A conversation learns its persona and language from the instructions of its first launch.
-        // Later changes reach it once, in front of the next prompt, because a CLI may keep the
-        // instructions it started with. The stored prompt stays what the user typed.
-        let mut persona_note = None;
-        let mut language_note = None;
-        let mut persona_delivery = None;
-        let known_locale = match &resumed_session {
-            Some(session) => match self.store.session_locale(&seat.seat_id, session).await {
-                Ok(known) => known,
-                Err(err) => {
-                    tracing::warn!("session locale could not be read: {err}");
-                    None
-                }
-            },
-            None => None,
-        };
-        let (send_language_note, record_locale, locale_changed) = plan_session_locale_delivery(
-            starts_turn,
-            resumed_session.is_some(),
-            known_locale.as_deref(),
-            canonical_locale,
-            world_skill_dir.is_some(),
-            seat.harness,
-        );
-        if send_language_note {
-            language_note = Some(acr_core::prompt_templates::render_language_change_note(
-                canonical_locale,
-            ));
-        }
-        if let Some(record) = &persona {
-            let wanted = acr_core::sqlite::PersonaDelivery {
-                revision: record.revision,
-                active: persona_section.is_some(),
-            };
-            match &resumed_session {
-                Some(session) => {
-                    match self.store.persona_delivery(&seat.seat_id, session).await {
-                        // Kept up to date in case the CLI resumes under another id.
-                        Ok(known) if known == Some(wanted) && !locale_changed => {
-                            persona_delivery = Some(wanted);
-                        }
-                        Ok(known) if starts_turn => {
-                            if wanted.active || known.is_some_and(|known| known.active) {
-                                persona_note = Some(acr_core::persona::render_change(
-                                    record.persona.as_ref(),
-                                    seat.autonomy_mode,
-                                    canonical_locale,
-                                ));
-                            }
-                            persona_delivery = Some(wanted);
-                        }
-                        Ok(_) => {}
-                        Err(err) => tracing::warn!("persona delivery could not be read: {err}"),
-                    }
-                }
-                // An ACP agent may get its guide with the first prompt instead.
-                None if world_skill_dir.is_some()
-                    && (starts_turn
-                        || !matches!(
-                            seat.harness,
-                            acr_core::domain::HarnessKind::Acp
-                                | acr_core::domain::HarnessKind::Grok
-                        )) =>
-                {
-                    persona_delivery = Some(wanted);
-                }
-                None if world_skill_dir.is_none() && starts_turn => {
-                    if let Some(section) = &persona_section {
-                        persona_note = Some(section.clone());
-                    }
-                    persona_delivery = Some(wanted);
-                }
-                None => {}
-            }
-        }
-        let style_and_language_note = match (language_note, persona_note) {
-            (Some(lang), Some(style)) => Some(format!("{lang}\n\n{style}")),
-            (Some(lang), None) => Some(lang),
-            (None, Some(style)) => Some(style),
-            (None, None) => None,
-        };
-        let is_registry_command =
-            matches!(&intent.input, PromptInputEnvelope::RegistryCommand { .. });
-        let localized_prompt = assemble_turn_prompt(
-            localized_prompt,
-            is_registry_command,
-            starts_turn,
-            style_and_language_note.as_deref(),
-            &peer_items,
-            project.custom_instructions_md.as_deref(),
-            &locale,
-        );
-        let mut conversation = fence.harness_session_id.clone();
-        let driver_req = match (&intent.input, &intent.expected_turn_id) {
-            (PromptInputEnvelope::RegistryCommand { request }, _) => {
-                DriverRequest::InvokeMappedRpc {
-                    command_id: request.command_id.clone(),
-                    args: if starts_turn {
-                        localized_prompt
-                    } else {
-                        request.args.clone()
-                    },
-                    client_request_id: op.client_request_id.clone(),
-                }
-            }
-            (_, Some(expected_turn_id)) => DriverRequest::SteerTurn {
-                client_request_id: op.client_request_id.clone(),
-                expected_turn_id: expected_turn_id.clone(),
-                input_text: localized_prompt,
-                attributed_context: intent.attributed_context_json(),
-                target_thread: op.target_thread.clone(),
-                child_handle: intent.child_handle.clone(),
-            },
-            _ => DriverRequest::StartTurn {
-                client_request_id: op.client_request_id.clone(),
-                prompt_text: localized_prompt,
-                attributed_context: intent.attributed_context_json(),
-                target_thread: op.target_thread.clone(),
-                child_handle: intent.child_handle.clone(),
-            },
-        };
-
-        let mut current_state = OperationState::Dispatching;
-        let mut turn = ManagedTurn::new(
-            &op.target_thread,
-            &op.client_request_id,
-            intent.expected_turn_id.clone(),
-        );
-        let mut pre_ack_task_list: Option<acr_core::runtime::LiveTaskList> = None;
-        let mut final_target_state: Option<OperationState> = None;
-        let mut terminal_error_detail: Option<String> = None;
-        let mut chat = ChatCapture::new(
-            self.store.clone(),
-            self.events_tx.clone(),
-            fence.clone(),
-            &seat,
-            &op,
-            &cwd,
-        );
-        {
-            let map = self.seats.read().await;
-            if let Some(runtime) = map.get(&seat.seat_id) {
-                for sub in &runtime.subagents {
-                    chat.name_child(&sub.child_id, &sub.nickname);
-                }
-            }
-        }
-        // The session outlives a turn: a loss before this turn says nothing about its text.
-        channels.delta_loss.store(false, Ordering::Release);
-        let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(100));
-        chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut deltas_open = true;
-        let mut snapshots_open = true;
-
-        // Poll `send_fenced`, `channels.control.recv()`, AND the persistent out-of-band `channels.fault`
-        // signal concurrently so startup bursts drain cleanly while `send_fenced` is in flight AND
-        // a saturated control queue can NEVER mask a publisher/transport fault (R6/R8 P1 #1, #2).
-        'turn: {
-            if stopped_unsent {
-                final_target_state = Some(OperationState::Interrupted);
-                break 'turn;
-            }
-            let mut send_fut = Box::pin(session.send_prompt_with_files(
-                &fence,
-                driver_req,
-                &intent.mentions,
-                &prompt_files,
-            ));
-            let mut send_pending = true;
-
-            loop {
-                let envelope = tokio::select! {
-                    _ = policy_stop.notified() => {
-                        if !current_state.is_terminal() {
-                            final_target_state = Some(OperationState::Interrupted);
-                        }
-                        break;
-                    }
-                    _ = retirement.notified() => {
-                        if !current_state.is_terminal() {
-                            final_target_state = Some(OperationState::Interrupted);
-                        }
-                        break;
-                    }
-                    _ = shutdown_rx.recv() => {
-                        if !current_state.is_terminal() {
-                            final_target_state = Some(OperationState::Indeterminate);
-                        }
-                        break;
-                    }
-                    fault_reason = wait_for_channel_fault(&mut channels.fault) => {
-                        // R9/R10 P1 #2: Drain the entire bounded `StartupFlush` (waiting on
-                        // `channels.startup_done` up to 1.5s if still publishing) before tearing
-                        // down on out-of-band fault so startup ledger events are never lost!
-                        self.drain_startup_controls_bounded(
-                            &mut channels,
-                            &fence,
-                            &seat.seat_id,
-                            trust_profile,
-                            &cwd,
-                        )
-                        .await;
-                        tracing::warn!(op_id = %op.op_id, reason = %fault_reason, "out-of-band session fault signaled");
-                        let safe_reason = acr_core::redaction::redact_sensitive_text(fault_reason.trim());
-                        if !safe_reason.is_empty() && terminal_error_detail.is_none() {
-                            terminal_error_detail = Some(safe_reason.clone());
-                        }
-                        if !current_state.is_terminal() {
-                            if !safe_reason.is_empty() {
-                                chat.record_turn_error(
-                                    &op.target_thread,
-                                    EventOrigin::LiveTurn,
-                                    turn.id(),
-                                    acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
-                                    &safe_reason,
-                                );
-                            }
-                            final_target_state = Some(OperationState::Indeterminate);
-                        }
-                        break;
-                    }
-                    send_res = &mut send_fut, if send_pending => {
-                        send_pending = false;
-                        if let Err(err) = send_res {
-                            if matches!(err, DriverError::AuthRequired) { self.record_cli_sign_out(&seat).await; }
-                            if !peer_items.is_empty() {
-                                let rejected = matches!(err, DriverError::AuthRequired | DriverError::FenceMismatch(_) | DriverError::Unsupported(_));
-                                let _ = self.store.settle_peer_delivery(&peer_items, rejected, "start_turn_send_failed").await;
-                                peer_items.clear();
-                            }
-                            // R10 P1 #2: `send_fenced` can fail (e.g. `DriverError::Closed` after
-                            // live overflow closes the writer) while `StartupFlush` is still
-                            // actively publishing >128 startup events. Drain until `startup_done`
-                            // (bounded 1.5s) before tearing down so no startup quota/session events
-                            // are dropped!
-                            self.drain_startup_controls_bounded(
-                                &mut channels,
-                                &fence,
-                                &seat.seat_id,
-                                trust_profile,
-                                &cwd,
-                            )
-                            .await;
-                            tracing::warn!(op_id = %op.op_id, error = %err, "send_fenced failed; marking Indeterminate");
-                            let safe_err = acr_core::redaction::redact_sensitive_text(&err.to_string());
-                            if !safe_err.is_empty() && terminal_error_detail.is_none() {
-                                terminal_error_detail = Some(safe_err.clone());
-                            }
-                            if !current_state.is_terminal() {
-                                if !safe_err.is_empty() {
-                                    chat.record_turn_error(
-                                        &op.target_thread,
-                                        EventOrigin::LiveTurn,
-                                        turn.id(),
-                                        acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
-                                        &safe_err,
-                                    );
-                                }
-                                final_target_state = Some(OperationState::Indeterminate);
-                            }
-                            break;
-                        }
-                        continue;
-                    }
-                    delta = channels.deltas.recv(), if deltas_open => {
-                        match delta {
-                            Some(delta) => chat.ingest(delta, turn.id()),
-                            None => deltas_open = false,
-                        }
-                        continue;
-                    }
-                    snapshot = channels.snapshots.recv(), if snapshots_open => {
-                        match snapshot {
-                            Some(snapshot) => {
-                                drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
-                                chat.ingest(snapshot, turn.id());
-                            }
-                            None => snapshots_open = false,
-                        }
-                        continue;
-                    }
-                    Some(ack_tx) = steer_boundary_rx.recv() => {
-                        drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
-                        drain_chat_lane(
-                            &mut chat,
-                            &mut channels.snapshots,
-                            turn.id(),
-                        );
-                        chat.flush_and_seal_for_steer(turn.id()).await;
-                        let _ = ack_tx.send(());
-                        continue;
-                    }
-                    _ = chat_tick.tick() => {
-                        if channels.delta_loss.swap(false, Ordering::AcqRel) { chat.note_loss(); }
-                        chat.flush_live();
-                        continue;
-                    }
-                    maybe_ev = channels.control.recv() => match maybe_ev {
-                        Some(ev) => ev,
-                        None => break,
-                    }
-                };
-
-                let Some(envelope) = self
-                    .route_session_event(&seat, &fence, &session, envelope, Some(&mut chat), None)
-                    .await
-                else {
-                    continue;
-                };
-
-                if matches!(
-                    envelope.event,
-                    DriverEvent::AssistantSnapshot { .. } | DriverEvent::TurnTerminal { .. }
-                ) {
-                    // Drain the bounded display backlog preceding terminal control.
-                    drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
-                    drain_chat_lane(
-                        &mut chat,
-                        &mut channels.snapshots,
-                        turn.id(),
-                    );
-                }
-                if envelope.event.chat_turn_id().is_some() {
-                    chat.ingest(envelope, turn.id());
-                    continue;
-                }
-
-                match envelope.event {
-                    DriverEvent::SessionBound {
-                        harness_session_id,
-                        canonical_cwd,
-                        ..
-                    } => {
-                        if self
-                            .store
-                            .bind_harness_session_id(&fence.connection_id, &harness_session_id)
-                            .await
-                            .is_ok()
-                        {
-                            let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
-                        }
-                        conversation = Some(harness_session_id.clone());
-                        if let Some(handle) =
-                            self.live_sessions.write().await.get_mut(&seat.seat_id)
-                        {
-                            if handle.fence.connection_id == fence.connection_id {
-                                handle.briefing.native_session_id =
-                                    Some(harness_session_id.clone());
-                            }
-                        }
-                        self.resume_bindings.write().await.insert(
-                            seat.seat_id.clone(),
-                            ResumeBinding {
-                                claude_fork: None,
-                                harness_session_id,
-                                canonical_cwd,
-                                trust_profile,
-                                fork_session: false,
-                            },
-                        );
-                    }
-                    DriverEvent::CliReviewDecided { review } => {
-                        if matches!(
-                            envelope.origin,
-                            acr_drivers::protocol::EventOrigin::LiveTurn
-                                | acr_drivers::protocol::EventOrigin::AutonomousWake
-                        ) && self
-                            .store
-                            .record_cli_review(&fence, &review, envelope.emitted_at)
-                            .await
-                            .unwrap_or(false)
-                        {
-                            record_and_broadcast_activity(
-                                &self.store,
-                                &self.events_tx,
-                                ActivityKind::ApprovalResolved,
-                                Some(&seat.project_id),
-                                Some(&seat.seat_id),
-                                review.title,
-                                Some("cli_reviewer".into()),
-                            )
-                            .await;
-                        }
-                    }
-                    DriverEvent::CheckpointRecorded { turn_id } => {
-                        if seat.harness == HarnessKind::ClaudeCode
-                            && turn.owns(&envelope.thread_scope, envelope.origin, &turn_id)
-                        {
-                            let _ = self
-                                .store
-                                .record_checkpoint(&op.op_id, &fence.connection_id, &turn_id)
-                                .await;
-                        }
-                    }
-                    event @ (DriverEvent::ApprovalRequested { .. }
-                    | DriverEvent::ApprovalResolvedExternally { .. }
-                    | DriverEvent::UserInputRequested { .. }) => {
-                        self.apply_approval_event(&seat, &fence, event).await;
-                    }
-                    event if turn.admit(&envelope.thread_scope, envelope.origin, &event) => {
-                        // Both ACK and native start can establish acceptance. Commit it once,
-                        // keeping the queued ACK separate from the actual start timestamp.
-                        let turn_id = turn.id().expect("admission binds a turn").to_owned();
-                        let queued = matches!(event, DriverEvent::TurnAcknowledged { queued: true, .. });
-                        chat.acknowledge(&turn_id);
-                        if let Some(list) = pre_ack_task_list
-                            .take()
-                            .filter(|list| list.turn_id == turn_id)
-                        {
-                            self.update_live_task_list(&seat, list).await;
-                        }
-                        // Read under the lock: a user stop either came before the turn and is found
-                        // here, or sees the turn and interrupts it itself.
-                        let stop_request = {
-                            let mut live_turn = live_turn_id.write().await;
-                            *live_turn = Some(turn_id.clone());
-                            if current_state == OperationState::Dispatching {
-                                self.store.stop_request(&op.op_id).await.ok().flatten()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(request_id) = stop_request {
-                            // Not awaited: the driver settles it through events this loop reads.
-                            drop(spawn_interrupt(
-                                Arc::clone(&session),
-                                fence.clone(),
-                                turn_id.clone(),
-                                op.target_thread.clone(),
-                                request_id,
-                            ));
-                        }
-                        self.notify_dispatch();
-                        if current_state == OperationState::Dispatching {
-                            if let Ok(updated) = self
-                                .store
-                                .transition_operation(
-                                    &op.op_id,
-                                    Some(OperationState::Dispatching),
-                                    OperationState::Accepted,
-                                    Some(&fence.connection_id),
-                                    Some(fence.conn_gen),
-                                    fence.harness_session_id.as_deref(),
-                                    Some(&turn_id),
-                                )
-                                .await
-                            {
-                                current_state = OperationState::Accepted;
-                                peer_items.clear();
-                                if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await
-                                {
-                                    crate::chat::broadcast_entry(
-                                        &self.events_tx,
-                                        self.store.daemon_epoch(),
-                                        entry,
-                                    );
-                                }
-                                if wake {
-                                    self.note_agent_wake_started(&seat, &op).await;
-                                } else if scheduled_wake {
-                                    self.note_scheduled_wake_started(
-                                        &seat,
-                                        &updated,
-                                        intent.wake_prompt_key,
-                                    )
-                                    .await;
-                                } else if op.kind == OperationKind::QuotaResume {
-                                    self.note_quota_resume_started(&seat, &updated).await;
-                                }
-                                record_and_broadcast_activity(
-                                    &self.store,
-                                    &self.events_tx,
-                                    ActivityKind::TurnStarted,
-                                    Some(&seat.project_id),
-                                    Some(&seat.seat_id),
-                                    "Turn started",
-                                    activity_turn_detail(op.summary.as_deref()),
-                                )
-                                .await;
-                                self.notify_coin_turn_started(&seat.seat_id);
-                                let pending = self
-                                    .store
-                                    .list_pending_approvals(Some(&seat.seat_id))
-                                    .await
-                                    .unwrap_or_default();
-                                self.update_seat_axes_with_fence(
-                                    &seat.seat_id,
-                                    TransportState::Connected,
-                                    SessionBindingState::Bound,
-                                    Some(fence.clone()),
-                                    Some(updated),
-                                    pending,
-                                    held_lease_snapshot.clone(),
-                                    Vec::new(),
-                                )
-                                .await;
-                            }
-                        }
-                        if !queued {
-                            let _ = self
-                                .store
-                                .note_turn_started(
-                                    &op.op_id,
-                                    &fence,
-                                    &envelope.thread_scope,
-                                    &turn_id,
-                                    envelope.emitted_at,
-                                )
-                                .await;
-                        }
-                    }
-                    DriverEvent::TaskListUpdated {
-                        turn_id,
-                        source_label,
-                        items,
-                    } => {
-                        if matches!(envelope.thread_scope, ThreadScope::Lead)
-                            && envelope.origin == EventOrigin::LiveTurn
-                            && thread_scope_matches(&op.target_thread, &envelope.thread_scope)
-                        {
-                            let list = acr_core::runtime::LiveTaskList {
-                                turn_id,
-                                source_label,
-                                items,
-                                updated_at: envelope.emitted_at,
-                            };
-                            if turn.id() == Some(list.turn_id.as_str()) {
-                                self.update_live_task_list(&seat, list).await;
-                            } else if turn.id().is_none() {
-                                pre_ack_task_list = Some(list);
-                            }
-                        }
-                    }
-                    DriverEvent::TurnTerminal { turn_id, outcome } => {
-                        chat.settle_turn(
-                            &envelope.thread_scope,
-                            envelope.origin,
-                            &turn_id,
-                            &outcome,
-                        );
-                        if !turn.owns(&envelope.thread_scope, envelope.origin, &turn_id) {
-                            continue;
-                        }
-                        *live_turn_id.write().await = None;
-                        if op.target_thread == ThreadScope::Lead {
-                            self.clear_live_task_list(&seat.seat_id, Some(&turn_id))
-                                .await;
-                        }
-                        let target = match outcome {
-                            TurnOutcome::Completed => {
-                                self.record_persona_delivery(
-                                    &seat.seat_id,
-                                    conversation.as_deref(),
-                                    persona_delivery,
-                                )
-                                .await;
-                                let session_id_rotated =
-                                    conversation.as_deref() != resumed_session.as_deref();
-                                if record_locale
-                                    || (known_locale.as_deref() == Some(canonical_locale)
-                                        && session_id_rotated)
-                                {
-                                    if let Some(session_id) = conversation.as_deref() {
-                                        if let Err(err) = self
-                                            .store
-                                            .record_session_locale(
-                                                &seat.seat_id,
-                                                session_id,
-                                                canonical_locale,
-                                            )
-                                            .await
-                                        {
-                                            tracing::warn!("session locale was not recorded: {err}");
-                                        }
-                                    }
-                                }
-                                self.record_cli_turn_completed(&seat).await;
-                                OperationState::Completed
-                            }
-                            TurnOutcome::Interrupted | TurnOutcome::Cancelled => {
-                                OperationState::Interrupted
-                            }
-                            TurnOutcome::Failed { .. } => {
-                                self.note_quota_stop(&op, &turn_id).await;
-                                OperationState::Failed
-                            }
-                        };
-                        if let TurnOutcome::Failed { ref error_message } = outcome {
-                            tracing::warn!(op_id = %op.op_id, error = %error_message, "turn failed");
-                            let safe_err =
-                                acr_core::redaction::redact_sensitive_text(error_message.trim());
-                            if !safe_err.is_empty() {
-                                terminal_error_detail = Some(safe_err);
-                            }
-                        }
-                        final_target_state = Some(target);
-                        break;
-                    }
-                    DriverEvent::TurnModelReported {
-                        turn_id,
-                        actual_model,
-                    } => {
-                        if matches!(envelope.thread_scope, ThreadScope::Lead)
-                            && turn.owns(&envelope.thread_scope, envelope.origin, &turn_id)
-                        {
-                            if let Some(handle) =
-                                self.live_sessions.write().await.get_mut(&seat.seat_id)
-                            {
-                                if handle.fence.connection_id == fence.connection_id {
-                                    handle.briefing.actual_model = Some(actual_model.clone());
-                                }
-                            }
-                        }
-                        let _ = self
-                            .store
-                            .record_turn_model(
-                                &fence,
-                                &envelope.thread_scope,
-                                &turn_id,
-                                &actual_model,
-                                None,
-                            )
-                            .await;
-                    }
-                    DriverEvent::CommandCatalogDiscovered { entries } => {
-                        self.update_cli_catalog(&seat.seat_id, trust_profile, &cwd, entries)
-                            .await;
-                    }
-                    DriverEvent::TransportFaulted { reason, .. } => {
-                        tracing::warn!(op_id = %op.op_id, reason = %reason, "transport faulted");
-                        let safe_reason = acr_core::redaction::redact_sensitive_text(reason.trim());
-                        if !safe_reason.is_empty() && terminal_error_detail.is_none() {
-                            terminal_error_detail = Some(safe_reason.clone());
-                        }
-                        if !safe_reason.is_empty() && !current_state.is_terminal() {
-                            chat.record_turn_error(
-                                &op.target_thread,
-                                EventOrigin::LiveTurn,
-                                turn.id(),
-                                acr_core::sqlite::chat::ChatTurnStatus::Indeterminate,
-                                &safe_reason,
-                            );
-                        }
-                        final_target_state = Some(OperationState::Indeterminate);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Orderly teardown BEFORE releasing the SQLite operation slot so no subsequent claim can
-        // race teardown, worktree release, or session cleanup (P0-01, P0-03).
-        let target = final_target_state.or_else(|| {
-            if !current_state.is_terminal() && current_state != OperationState::Indeterminate {
-                Some(OperationState::Indeterminate)
-            } else {
-                None
-            }
-        });
-        drain_chat_lane(&mut chat, &mut channels.deltas, turn.id());
-        drain_chat_lane(
-            &mut chat,
-            &mut channels.snapshots,
-            turn.id(),
-        );
-        if channels.delta_loss.swap(false, Ordering::AcqRel) {
-            chat.note_loss();
-        }
-        chat.finish(
-            target.unwrap_or(OperationState::Indeterminate).into(),
-            turn.id(),
-        )
-        .await;
-        if matches!(op.target_thread, ThreadScope::Lead) {
-            self.clear_live_task_list(&seat.seat_id, turn.id())
-                .await;
-        }
-        let keep_pinned = target == Some(OperationState::Completed)
-            && self.should_keep_pinned(&seat.seat_id).await
-            && !seat.user_paused
-            && !seat.user_asleep
-            && shutdown_rx.try_recv().is_err();
-        if keep_pinned {
-            if current_state == OperationState::Dispatching {
-                if self
-                    .store
-                    .transition_operation(
-                        &op.op_id,
-                        Some(OperationState::Dispatching),
-                        OperationState::Accepted,
-                        Some(&fence.connection_id),
-                        Some(fence.conn_gen),
-                        fence.harness_session_id.as_deref(),
-                        turn.id(),
-                    )
-                    .await
-                    .is_ok()
-                {
-                    current_state = OperationState::Accepted;
-                }
-            }
-            if self
-                .store
-                .transition_operation(
-                    &op.op_id,
-                    Some(current_state),
-                    OperationState::Completed,
-                    Some(&fence.connection_id),
-                    Some(fence.conn_gen),
-                    fence.harness_session_id.as_deref(),
-                    turn.id(),
-                )
-                .await
-                .is_ok()
-            {
-                record_and_broadcast_activity(
-                    &self.store,
-                    &self.events_tx,
-                    ActivityKind::TurnCompleted,
-                    None,
-                    Some(&seat.seat_id),
-                    "Turn finished",
-                    Some("completed".to_owned()),
-                )
-                .await;
-            }
-            let _ = self.store.mark_operation_process_ended(&op.op_id).await;
-            if let Some(binding) = self.resume_bindings.read().await.get(&seat.seat_id) {
-                crate::file_mentions::invalidate(std::path::Path::new(&binding.canonical_cwd));
-            }
-            if seat.harness == HarnessKind::ClaudeCode && turn.id().is_some() {
-                if let Some(session_id) = conversation.as_deref() {
-                    let _ = self
-                        .store
-                        .finish_claude_rewind(&seat.seat_id, session_id)
-                        .await;
-                }
-            }
-            if conversation.is_some() {
-                let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
-            }
-            if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
-                broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
-            }
-            self.on_seat_turn_finished(&seat.seat_id, Utc::now()).await;
-            if matches!(op.target_thread, ThreadScope::Lead) {
-                self.notify_coin_turn_completed(
-                    &seat.seat_id,
-                    turn.id().unwrap_or(&op.op_id),
-                );
-            }
-            self.park_pinned_session(
-                pinned::PinnedSessionResources {
-                    seat,
-                    session,
-                    fence,
-                    channels,
-                    cwd,
-                    trust_profile,
-                    leased_worktree,
-                    mcp_config_path,
-                    world_skill_dir,
-                    briefing: current_briefing,
-                    isolate_project_config,
-                    pre_spawn_marker,
-                    active_worktree,
-                    conversation,
-                    locale: canonical_locale.to_owned(),
-                    policy_revision: session_policy_revision,
-                },
-                shutdown_rx,
-            )
-            .await;
-            return;
-        }
-        self.clear_background_tasks(&seat.seat_id).await;
-        self.clear_seat_subagents(&seat.seat_id).await;
-        let completed = self
-            .teardown_and_finalize(
-                &seat.seat_id,
-                &op.op_id,
-                current_state,
-                target,
-                turn.id(),
-                terminal_error_detail.as_deref(),
-                &session,
-                &fence,
-                leased_worktree,
-                mcp_config_path.as_deref(),
-                world_skill_dir.as_deref(),
-            )
-            .await;
-        if completed && matches!(op.target_thread, ThreadScope::Lead) {
-            self.notify_coin_turn_completed(
-                &seat.seat_id,
-                turn.id().unwrap_or(&op.op_id),
-            );
-        }
-        if seat.harness == HarnessKind::ClaudeCode && turn.id().is_some() {
-            if let Some(session_id) = conversation.as_deref() {
-                let _ = self
-                    .store
-                    .finish_claude_rewind(&seat.seat_id, session_id)
-                    .await;
-            }
-        }
-        if conversation.is_some() {
-            let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
-        }
-        if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
-            broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
-        }
-    }
 
     async fn update_live_task_list(
         &self,
@@ -6018,8 +4274,10 @@ fn is_pinned_session_compatible(
     trust_profile: acr_core::domain::TrustProfile,
     canonical_locale: &str,
     policy_revision: acr_core::ids::PolicyRevision,
+    prompt_suggestions: Option<bool>,
 ) -> bool {
-    pinned.trust_profile == trust_profile
+    prompt_suggestions.is_none_or(|enabled| enabled == pinned.prompt_suggestions)
+        && pinned.trust_profile == trust_profile
         && pinned.seat.harness == seat.harness
         && pinned.seat.model_slug == seat.model_slug
         && pinned.seat.effort == seat.effort
@@ -6526,6 +4784,7 @@ mod health_tests {
                     conversation: Some("fake-sid-1".into()),
                     locale: "en".into(),
                     policy_revision: 1,
+                    prompt_suggestions: false,
                 },
                 shutdown_rx,
             )
@@ -6707,6 +4966,7 @@ mod health_tests {
                     conversation: Some("fake-sub-sid".into()),
                     locale: "en".into(),
                     policy_revision: 1,
+                    prompt_suggestions: false,
                 },
                 shutdown_rx,
             )
@@ -6782,7 +5042,12 @@ mod health_tests {
     }
 
     async fn claimed_prompt() -> (crate::DaemonHandle, OperationRecord) {
-        use acr_core::domain::DispatchTarget;
+        claimed_target(acr_core::domain::DispatchTarget::Seat {
+            seat_id: "seat-gpt-lead".into(),
+        }).await
+    }
+
+    async fn claimed_target(target: acr_core::domain::DispatchTarget) -> (crate::DaemonHandle, OperationRecord) {
         use acr_core::policy::OperationAdmissionRequest;
 
         let mut config = crate::DaemonConfig::for_testing();
@@ -6794,9 +5059,7 @@ mod health_tests {
                 OperationAdmissionRequest {
                     attachment_ids: Vec::new(),
                     client_request_id: "lease-race".into(),
-                    target: DispatchTarget::Seat {
-                        seat_id: "seat-gpt-lead".into(),
-                    },
+                    target,
                     input: PromptInputEnvelope::LiteralPrompt {
                         text: "still unsent".into(),
                         attributed_context: Vec::new(),
@@ -6994,6 +5257,7 @@ mod health_tests {
                 session: session.clone(),
                 fence,
                 operation_id,
+                target_thread: ThreadScope::Lead,
                 canonical_cwd: String::new(),
                 trust_profile: acr_core::domain::TrustProfile::Untrusted,
                 active_turn_id: active.clone(),
@@ -7013,6 +5277,40 @@ mod health_tests {
             .fetch_one(store.pool())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn managed_child_stop_binds_the_claimed_thread_without_pausing_the_seat() {
+        use acr_core::domain::{ChildAddressHandle, DispatchTarget};
+        let (daemon, op) = claimed_target(DispatchTarget::SubagentDirect {
+            parent_seat_id: "seat-gpt-lead".into(),
+            child_id: "worker".into(),
+            handle: ChildAddressHandle::CodexThread { thread_id: "worker".into() },
+        }).await;
+        let child = ThreadScope::Child {
+            child_id: "worker".into(),
+            native_thread_id: Some("worker".into()),
+        };
+        assert_eq!(op.target_thread, child);
+        let runtime = daemon.runtime();
+        let store = daemon.store();
+        let stop = |thread, operation_id, turn_id| runtime.interrupt_seat_turn(
+            &Principal::Desktop, &op.seat_id, thread, ExpectedTurn { operation_id: Some(operation_id), turn_id }, None,
+        );
+        assert!(!stop(ThreadScope::Lead, op.op_id.clone(), None).await.unwrap());
+        assert_eq!(store.stop_request(&op.op_id).await.unwrap(), None);
+        assert!(stop(child.clone(), op.op_id.clone(), None).await.unwrap());
+        assert!(store.stop_request(&op.op_id).await.unwrap().is_some());
+
+        let (_, active) = live_stop_session(&daemon, &op.seat_id, Some(op.op_id.clone())).await;
+        runtime.live_sessions.write().await.get_mut(&op.seat_id).unwrap().target_thread = child.clone();
+        *active.write().await = Some("worker-turn".into());
+        let turn = Some("worker-turn".to_owned());
+        for (thread, id) in [(ThreadScope::Lead, op.op_id.clone()), (child.clone(), "stale-op".into())] {
+            assert_eq!(stop(thread, id, turn.clone()).await.unwrap_err().to_wire_rejection().code, RejectionCode::Conflict);
+        }
+        assert!(stop(child, op.op_id.clone(), turn).await.unwrap());
+        assert!(!store.get_seat(&op.seat_id).await.unwrap().user_paused);
     }
 
     #[tokio::test]
@@ -7313,6 +5611,7 @@ mod approval_mode_tests {
                     session: session.clone(),
                     fence,
                     operation_id: None,
+                    target_thread: ThreadScope::Lead,
                     canonical_cwd: String::new(),
                     trust_profile: acr_core::domain::TrustProfile::Untrusted,
                     active_turn_id: Arc::new(RwLock::new(Some("fixture-turn".into()))),
@@ -7537,6 +5836,7 @@ impl RuntimeManager {
         if request.files && checkpoint.is_none() && !request.conversation {
             return empty(RewindOutcome::Unsupported);
         }
+        self.forget_prediction(&seat.seat_id).await;
         if checkpoint.is_some() || seat.harness == HarnessKind::Codex {
             let workspace =
                 crate::workspaces::choose_workspace(&self.store, &self.worktrees, &seat, &project)
@@ -8071,16 +6371,21 @@ mod prompt_assembly_tests {
             conversation: Some("fake-pol-sid".into()),
             locale: "zh-CN".into(),
             policy_revision: 5,
+            prompt_suggestions: false,
         };
         assert!(is_pinned_session_compatible(
             &pinned,
             &seat,
             seat.trust_profile,
             "zh-CN",
-            5
+            5,
+            Some(false)
+        ));
+        assert!(!is_pinned_session_compatible(
+            &pinned, &seat, seat.trust_profile, "zh-CN", 5, Some(true)
         ));
         assert!(
-            !is_pinned_session_compatible(&pinned, &seat, seat.trust_profile, "zh-CN", 6),
+            !is_pinned_session_compatible(&pinned, &seat, seat.trust_profile, "zh-CN", 6, Some(false)),
             "bumped project policy_revision must force pinned session reconnect"
         );
     }
@@ -8216,6 +6521,7 @@ mod prompt_assembly_tests {
                     conversation: Some("sess-pinned-revoke-2".into()),
                     locale: "zh-CN".into(),
                     policy_revision: 1,
+                    prompt_suggestions: false,
                 },
                 shutdown_rx,
             )

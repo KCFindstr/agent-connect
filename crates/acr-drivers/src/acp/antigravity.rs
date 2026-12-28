@@ -30,7 +30,7 @@ use super::wire::{
     has_shell_like_input, is_path_contained_in_worktree, strip_windows_uri_leading_slash,
 };
 
-const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub(super) const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const MAX_PENDING_EDIT_TRACKERS: usize = 32;
 
 /// Reads exact per-model supported effort levels from `agy models` stdout.

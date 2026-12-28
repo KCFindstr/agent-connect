@@ -1,19 +1,18 @@
 /**
- * A seat's `/btw` side question in its own workbench tab, drawn like the regular conversation: the question in
- * the user bubble, the read-only tools it used and the full streamed answer in the seat's bubble, and a docked
- * field for the next side question. The conversation tab keeps all
- * of its height. Closing the tab cancels and clears the side question (see `btwTabSync`).
+ * A seat's `/btw` side question in its own workbench tab, drawn by the chat timeline, with a docked field for
+ * the next side question. The conversation tab keeps all of its height. Closing the tab cancels and clears the
+ * side question (see `btwTabSync`).
  */
 import type { SeatInstance } from "@acr/shared-types";
-import { Check, Copy, MessageCircleQuestion, MessageSquare, Square, X } from "lucide-react";
+import { MessageCircleQuestion, MessageSquare, Square, X } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import type { BtwEntry } from "../../stores";
 import { isBtwActive, useBtwStore, useGuildStore, useSeat, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildButton, cx, seatVisualFamily } from "../../ui";
-import { BtwAskForm, BtwBadge, BtwContextBadge, BtwConversation, BtwStatusBadge, useCopyAnswer } from "../inspector/BtwPanel";
+import { CharacterPortraitFrame, GuildButton, seatVisualFamily } from "../../ui";
+import { BtwAskForm, BtwBadge, BtwContextBadge, BtwConversation } from "../inspector/BtwPanel";
 import { seatSupportsBtw } from "../inspector/composer/composerModel";
 import type { MarkdownRichContext } from "../shared/MarkdownLite";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
@@ -36,11 +35,7 @@ export interface BtwTabViewProps {
 /** Presentational tab body (takes the side question as props so it renders on its own). */
 export function BtwTabView({ seat, entry, canAsk, richContext, draft, onDraftChange, onAsk, onStop, onOpenConversation, onClose }: BtwTabViewProps): ReactElement {
   const { t } = useI18n();
-  const text = entry?.text ?? "";
-  const { copied, copy } = useCopyAnswer(text);
   const active = isBtwActive(entry);
-  const hasText = text.length > 0;
-  const question = entry?.question ?? "";
 
   const header = (
     <div className="@container flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
@@ -51,7 +46,6 @@ export function BtwTabView({ seat, entry, canAsk, richContext, draft, onDraftCha
       <BtwBadge />
       <BtwContextBadge forkedFromSession={entry?.forkedFromSession ?? null} />
       <div className="ms-auto flex flex-none items-center gap-1">
-        {entry ? <BtwStatusBadge phase={entry.phase} /> : null}
         {active ? (
           <GuildButton size="xs" variant="ghost" leadingIcon={<Square className="fill-current" />} title={t("btw.stop")} onClick={onStop} className="text-rose-deep">
             {t("btw.stop")}
@@ -60,19 +54,6 @@ export function BtwTabView({ seat, entry, canAsk, richContext, draft, onDraftCha
         <GuildButton size="xs" variant="ghost" leadingIcon={<MessageSquare />} title={t("btw.openConversation")} aria-label={t("btw.openConversation")} onClick={onOpenConversation}>
           <span className="hidden @[34rem]:inline">{t("btw.openConversation")}</span>
         </GuildButton>
-        {hasText ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            iconOnly
-            title={copied ? t("common.copied") : t("btw.copy")}
-            aria-label={copied ? t("common.copied") : t("btw.copy")}
-            onClick={() => void copy()}
-            className={cx(copied && "text-mint-deep")}
-          >
-            {copied ? <Check /> : <Copy />}
-          </GuildButton>
-        ) : null}
         <GuildButton size="xs" variant="ghost" iconOnly title={t("btw.dismiss")} aria-label={t("btw.dismiss")} onClick={onClose}>
           <X />
         </GuildButton>
@@ -85,18 +66,17 @@ export function BtwTabView({ seat, entry, canAsk, richContext, draft, onDraftCha
   ) : null;
 
   return (
-    <WorkbenchPaneLayout header={header} footer={footer}>
-      <section aria-label={t("btw.title")} className="flex min-w-0 flex-col gap-3 font-sans text-ink">
-        {entry ? <BtwConversation entry={entry} seatName={seat.displayName} richContext={richContext} /> : null}
-        {!question && !hasText && !active && entry?.phase !== "failed" ? (
-          <div className="flex min-w-0 flex-col items-center gap-2 px-4 py-10 text-center">
-            <MessageCircleQuestion size={28} aria-hidden="true" className="text-sky-deep/70" />
-            <p className="max-w-[40ch] text-[13px] leading-snug text-ink-soft">
-              {t(canAsk ? "btw.tab.empty" : "workbench.pane.unavailable", { name: seat.displayName })}
-            </p>
-          </div>
-        ) : null}
-      </section>
+    <WorkbenchPaneLayout header={header} footer={footer} defaultScroll="bottom">
+      {entry && entry.entries.length > 0 ? (
+        <BtwConversation entry={entry} seatName={seat.displayName} richContext={richContext} draft={draft} onDraftChange={onDraftChange} onAsk={onAsk} />
+      ) : (
+        <div className="flex min-w-0 flex-col items-center gap-2 px-4 py-10 text-center">
+          <MessageCircleQuestion size={28} aria-hidden="true" className="text-sky-deep/70" />
+          <p className="max-w-[40ch] text-[13px] leading-snug text-ink-soft">
+            {t(canAsk ? "btw.tab.empty" : "workbench.pane.unavailable", { name: seat.displayName })}
+          </p>
+        </div>
+      )}
     </WorkbenchPaneLayout>
   );
 }

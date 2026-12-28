@@ -85,6 +85,8 @@ export const zhCNDemo = {
   "demo.chat.gpt.sys1": "测试执行员正在等待批准执行一条高风险 Shell 命令。",
   "demo.chat.archivist.1": "PCR 配色研究笔记已归档上架。我先打个盹，有事 @提及 我就会醒来。",
   "demo.chat.archivist.prompt": "请归档 PCR 配色研究笔记。",
+  "demo.prediction.archivist": "列出刚归档的三套配色和各自的主色。",
+  "demo.prediction.next": "跑一遍相关测试，列出还没通过的项目。",
   "demo.chat.testRunner.1": "准备就绪。运行完整工作区命令需要你的批准（会写入日志并清理临时文件）。",
   "demo.chat.exploreScout.1": "已梳理 14 条远程随行路由；其中 3 条会修改状态，需要 CSRF 与来源校验。",
   "demo.chat.podCore.sys1": "项目总管（Claude）正在统筹当前迭代任务。",

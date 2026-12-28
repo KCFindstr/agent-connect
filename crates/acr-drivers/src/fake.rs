@@ -62,6 +62,7 @@ impl FakeDriver {
     pub fn new(harness: HarnessKind) -> Self {
         Self {
             manifest: DriverManifest {
+                prediction: None,
                 driver_id: format!("fake-{harness:?}").to_lowercase(),
                 harness,
                 display_name: format!("Fake {harness:?} Driver"),
@@ -89,6 +90,11 @@ impl FakeDriver {
             },
             fault_profile: FaultProfile::None,
         }
+    }
+
+    pub fn with_prediction(mut self, mode: crate::prediction::PredictionMode) -> Self {
+        self.manifest.prediction = Some(mode);
+        self
     }
 
     pub fn with_compatibility(mut self, compatibility: SchemaCompatibility) -> Self {
@@ -1002,9 +1008,15 @@ impl AgentDriver for FakeDriver {
             return Ok(());
         }
         let _ = events
-            .send(BtwDriverEvent::ToolActivity {
-                label: "Read src/lib.rs".into(),
-            })
+            .send(BtwDriverEvent::Chat(Box::new(DriverEvent::ToolStarted {
+                turn_id: req.btw_id.clone(),
+                tool_call_id: "read".into(),
+                child_id: None,
+                tool_name: "Read".into(),
+                input: serde_json::json!({"path":"src/lib.rs"}),
+                category: None,
+                parsed_command: None,
+            })))
             .await;
         if req.prompt.starts_with("slow:") {
             tokio::select! {
@@ -1017,15 +1029,26 @@ impl AgentDriver for FakeDriver {
         }
         let reply = format!("fake-btw: {}", req.prompt.trim());
         let _ = events
-            .send(BtwDriverEvent::Delta {
-                text: reply.clone(),
-            })
+            .send(BtwDriverEvent::Chat(Box::new(DriverEvent::ToolCompleted {
+                turn_id: req.btw_id.clone(),
+                tool_call_id: "read".into(),
+                child_id: None,
+                succeeded: true,
+                output_summary: None,
+                parsed_output: None,
+            })))
             .await;
         let _ = events
-            .send(BtwDriverEvent::Completed {
-                final_text: Some(reply),
-            })
+            .send(BtwDriverEvent::Chat(Box::new(
+                DriverEvent::AssistantSnapshot {
+                    turn_id: req.btw_id,
+                    item_id: None,
+                    text: reply,
+                    truncated: false,
+                },
+            )))
             .await;
+        let _ = events.send(BtwDriverEvent::Completed).await;
         Ok(())
     }
 }

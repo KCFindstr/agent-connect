@@ -14,6 +14,7 @@ import { selectLocale, useCoinBalance, useCoinStore, useGuildStore, useUiStore }
 import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildSelect, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import { careerRows } from "../stats/careerRows";
+import { splitContextReadings } from "../stats/contextSessions";
 import { providerName } from "../stats/ledgerMeta";
 import { formatQuotaPercent, quotaLeft, quotaProvider, windowLabel } from "../stats/quotaMath";
 import { dedupeUsage, totalUsageTokens, usageTotals } from "../stats/usageMath";
@@ -46,7 +47,9 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
       }, null),
     [ledgers],
   );
-  const fullestContext = useMemo(() => [...(ledgers?.sessionContexts ?? [])].sort((a, b) => b.fillRatio - a.fillRatio)[0] ?? null, [ledgers]);
+  const runtimes = useGuildStore((state) => state.snapshot?.runtimes);
+  const fullest = useMemo(() => splitContextReadings(ledgers?.sessionContexts ?? [], runtimes ?? []).current[0] ?? null, [ledgers, runtimes]);
+  const fullestContext = fullest?.metrics ?? null;
   const coins = useCoinBalance();
   const coinState = useCoinStore((state) => state.state);
   const seats = useGuildStore((state) => state.snapshot?.seats);
@@ -87,7 +90,7 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
         </LedgerCard>
         <LedgerCard title={t("ledgers.sessionContext")} tab="context">
           {fullestContext ? (
-            <GuildGaugeBar size="sm" value={fullestContext.contextTokensUsed} max={Math.max(fullestContext.contextWindowLimit, 1)} label={seatName ?? fullestContext.seatId} tone="lavender" />
+            <GuildGaugeBar size="sm" value={fullestContext.contextTokensUsed} max={Math.max(fullestContext.contextWindowLimit, 1)} label={fullest?.isChild ? `${seatName ?? fullestContext.seatId} · ${fullest.child?.nickname || t("stats.context.subagent")}` : (seatName ?? fullestContext.seatId)} tone="lavender" />
           ) : (
             <span className="text-[12px] text-ink-muted">{t("gauge.noData")}</span>
           )}

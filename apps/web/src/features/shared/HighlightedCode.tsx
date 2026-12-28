@@ -7,8 +7,9 @@
  */
 import { Check, Copy, Search, WrapText } from "lucide-react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactElement, RefObject } from "react";
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { useViewAction } from "../../hooks/useViewAction";
 import { useI18n } from "../../i18n";
 import { cx, useLatestRef } from "../../ui";
 import { BidiSafeText, hasHiddenControls } from "./bidiSafe";
@@ -286,9 +287,9 @@ export function CodeLinesView({
   const first = focusStart !== undefined && focusStart > 0 ? focusStart : undefined;
   const last = first === undefined ? undefined : Math.max(first, focusEnd ?? first);
 
-  useLayoutEffect(() => {
+  useViewAction(() => {
     if (first !== undefined && first <= count) reveal(first - 1);
-  }, [first, last, focusNonce, count, code, reveal]);
+  }, [first, last, focusNonce, code]);
 
   const style: CSSProperties & Record<"--rc-digits", string> = {
     "--rc-digits": String(Math.max(2, String(count).length)),

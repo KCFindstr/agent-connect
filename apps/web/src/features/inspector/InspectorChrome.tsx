@@ -129,7 +129,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
   const userName = useUserName();
   const selectChild = useUiStore((state) => state.selectChild);
   const openInspector = useUiStore((state) => state.openInspector);
-  const controls = useSeatControls(seat, runtime, child);
+  const controls = useSeatControls(seat, runtime, child ? { kind: "child", childId: child.childId } : { kind: "seat" });
   const canFork = useGuildStore((state) => state.capabilities.seatLifecycle) && !child;
   const forkSeat = useGuildStore((state) => state.forkSeat);
   const pod = useGuildStore((state) => findPod(state.snapshot, seat.projectId));

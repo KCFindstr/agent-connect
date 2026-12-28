@@ -92,5 +92,5 @@ export function MobileChatTab(): ReactElement {
   if (!target) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("chat.empty")}</p>;
   const value = encodeTarget(target);
   const header = <PocketChatHeader target={target} value={value} options={options} onChange={(next) => setChatTarget(parseTarget(next))} />;
-  return target.kind === "pod" ? <ProjectTalkPane key={value} projectId={target.projectId} header={header} /> : <SeatChat key={value} target={target} header={header} />;
+  return target.kind === "pod" ? <ProjectTalkPane key={value} projectId={target.projectId} header={header} surface="pocket" /> : <SeatChat key={value} target={target} header={header} />;
 }

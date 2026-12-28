@@ -164,6 +164,25 @@ export function liveSessionContextFor(
   return sessionContextFor(ledgers, seatId, runtime);
 }
 
+/** Context reported for a Codex child thread, scoped to its known parent session. */
+export function childSessionContextFor(
+  ledgers: FourLedgersSnapshot | null,
+  seat: Pick<SeatInstance, "seatId" | "harness">,
+  runtime: SeatRuntimeSnapshot | null | undefined,
+  child: Pick<SubagentSummary, "parentSeatId" | "childId" | "nativeThreadId">,
+): SessionContextMetrics | null {
+  const parentSessionId = runtime?.fence.harnessSessionId;
+  if (seat.harness !== "codex" || runtime?.seatId !== seat.seatId || child.parentSeatId !== seat.seatId || !parentSessionId) return null;
+  const threadId = child.nativeThreadId ?? child.childId;
+  if (!threadId) return null;
+  const sessionId = `${parentSessionId}::child::${threadId}`;
+  return (ledgers?.sessionContexts ?? []).reduce<SessionContextMetrics | null>(
+    (newest, metrics) => metrics.seatId === seat.seatId && metrics.harnessSessionId === sessionId &&
+      (newest === null || metrics.updatedAt > newest.updatedAt) ? metrics : newest,
+    null,
+  );
+}
+
 const PROVIDERS_BY_HARNESS: Readonly<Record<HarnessKind, readonly string[]>> = {
   claude_code: ["anthropic"],
   codex: ["openai-codex", "openai"],

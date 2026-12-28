@@ -359,6 +359,7 @@ export type DaemonEvent =
       btwId: string;
       seatId: SeatId;
       phase: BtwPhase;
+      entries?: ChatWireEntry[];
       deltaText?: string;
       finalText?: string;
       toolActivity?: string;
@@ -447,12 +448,24 @@ export interface GuildSettings {
   usageRetentionDays: number;
   /** Starting model per CLI for new agents; a project's own choice wins. */
   defaultModels: ModelDefaults;
+  /** Next-prompt suggestions per CLI. Holds only changed choices; the rest follow the CLI's own default. */
+  promptPredictions?: Partial<Record<HarnessKind, boolean>>;
   /** Optional global name/title agents use to address the user across default personas. */
   preferredUserName?: string;
   /** Minutes a character stays visually awake after finishing work (0 = right away, null = always). */
   stayAwakeMinutes?: number | null;
   /** Server-managed optimistic concurrency revision incremented on every settings write. */
   revision?: number;
+}
+
+/** A CLI that can suggest the next prompt, and whether it does so now. */
+export interface PromptPredictionCapability {
+  harness: HarnessKind;
+  /** The driver's own default, used while the Guild settings hold no choice. */
+  defaultEnabled: boolean;
+  /** Each suggestion costs noticeable usage, so turning it on asks first. */
+  confirmUsage: boolean;
+  enabled: boolean;
 }
 
 export interface CampusLayoutExport {
@@ -956,6 +969,12 @@ export interface TauriIpcContract {
     args: { btwId: string };
     result: BtwCancelResult;
   };
+  list_prompt_prediction_capabilities: { args: Record<string, never>; result: PromptPredictionCapability[] };
+  /** `null` when there is nothing to suggest for this turn. */
+  predict_next_prompt: {
+    args: { seatId: SeatId; turnId: string; expectedDaemonEpoch?: DaemonEpoch };
+    result: string | null;
+  };
   query_usage: { args: { query: UsageQuery }; result: HistoryPage<UsageRow> };
   list_turns: { args: { query: TurnQuery }; result: HistoryPage<TurnRow> };
   turn_stats: { args: { query: TurnQuery }; result: TurnStats };
@@ -1053,6 +1072,14 @@ export interface CompanionHttpContract {
   "POST /api/v1/btw/:btwId/cancel": {
     request: Record<string, never>;
     response: BtwCancelResult;
+  };
+  "GET /api/v1/prompt-predictions": { response: PromptPredictionCapability[] };
+  "POST /api/v1/seats/:seatId/prompt-prediction": {
+    request: {
+      turnId: string;
+      expectedDaemonEpoch?: DaemonEpoch;
+    };
+    response: string | null;
   };
   "GET /api/v1/approvals/:approvalId/payload": {
     response: ApprovalFullPayloadView;

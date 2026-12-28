@@ -2037,6 +2037,8 @@ pub fn build_companion_router(
             "/api/v1/seats/{seat_id}/quota-resume",
             post(set_quota_resume_handler),
         )
+        .route("/api/v1/prompt-predictions", get(list_prompt_prediction_capabilities_handler))
+        .route("/api/v1/seats/{seat_id}/prompt-prediction", post(predict_next_prompt_handler))
         .route(
             "/api/v1/seats/{seat_id}/btw",
             post(start_btw_question_handler),
@@ -3748,6 +3750,62 @@ async fn start_btw_question_handler(
     Ok(Json(result))
 }
 
+async fn list_prompt_prediction_capabilities_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<crate::state::PromptPredictionCapability>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    state
+        .daemon
+        .list_prompt_prediction_capabilities()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PredictPromptRequest {
+    turn_id: String,
+    #[serde(default)]
+    expected_daemon_epoch: Option<acr_core::ids::DaemonEpoch>,
+}
+
+async fn predict_next_prompt_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+    Json(body): Json<PredictPromptRequest>,
+) -> Result<Json<Option<String>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let result = state
+        .daemon
+        .predict_next_prompt(
+            &principal,
+            &seat_id,
+            &body.turn_id,
+            body.expected_daemon_epoch,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(result))
+}
+
 async fn cancel_btw_question_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -4871,7 +4929,7 @@ async fn handle_readonly_ws(
                             continue;
                         } else {
                             if revoke_rx.is_some() && !desktop_access {
-                                if let DaemonEvent::ChatUpsert { entries, .. } = &mut event {
+                                if let DaemonEvent::ChatUpsert { entries, .. } | DaemonEvent::BtwUpdated { entries, .. } = &mut event {
                                     for entry in entries { redact_companion_chat(entry); }
                                 }
                             }
@@ -5773,6 +5831,7 @@ mod chat_scope_tests {
             truncated: false,
             attachments: Vec::new(),
             content: ChatContent::AgentExchange {
+                delivery: None,
                 direction: "to".into(),
                 from_seat_id: seat_a1.into(),
                 to_seat_id: seat_a2.into(),
@@ -5804,6 +5863,7 @@ mod chat_scope_tests {
             truncated: false,
             attachments: Vec::new(),
             content: ChatContent::AgentExchange {
+                delivery: None,
                 direction: "to".into(),
                 from_seat_id: seat_a1.into(),
                 to_seat_id: seat_b1.into(),

@@ -13,6 +13,7 @@ import { ModelDefaultsFields } from "../agents/ModelDefaultsFields";
 import { approvalChoices, approvalEffectText, smartApprovalOf } from "../shared/approvalModes";
 import { ChainList } from "../chains";
 import { COLLABORATION_MODES } from "../shared/podIdentityPalette";
+import { PromptPredictionSection } from "./PromptPredictionSection";
 import { SettingsSection } from "./SettingsSection";
 
 const DEBOUNCE_MIN_S = 0;
@@ -103,6 +104,7 @@ export function TeamworkTab(): ReactElement {
       <SettingsSection title={t("settings.models.title")} description={t("settings.models.subtitle")} icon={<Cpu size={16} />}>
         <ModelDefaultsFields value={settings?.defaultModels ?? {}} disabled={disabled} onChange={(defaultModels) => void updateSettings({ defaultModels })} />
       </SettingsSection>
+      <PromptPredictionSection disabled={disabled} />
       <SettingsSection title={t("settings.swarm.title")} description={t("settings.swarm.subtitle")} icon={<Waves size={16} />}>
         <GuildSlider
           label={t("settings.swarm.debounce")}

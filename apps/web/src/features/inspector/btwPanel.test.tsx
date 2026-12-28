@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import type { DaemonClient } from "../../services";
 import type { BtwEntry, BtwUpdatedEvent } from "../../stores";
+import { appendPlainBtwUpdate, btwQuestionEntry, deliverBtwQuestion, settleBtwEntries } from "../../stores/btwConversation";
 import { askBtw, openBtwWorkbenchTab, useBtwStore, useGuildStore, useUiStore } from "../../stores";
 import { getClient, installClient } from "../../stores/guild/support";
 import { BtwTabView } from "../workbench/BtwTabPane";
@@ -26,20 +27,23 @@ const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0
 const command = (commandId: string): CommandEntry => ({ commandId, nativeSpelling: "/btw", displayName: "/btw" }) as CommandEntry;
 const match = (commandId: string, args: string): CommandMatch => ({ kind: "match", entry: command(commandId), args, catalogRevision: 1 });
 
-const entry = (patch: Partial<BtwEntry>): BtwEntry => ({
-  btwId: "b1",
-  seatId: SEAT,
-  question: "Where is the retry limit set?",
-  phase: "streaming",
-  text: "",
-  toolActivities: [],
-  error: null,
-  forkedFromSession: true,
-  open: true,
-  requestSeq: 1,
-  ...patch,
-});
+const AT = "2026-12-27T00:00:00Z";
+const QUESTION = "Where is the retry limit set?";
+interface EntryInput {
+  phase?: BtwEntry["phase"];
+  text?: string;
+  tool?: string;
+  error?: string;
+  forkedFromSession?: boolean | null;
+}
+const entry = ({ phase = "streaming", text = "", tool, error, forkedFromSession = true }: EntryInput): BtwEntry => {
+  const asked = [btwQuestionEntry(1, QUESTION, AT)];
+  const answered = phase === "starting" ? asked : appendPlainBtwUpdate(deliverBtwQuestion(asked), { btwId: "b1", seatId: SEAT, deltaText: text, toolActivity: tool }, AT);
+  const settled = phase === "completed" || phase === "cancelled" || phase === "failed" ? settleBtwEntries(answered, phase, error ?? null, 1, AT) : answered;
+  return { btwId: "b1", seatId: SEAT, phase, entries: phase === "idle" ? [] : settled, readyMade: false, startedAt: AT, forkedFromSession, open: true, requestSeq: 1 };
+};
 
+const answer = (value: BtwEntry | null | undefined): string => (value?.entries ?? []).flatMap((item) => (item.kind === "message" && item.author === "agent" ? [item.text] : [])).join("|");
 const render = (value: BtwEntry): string =>
   renderToStaticMarkup(<BtwCard entry={value} seatName="Grok" onAsk={noop} onStop={noop} onDismiss={noop} />);
 
@@ -70,27 +74,23 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   );
   passed += 1;
 
-  // The card: header pills, tool activity, streamed Markdown, and the right controls per phase.
-  const streaming = render(entry({ text: "Default retries: **3**", toolActivities: ["Read src/config.ts"] }));
-  assert(streaming.includes("/btw") && streaming.includes("Read-only fork") && streaming.includes("Answering"), "streaming header shows the badge, fork context, and status");
-  assert(streaming.includes("Read src/config.ts") && streaming.includes("<strong") && streaming.includes("max-h-56"), "tool pills and a bounded Markdown answer render");
-  assert(streaming.includes("Stop") && streaming.includes("Copy answer") && streaming.includes("Dismiss side question"), "Stop, Copy, and Dismiss are offered while streaming");
-  assert(!streaming.includes("Ask a read-only side question"), "no follow-up field while the answer streams");
-  assert(
-    streaming.includes('role="log"') && streaming.includes("rounded-br-md border-2 border-sky/60 bg-sky/10") && streaming.includes("rounded-bl-md border-2 border-gold/50 bg-parchment-elevated"),
-    "the card reuses the regular chat bubbles inside a log, so every theme styles them like the conversation",
-  );
-  assert(!streaming.includes("italic") && !streaming.includes("line-clamp-2") && streaming.includes("Guild Master") && streaming.includes(">Grok<"), "the question is a plain user bubble under the user's name, the answer under the seat's");
-  const starting = render(entry({ phase: "starting", text: "" }));
-  assert(starting.includes("rounded-bl-md") && starting.includes('role="status"') && starting.includes("Starting"), "the assistant bubble waits with a loader before the first token");
+  // The card draws the chat timeline: same bubbles, tool card, running row, error card and retry.
+  const streaming = render(entry({ text: "Default retries: **3**", tool: "Read src/config.ts" }));
+  assert(streaming.includes("/btw") && streaming.includes("Read-only fork") && streaming.includes("Quest chat timeline"), "the header keeps the badge and fork context over a chat timeline");
+  assert(streaming.includes("Read src/config.ts") && streaming.includes("<strong") && streaming.includes("max-h-56"), "the tool call and a bounded Markdown answer render");
+  assert(streaming.includes("Working…") && !streaming.includes("Answering"), "a running answer shows the chat's own running row");
+  assert(streaming.includes(">Stop<") && streaming.includes("Dismiss side question") && !streaming.includes("Ask a read-only side question"), "Stop and Dismiss are offered while streaming, without a follow-up field");
+  assert(streaming.includes("Guild Master") && streaming.includes("Grok ·") && !streaming.includes('aria-label="Retry"'), "the question and answer sit under the user's and the seat's names");
+  const starting = render(entry({ phase: "starting" }));
+  assert(starting.includes("Sending…") && starting.includes("Working…"), "a question on its way reads like a prompt on its way");
   const done = render(entry({ phase: "completed", text: "Done.", forkedFromSession: false }));
-  assert(done.includes("Fresh read-only") && done.includes("Ask a read-only side question") && !done.includes(">Stop<"), "a settled answer offers a follow-up and no Stop");
-  const idle = render(entry({ btwId: null, phase: "idle", question: "", forkedFromSession: null }));
-  assert(idle.includes("Ask a read-only side question") && !idle.includes("Copy answer") && !idle.includes("Read-only fork"), "an idle card is just the ask field");
+  assert(done.includes("Fresh read-only") && done.includes("Ask a read-only side question") && !done.includes(">Stop<") && !done.includes("Working…"), "a settled answer offers a follow-up and no Stop");
+  const idle = render(entry({ phase: "idle", forkedFromSession: null }));
+  assert(idle.includes("Ask a read-only side question") && !idle.includes("Quest chat timeline") && !idle.includes("Read-only fork"), "an idle card is just the ask field");
   const failed = render(entry({ phase: "failed", error: "Seat is offline" }));
-  assert(failed.includes("role=\"alert\"") && failed.includes("Seat is offline") && failed.includes(">Error<"), "a failed side question shows its error");
+  assert(failed.includes("role=\"alert\"") && failed.includes("Seat is offline") && failed.includes('aria-label="Retry"'), "a failed side question shows the chat's error card and Retry");
   const cancelled = render(entry({ phase: "cancelled", text: "Partial" }));
-  assert(cancelled.includes("Cancelled") && cancelled.includes("Copy answer"), "a stopped answer keeps its partial text");
+  assert(cancelled.includes("Partial") && cancelled.includes('aria-label="Retry"'), "a stopped answer keeps its partial text and can be asked again");
   passed += 1;
 
   // Sending `/btw` while the seat's turn runs: an immediate side question, no turn, no chat entry.
@@ -151,7 +151,7 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
     const card = useBtwStore.getState().bySeat[SEAT];
     assert(calls.starts.join() === "what does the retry do?", "the side question starts at once");
     assert(calls.submits === 0 && calls.invokes === 0, "no prompt is submitted and no slash command is invoked");
-    assert(card?.phase === "completed" && card.text === "It retries three times.", "the daemon event reaches the card through the client event switch");
+    assert(card?.phase === "completed" && answer(card) === "It retries three times.", "the daemon event reaches the card through the client event switch");
     assert(useGuildStore.getState().chatByThread === chatBefore && useGuildStore.getState().pendingSubmitByThread === pendingBefore, "the chat threads and pending turns are untouched");
     askBtw(SEAT, "  ");
     assert(calls.starts.length === 1 && useBtwStore.getState().bySeat[SEAT]?.open === true, "a bare /btw keeps the open card without a new call");
@@ -210,27 +210,19 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
       forkedFromSession: true,
     });
     const live = useBtwStore.getState().bySeat[SEAT] ?? null;
-    assert(live?.phase === "streaming" && live.text === "Retries: **3**", "the answer streams into the seat's entry");
+    assert(live?.phase === "streaming" && answer(live) === "Retries: **3**", "the answer streams into the seat's entry");
     const pane = renderToStaticMarkup(
       <BtwTabView seat={seat} entry={live} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />,
     );
-    assert(pane.includes("/btw") && pane.includes("Grok") && pane.includes("Read-only fork") && pane.includes("Answering"), "the tab header shows the seat, badge, context, and status");
-    assert(pane.includes("Open conversation") && pane.includes(">Stop<") && pane.includes("Copy answer") && pane.includes("Dismiss side question"), "Open conversation, Stop, Copy, and Close sit in the header");
-    assert(!pane.includes("<blockquote") && !pane.includes("italic") && pane.includes('role="log"'), "no quote styling: the tab renders a regular conversation log");
-    const userBubble = pane.indexOf("rounded-br-md border-2 border-sky/60 bg-sky/10");
-    const questionAt = pane.indexOf("Where is the retry limit set?");
-    const toolsAt = pane.indexOf("Read src/config.ts");
-    const answerBubble = pane.indexOf("rounded-bl-md border-2 border-gold/50 bg-parchment-elevated");
-    assert(userBubble >= 0 && questionAt > userBubble && pane.includes("items-end gap-1 self-end"), "the question sits in the right-aligned user bubble");
-    assert(toolsAt > questionAt && answerBubble > toolsAt && pane.indexOf("<strong") > answerBubble && pane.includes("items-start gap-1 self-start"), "the seat's turn shows its tool chips, then the Markdown answer in the left-aligned bubble");
-    assert(!pane.includes("max-h-56") && !pane.includes("line-clamp-2"), "the tab answer is not squeezed into the card's bounded column");
+    assert(pane.includes("/btw") && pane.includes("Grok") && pane.includes("Read-only fork"), "the tab header shows the seat, badge and context");
+    assert(pane.includes("Open conversation") && pane.includes(">Stop<") && pane.includes("Dismiss side question"), "Open conversation, Stop and Close sit in the header");
+    const questionAt = pane.indexOf(QUESTION);
+    const toolAt = pane.indexOf("Read src/config.ts");
+    assert(questionAt > 0 && toolAt > questionAt && pane.indexOf("<strong") > toolAt && pane.includes("Working…"), "question, tool call, answer and the running row follow each other in the chat timeline");
+    assert(!pane.includes("max-h-56"), "the tab answer is not squeezed into the card's bounded column");
     assert(pane.includes("Ask a read-only side question"), "a follow-up field is docked at the bottom");
     const empty = renderToStaticMarkup(<BtwTabView seat={seat} entry={null} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />);
-    assert(empty.includes("Ask Grok a side question") && !empty.includes(">Stop<") && !empty.includes("Copy answer"), "a fresh tab invites the first side question");
-    const failedPane = renderToStaticMarkup(
-      <BtwTabView seat={seat} entry={entry({ phase: "failed", error: "Seat is offline", text: "" })} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />,
-    );
-    assert(failedPane.includes("role=\"alert\"") && failedPane.includes("Seat is offline") && failedPane.includes(">Error<"), "a failed side question shows its error callout");
+    assert(empty.includes("Ask Grok a side question") && !empty.includes(">Stop<"), "a fresh tab invites the first side question");
     const label = renderToStaticMarkup(<TabLabel tab={btwTab} />);
     assert(label.includes("/btw · Grok"), "the tab reads /btw · <seat>");
 

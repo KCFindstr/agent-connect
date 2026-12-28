@@ -19,22 +19,24 @@ import { getClient } from "../../stores/guild/support";
 import type { GuildMenuEntry } from "../../ui";
 import { GuildModal, GuildOverflowMenu, cx, pushToast } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
-import type { HtmlViewMode, InlineHtmlFrameOptions, InlineHtmlTheme } from "./artifactPreview";
+import type { PreviewMode as HtmlViewMode } from "./documentPreview";
+import type { InlineHtmlFrameOptions, InlineHtmlTheme } from "./artifactSandbox";
+import { ExternalAssetsBar } from "./ExternalAssetsBar";
 import {
-  ExternalAssetsBar,
   HTML_ARTIFACT_SANDBOX,
   buildSandboxedHtmlSrcDoc,
   createArtifactFrameToken,
   isArtifactEscapeMessage,
   isArtifactHeightMessage,
   sanitizeInlineHtmlTheme,
-} from "./artifactPreview";
+} from "./artifactSandbox";
 import { copyToClipboard } from "./clipboard";
 import { HighlightedPre } from "./HighlightedCode";
 import { PreviewModeTabs } from "./PreviewModeTabs";
 import { fullscreenMenuItem } from "./RichContextMenu";
 import { contentKey, useInView } from "./richMedia";
 import { useFrameRecovery } from "./useFrameRecovery";
+import { useViewResource } from "../../ui/lib/RetainedView";
 import { isRefusal, useSessionStableLoad } from "./useSessionStableLoad";
 
 /** Snippets pinned this session, verified by exact HTML content so a remounted embed never pins twice. */
@@ -242,7 +244,7 @@ export function InlineHtmlArtifact({
   const mountedRef = useRef(true);
   const activeTargetRef = useRef<{ pinKey: string | null; code: string }>({ pinKey, code });
   activeTargetRef.current = { pinKey, code };
-  useEffect(() => {
+  useViewResource(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;

@@ -646,6 +646,11 @@ export function createTauriClient(): DaemonClient {
       return invokeFenced("start_btw_question", { seatId, prompt, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     cancelBtwQuestion: (btwId) => tauriInvoke("cancel_btw_question", { btwId }),
+    listPromptPredictionCapabilities: () => tauriInvoke("list_prompt_prediction_capabilities", NO_ARGS),
+    predictNextPrompt: async (seatId, turnId) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("predict_next_prompt", { seatId, turnId, expectedDaemonEpoch }, expectedDaemonEpoch);
+    },
     setPodCollaborationMode: (projectId, collaborationMode) =>
       tauriInvoke("set_pod_collaboration_mode", { projectId, collaborationMode }),
     updateProject: (request) => {

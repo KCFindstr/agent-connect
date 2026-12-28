@@ -84,6 +84,7 @@ export function exchangeEntry(
     mode,
     text,
     postId,
+    delivery: "delivered",
   };
 }
 

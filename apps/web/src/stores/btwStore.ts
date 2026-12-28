@@ -8,12 +8,14 @@
  * for the request that is still current. A call that was superseded (another ask, a dismiss, a stop) has
  * its fork cancelled best-effort and its buffer dropped, so nothing comes back to life.
  */
-import type { BtwPhase, BtwStartResult, SeatId } from "@acr/shared-types";
+import type { BtwPhase, BtwStartResult, IsoTimestamp, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import { translateCurrent } from "../i18n";
-import type { DaemonClientEvent } from "../services";
+import type { ChatEntry, DaemonClientEvent } from "../services";
 import { rejectionMessage, toDaemonClientError } from "../services";
+import type { BtwSettledPhase } from "./btwConversation";
+import { appendPlainBtwUpdate, btwQuestionEntry, deliverBtwQuestion, mergeBtwEntries, settleBtwEntries } from "./btwConversation";
 import { getClient } from "./guild/support";
 
 export type BtwUpdatedEvent = Extract<DaemonClientEvent, { kind: "btw_updated" }>;
@@ -22,11 +24,12 @@ export type BtwEntryPhase = BtwPhase | "idle";
 export interface BtwEntry {
   btwId: string | null;
   seatId: SeatId;
-  question: string;
   phase: BtwEntryPhase;
-  text: string;
-  toolActivities: string[];
-  error: string | null;
+  /** The question and everything the agent did and said, as the chat timeline draws it. */
+  entries: readonly ChatEntry[];
+  /** The daemon sends ready-made entries, so its plain text and tool names are not used. */
+  readyMade: boolean;
+  startedAt: IsoTimestamp;
   forkedFromSession: boolean | null;
   open: boolean;
   requestSeq: number;
@@ -51,8 +54,6 @@ export interface BtwActions {
 
 export type BtwStore = BtwState & BtwActions;
 
-/** Tool activity pills kept per answer (the oldest drop off first). */
-export const MAX_BTW_TOOL_ACTIVITIES = 12;
 /** Side questions whose early events may wait at once, and events kept per side question. */
 const MAX_PENDING_BTWS = 4;
 const MAX_PENDING_EVENTS = 512;
@@ -67,7 +68,7 @@ export function isBtwActive(entry: Pick<BtwEntry, "phase"> | null | undefined): 
   return entry?.phase === "starting" || entry?.phase === "streaming";
 }
 
-function isTerminal(phase: BtwEntryPhase): boolean {
+function isTerminal(phase: BtwEntryPhase): phase is BtwSettledPhase {
   return phase === "completed" || phase === "cancelled" || phase === "failed";
 }
 
@@ -88,19 +89,26 @@ function dropPendingForSeat(seatId: SeatId): void {
   }
 }
 
+/** Two waiting updates as one, when nothing between them can get lost or change order. */
+function mergeEarlyEvents(prev: BtwUpdatedEvent, event: BtwUpdatedEvent): BtwUpdatedEvent | null {
+  if (prev.phase !== "streaming" || event.phase !== "streaming" || prev.forkedFromSession !== event.forkedFromSession) return null;
+  if (prev.entries && event.entries) {
+    const newer = new Map(event.entries.map((entry) => [entry.id, entry]));
+    const kept = prev.entries.map((entry) => newer.get(entry.id) ?? entry);
+    const known = new Set(prev.entries.map((entry) => entry.id));
+    return { ...prev, entries: [...kept, ...event.entries.filter((entry) => !known.has(entry.id))] };
+  }
+  if (prev.entries || event.entries || event.toolActivity || event.deltaText === undefined) return null;
+  return { ...prev, deltaText: (prev.deltaText ?? "") + event.deltaText };
+}
+
 function bufferEarlyEvent(event: BtwUpdatedEvent): void {
   const queued = pendingEventsByBtwId.get(event.btwId);
   if (queued) {
     const prev = queued[queued.length - 1];
-    if (
-      prev &&
-      prev.phase === "streaming" &&
-      event.phase === "streaming" &&
-      !event.toolActivity &&
-      event.deltaText !== undefined &&
-      prev.forkedFromSession === event.forkedFromSession
-    ) {
-      queued[queued.length - 1] = { ...prev, deltaText: (prev.deltaText ?? "") + event.deltaText };
+    const merged = prev ? mergeEarlyEvents(prev, event) : null;
+    if (merged) {
+      queued[queued.length - 1] = merged;
       return;
     }
     if (queued.length < MAX_PENDING_EVENTS) {
@@ -139,41 +147,38 @@ function readableError(error: unknown): string {
 
 function freshEntry(seatId: SeatId, question: string, phase: BtwEntryPhase): BtwEntry {
   nextRequestSeq += 1;
+  const startedAt = new Date().toISOString();
   return {
     btwId: null,
     seatId,
-    question,
     phase,
-    text: "",
-    toolActivities: [],
-    error: null,
+    entries: question === "" ? [] : [btwQuestionEntry(nextRequestSeq, question, startedAt)],
+    readyMade: false,
+    startedAt,
     forkedFromSession: null,
     open: true,
     requestSeq: nextRequestSeq,
   };
 }
 
+function settle(entry: BtwEntry, phase: BtwSettledPhase, error: string | null = null): BtwEntry {
+  return { ...entry, phase, entries: settleBtwEntries(entry.entries, phase, error, entry.requestSeq, new Date().toISOString()) };
+}
+
 /** Folds one event into the entry that owns its `btwId` (terminal entries stay as they are). */
 export function reduceBtwEvent(entry: BtwEntry, event: BtwUpdatedEvent): BtwEntry {
   if (entry.btwId !== event.btwId || isTerminal(entry.phase)) return entry;
-  let toolActivities = entry.toolActivities;
-  const activity = event.toolActivity?.trim();
-  if (activity && !toolActivities.includes(activity)) {
-    toolActivities = [...toolActivities, activity].slice(-MAX_BTW_TOOL_ACTIVITIES);
+  let entries = deliverBtwQuestion(entry.entries);
+  const readyMade = entry.readyMade || Boolean(event.entries?.length);
+  if (event.entries?.length) entries = mergeBtwEntries(entries, event.entries);
+  else if (!readyMade) {
+    const { btwId, seatId, deltaText, toolActivity } = event;
+    const finalText = event.phase === "completed" ? event.finalText : undefined;
+    entries = appendPlainBtwUpdate(entries, { btwId, seatId, deltaText, toolActivity, finalText }, new Date().toISOString());
   }
-  let text = entry.text + (event.deltaText ?? "");
-  if (event.phase === "completed" && event.finalText !== undefined && event.finalText !== "") text = event.finalText;
-  const error = event.phase === "failed"
-    ? (event.error?.trim() || translateCurrent("btw.error.generic"))
-    : entry.error;
-  return {
-    ...entry,
-    phase: event.phase,
-    text,
-    toolActivities,
-    error,
-    forkedFromSession: event.forkedFromSession,
-  };
+  const next: BtwEntry = { ...entry, phase: event.phase, entries, readyMade, forkedFromSession: event.forkedFromSession };
+  if (!isTerminal(event.phase)) return next;
+  return settle(next, event.phase, event.phase === "failed" ? event.error?.trim() || translateCurrent("btw.error.generic") : null);
 }
 
 export const useBtwStore = create<BtwStore>()((set, get) => {
@@ -233,9 +238,7 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
         result = await getClient().startBtwQuestion(seatId, question);
       } catch (error: unknown) {
         patchSeat(seatId, (current) =>
-          current.requestSeq !== seq || isTerminal(current.phase)
-            ? current
-            : { ...current, phase: "failed", error: readableError(error) },
+          current.requestSeq !== seq || isTerminal(current.phase) ? current : settle(current, "failed", readableError(error)),
         );
         return;
       }
@@ -259,7 +262,7 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
       }
       dropPendingForSeat(seatId);
       patchSeat(seatId, (entry) => {
-        let next: BtwEntry = { ...entry, btwId, forkedFromSession: result.forkedFromSession };
+        let next: BtwEntry = { ...entry, btwId, entries: deliverBtwQuestion(entry.entries), forkedFromSession: result.forkedFromSession };
         for (const event of early) next = reduceBtwEvent(next, event);
         return next;
       });
@@ -272,17 +275,15 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
       const stillCurrent = (current: BtwEntry): boolean => current.requestSeq === requestSeq && !isTerminal(current.phase);
       if (btwId === null) {
         // The id is not known yet: `startBtw` stops the fork as soon as it is.
-        patchSeat(seatId, (current) => (stillCurrent(current) ? { ...current, phase: "cancelled" } : current));
+        patchSeat(seatId, (current) => (stillCurrent(current) ? settle(current, "cancelled") : current));
         return;
       }
       try {
         await getClient().cancelBtwQuestion(btwId);
         // Settle even when `{ cancelled: false }` (already finished on daemon after a missed terminal event).
-        patchSeat(seatId, (current) => (stillCurrent(current) ? { ...current, phase: "cancelled" } : current));
+        patchSeat(seatId, (current) => (stillCurrent(current) ? settle(current, "cancelled") : current));
       } catch (error: unknown) {
-        patchSeat(seatId, (current) =>
-          stillCurrent(current) ? { ...current, phase: "failed", error: readableError(error) } : current,
-        );
+        patchSeat(seatId, (current) => (stillCurrent(current) ? settle(current, "failed", readableError(error)) : current));
       }
     },
 
@@ -330,7 +331,7 @@ export const useBtwStore = create<BtwStore>()((set, get) => {
         for (const [seatId, entry] of Object.entries(state.bySeat)) {
           if (!isBtwActive(entry)) continue;
           if (entry.btwId) retire(entry.btwId);
-          nextBySeat[seatId] = { ...entry, phase: "failed", error: message };
+          nextBySeat[seatId] = settle(entry, "failed", message);
           changed = true;
         }
         return changed ? { bySeat: nextBySeat } : state;

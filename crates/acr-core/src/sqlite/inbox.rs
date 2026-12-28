@@ -443,6 +443,7 @@ async fn persist_exchange_chat_entries_tx(
                     truncated,
                     attachments: Vec::new(),
                     content: ChatContent::AgentExchange {
+                        delivery: None,
                         direction: "to".to_owned(),
                         from_seat_id: sender_id.to_owned(),
                         to_seat_id: item.target_seat_id.clone(),
@@ -484,6 +485,7 @@ async fn persist_exchange_chat_entries_tx(
             truncated,
             attachments: Vec::new(),
             content: ChatContent::AgentExchange {
+                delivery: None,
                 direction: "from".to_owned(),
                 from_seat_id,
                 to_seat_id: item.target_seat_id.clone(),
@@ -1490,6 +1492,7 @@ impl SqliteStore {
             .await
             .map_err(storage)?
             {
+                update_exchange_cards(&mut tx, &item.id, None).await?;
                 settled.push(inbox_item(&row)?);
             }
         }
@@ -1504,16 +1507,19 @@ impl SqliteStore {
         now_ms: i64,
     ) -> CoreResult<()> {
         for post in posts {
-            sqlx::query(
+            let ids = sqlx::query_scalar::<_, String>(
                 "UPDATE agent_inbox SET state = 'read_on_board', delivered_at_ms = ?
-                 WHERE target_seat_id = ? AND post_id = ? AND state = 'pending'",
+                 WHERE target_seat_id = ? AND post_id = ? AND state = 'pending' RETURNING id",
             )
             .bind(now_ms)
             .bind(seat)
             .bind(&post.post_id)
-            .execute(&mut *conn)
+            .fetch_all(&mut *conn)
             .await
             .map_err(storage)?;
+            for id in ids {
+                update_exchange_cards(conn, &id, Some(timestamp(now_ms)?)).await?;
+            }
         }
         Ok(())
     }
@@ -1821,12 +1827,45 @@ async fn deliver(
         sqlx::query("UPDATE agent_inbox SET state = ?, delivered_op_id = ?, delivered_at_ms = ? WHERE id = ?")
             .bind(enum_str(&state)?).bind(op).bind(now.timestamp_millis()).bind(&item.id)
             .execute(&mut *conn).await.map_err(storage)?;
+        update_exchange_cards(conn, &item.id, Some(now)).await?;
         item.state = state;
         item.delivered_op_id = Some(op.to_owned());
         item.delivered_at = Some(now);
         delivered.push(item);
     }
     Ok(delivered)
+}
+
+// Keep the sent copy beside its tool call. Only the receiving timeline advances
+// to the point of delivery. Both copies must supersede any earlier live echo.
+async fn update_exchange_cards(
+    conn: &mut SqliteConnection,
+    id: &str,
+    delivered: Option<DateTime<Utc>>,
+) -> CoreResult<()> {
+    let incoming = format!("xchg:{id}:from");
+    if let Some(at) = delivered {
+        super::chat::reposition_chat_entry_tx(conn, &incoming, at).await?;
+    }
+    // Repositioning already advanced the incoming copy. The sent copy keeps
+    // its sequence, so its timestamp must advance even within a clock tick.
+    let rows = sqlx::query("SELECT id, updated_at FROM chat_entries WHERE id = ? OR id = ?")
+        .bind(format!("xchg:{id}:to"))
+        .bind(delivered.is_none().then_some(incoming))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(storage)?;
+    for row in rows {
+        let prev = super::parse_rfc3339(row.get("updated_at"))?;
+        let updated = Utc::now().max(prev + chrono::Duration::microseconds(1));
+        sqlx::query("UPDATE chat_entries SET updated_at = ? WHERE id = ?")
+            .bind(updated.to_rfc3339())
+            .bind(row.get::<&str, _>("id"))
+            .execute(&mut *conn)
+            .await
+            .map_err(storage)?;
+    }
+    Ok(())
 }
 
 async fn current_chain_principal(
@@ -2079,7 +2118,7 @@ async fn chain_from_row(
 }
 
 /// Letters of scripts written without spaces between words (Han, kana, Thai and the like), after
-/// which an `@` still starts a mention. Mirrors `NO_SPACE_SCRIPTS` in the web composer.
+/// which an `@` still starts a mention. Mirrors `NO_SPACE_SCRIPTS` in the web app's `mentions.ts`.
 fn is_written_without_spaces(ch: char) -> bool {
     matches!(
         u32::from(ch),
@@ -2106,6 +2145,59 @@ fn is_written_without_spaces(ch: char) -> bool {
             | 0x1AFF0..=0x1B16F // kana supplement and extensions
             | 0x20000..=0x323AF // CJK extensions B and later
     )
+}
+
+/// End of the URL whose body starts at `from`. A `)` that closes a bracket opened before the URL
+/// ends it.
+fn url_end(text: &str, from: usize) -> usize {
+    let mut depth = 0_i32;
+    for (offset, ch) in text[from..].char_indices() {
+        match ch {
+            '<' | '>' | '"' | '\'' | '`' | '，' | '。' | '！' | '？' | '；' | '、' | '（'
+            | '）' | '【' | '】' | '“' | '”' => return from + offset,
+            '(' => depth += 1,
+            ')' if depth == 0 => return from + offset,
+            ')' => depth -= 1,
+            _ if ch.is_whitespace() => return from + offset,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// The names written after each `@` that may start a mention: outside URLs, and not inside a word,
+/// path, or address. The web app's `mentions.ts` follows the same rule for highlights, completion,
+/// and rendered chips. Keep both sides and their shared test cases equal.
+fn mention_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[at..].find(['@', ':']) {
+        let start = at + found;
+        if let Some(url) = text[start..].strip_prefix("://") {
+            at = url_end(text, text.len() - url.len());
+            continue;
+        }
+        at = start + 1;
+        if !text[start..].starts_with('@')
+            || text[..start].chars().next_back().is_some_and(|ch| {
+                matches!(ch, '_' | '/' | '\\' | '=' | '`' | '@')
+                    || (ch.is_alphanumeric() && !is_written_without_spaces(ch))
+            })
+        {
+            continue;
+        }
+        // The marks after `·` turn a longer word into something else: `@scope/name`, `@site.com`.
+        let end = text[at..]
+            .find(|ch: char| {
+                !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '·' | '.' | '/' | '\\' | '=')
+            })
+            .map_or(text.len(), |len| at + len);
+        let token = text[at..end].trim_end_matches(['.', '/']);
+        if !token.is_empty() {
+            tokens.push(token);
+        }
+    }
+    tokens
 }
 
 pub(super) async fn mention_targets(
@@ -2152,25 +2244,7 @@ pub(super) async fn mention_targets(
         })
         .collect();
     let mut targets = Vec::new();
-    for (offset, _) in text.match_indices('@') {
-        // Same rule as the composer: `name@example.com` is no mention, but `请问@Claude` is.
-        if text[..offset]
-            .chars()
-            .next_back()
-            .is_some_and(|ch| (ch.is_alphanumeric() || ch == '_') && !is_written_without_spaces(ch))
-        {
-            continue;
-        }
-        let token = text[offset + 1..]
-            .split(|ch: char| {
-                ch.is_whitespace()
-                    || matches!(ch, '@' | '，' | '。' | '、' | '！' | '？' | '；' | '：')
-            })
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches([
-                '.', ',', '!', '?', ';', ':', '，', '。', '！', '？', '；', '：',
-            ]);
+    for token in mention_tokens(text) {
         let lower = token.to_lowercase();
         if let Some((id, ..)) = seats.iter().find(|(id, ..)| id == token) {
             targets.push(id.clone());

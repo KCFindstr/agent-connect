@@ -193,27 +193,14 @@ type ChatWriteBatch = (Vec<ChatEntry>, Option<oneshot::Sender<()>>);
 
 pub(crate) struct ChatCapture {
     fence: SessionFence,
-    project_id: String,
     lead_thread: String,
-    author_label: String,
     target: ThreadScope,
-    entries: Vec<CapturedEntry>,
-    /// Ordered overflow queue for entries evicted from `entries` before `flush_live` drained them;
-    /// always flushed ahead of `entries` so SQLite `seq` order never reverses.
-    evicted_backlog: Vec<ChatEntry>,
-    /// Set once any entry is evicted out of `entries`, so `finish()` settles any evicted rows still
-    /// marked `streaming` in SQLite and broadcasts their terminal state.
-    evicted_any: bool,
-    /// `(thread_key, turn_id)` pairs that already emitted non-empty assistant text in an evicted
-    /// entry since the last steer boundary, so turn-wide fallback snapshots will not duplicate them.
-    evicted_assistants: HashSet<(String, String)>,
+    transcript: ChatTranscript,
     /// Terminal statuses observed per `(thread_key, turn_id)` via `settle_turn`, so evicted
     /// subagent entries inherit their own turn's outcome instead of the parent lead's status.
     settled_turns: HashMap<(String, String), ChatTurnStatus>,
-    child_names: HashMap<String, String>,
     early: Vec<FencedDriverEvent>,
     early_bytes: usize,
-    loss: bool,
     writer: mpsc::Sender<ChatWriteBatch>,
     write_task: JoinHandle<()>,
     review: HashMap<String, crate::turn_changes::PendingChanges>,
@@ -337,19 +324,12 @@ impl ChatCapture {
         });
         Self {
             fence,
-            project_id: seat.project_id.clone(),
             lead_thread,
-            author_label: bounded_chat_text(&seat.display_name, CHAT_IDENTIFIER_BYTES).0,
             target,
-            entries: Vec::new(),
-            evicted_backlog: Vec::new(),
-            evicted_any: false,
-            evicted_assistants: HashSet::new(),
+            transcript: ChatTranscript::new(seat),
             settled_turns: HashMap::new(),
-            child_names: HashMap::new(),
             early: Vec::new(),
             early_bytes: 0,
-            loss: false,
             writer,
             write_task,
             review: HashMap::new(),
@@ -365,22 +345,16 @@ impl ChatCapture {
     }
 
     pub(crate) fn name_child(&mut self, child_id: &str, nickname: &str) {
-        if valid_id(child_id) && self.child_names.len() < MAX_ENTRIES {
-            self.child_names.insert(
+        if valid_id(child_id) && self.transcript.child_names.len() < MAX_ENTRIES {
+            self.transcript.child_names.insert(
                 child_id.to_owned(),
                 bounded_chat_text(nickname, CHAT_IDENTIFIER_BYTES).0,
             );
         }
     }
 
-    /// Some live text of this turn was dropped. Only text without a final snapshot can miss it.
     pub(crate) fn note_loss(&mut self) {
-        if !self.loss {
-            self.loss = true;
-            for captured in &mut self.entries {
-                captured.dirty = true;
-            }
-        }
+        self.transcript.note_loss();
     }
 
     pub(crate) fn acknowledge(&mut self, turn_id: &str) {
@@ -459,7 +433,442 @@ impl ChatCapture {
                 .or_default()
                 .record(&envelope.event);
         }
-        let key = match &envelope.event {
+        self.transcript.record(
+            thread_key,
+            turn_id,
+            envelope.thread_scope,
+            envelope.emitted_at,
+            envelope.event,
+        );
+        if self.transcript.evicted_backlog.len() >= 64 {
+            self.flush_live();
+        }
+    }
+
+    pub(crate) fn record_turn_error(
+        &mut self,
+        scope: &ThreadScope,
+        origin: EventOrigin,
+        turn_id: Option<&str>,
+        status: ChatTurnStatus,
+        message: &str,
+    ) {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let thread_key = self.thread_key(scope, origin);
+        let turn_id = turn_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.operation_id)
+            .to_owned();
+        if self.transcript.entries.iter().any(|captured| {
+            captured.key == EntryKey::Error
+                && captured.entry.thread_key == thread_key
+                && captured.entry.turn_id == turn_id
+        }) {
+            return;
+        }
+        let (safe_text, truncated) = bounded_chat_text(trimmed, 2048);
+        let safe_text = safe_text.trim().to_owned();
+        if safe_text.is_empty() {
+            return;
+        }
+        // Claude sends an API error (a usage limit, an unknown model) as a reply, then again as the
+        // failed result. Keep one row: the reply becomes the error, unless it was already saved.
+        if let Some(index) = latest_visible_in_turn(&self.transcript.entries, &thread_key, &turn_id)
+        {
+            let captured = &mut self.transcript.entries[index];
+            if matches!(captured.key, EntryKey::Assistant(_))
+                && bounded_chat_text(&captured.assistant.render(false, false).0, 2048)
+                    .0
+                    .trim()
+                    == safe_text
+            {
+                if !captured.persisted {
+                    captured.key = EntryKey::Error;
+                    captured.entry.id = format!("turn-error-{}", Uuid::new_v4());
+                }
+                settle(captured, status);
+                return;
+            }
+        }
+        if !self.transcript.ensure_capacity(true) {
+            return;
+        }
+        let mut assistant = AssistantText::default();
+        assistant.apply(None, &safe_text, true, truncated);
+        let now = Utc::now();
+        self.transcript.entries.push(CapturedEntry {
+            key: EntryKey::Error,
+            assistant,
+            dirty: true,
+            persisted: false,
+            sealed: false,
+            entry: ChatEntry {
+                rewound_at: None,
+                attachments: Vec::new(),
+                id: format!("turn-error-{}", Uuid::new_v4()),
+                seq: 0,
+                seat_id: self.fence.seat_id.clone(),
+                project_id: self.transcript.project_id.clone(),
+                thread_key,
+                turn_id,
+                created_at: now,
+                updated_at: now,
+                turn_status: status,
+                truncated,
+                content: ChatContent::Assistant {
+                    text: safe_text,
+                    author_label: self.transcript.author_label.clone(),
+                },
+            },
+        });
+    }
+
+    pub(crate) fn settle_turn(
+        &mut self,
+        scope: &ThreadScope,
+        origin: EventOrigin,
+        turn_id: &str,
+        outcome: &TurnOutcome,
+    ) {
+        let thread_key = self.thread_key(scope, origin);
+        let status = match outcome {
+            TurnOutcome::Completed => ChatTurnStatus::Completed,
+            TurnOutcome::Interrupted | TurnOutcome::Cancelled => ChatTurnStatus::Interrupted,
+            TurnOutcome::Failed { .. } | TurnOutcome::UsageLimit { .. } => ChatTurnStatus::Failed,
+        };
+        self.settled_turns
+            .insert((thread_key.clone(), turn_id.to_owned()), status);
+        for entry in &mut self.transcript.evicted_backlog {
+            if entry.thread_key == thread_key && entry.turn_id == turn_id {
+                entry.turn_status = status;
+                entry.updated_at = Utc::now().max(entry.updated_at);
+            }
+        }
+        for captured in &mut self.transcript.entries {
+            if captured.entry.thread_key == thread_key && captured.entry.turn_id == turn_id {
+                settle(captured, status);
+            }
+        }
+        if let Some(error_message) = outcome.failure_message() {
+            self.record_turn_error(
+                scope,
+                origin,
+                Some(turn_id),
+                ChatTurnStatus::Failed,
+                error_message,
+            );
+        }
+    }
+
+    pub(crate) fn flush_live(&mut self) {
+        let Ok(slot) = self.writer.try_reserve() else {
+            return;
+        };
+        let batch = self.transcript.drain_flush_batch(false);
+        if !batch.is_empty() {
+            slot.send((batch, None));
+        }
+    }
+
+    /// Marks all currently streaming entries for `child_id` as settled (`Completed` / `Failed` /
+    /// etc.) when a background subagent transitions to `Idle` or `Completed` while pinned.
+    pub(crate) fn settle_child(&mut self, child_id: &str, status: ChatTurnStatus) {
+        let thread_key = format!("child:{}:{child_id}", self.fence.seat_id);
+        for entry in &mut self.transcript.evicted_backlog {
+            if entry.thread_key == thread_key && entry.turn_status == ChatTurnStatus::Streaming {
+                entry.turn_status = status;
+                entry.updated_at = Utc::now().max(entry.updated_at);
+                self.settled_turns
+                    .insert((entry.thread_key.clone(), entry.turn_id.clone()), status);
+            }
+        }
+        for captured in &mut self.transcript.entries {
+            if captured.entry.thread_key == thread_key
+                && captured.entry.turn_status == ChatTurnStatus::Streaming
+            {
+                self.settled_turns.insert(
+                    (
+                        captured.entry.thread_key.clone(),
+                        captured.entry.turn_id.clone(),
+                    ),
+                    status,
+                );
+                settle(captured, status);
+            }
+        }
+    }
+
+    /// Flushes all pending dirty/evicted entries and shuts down the background writer without
+    /// altering `Streaming` status on still-active background child threads (used when handing a
+    /// pinned session back to a new lead turn).
+    pub(crate) async fn finish_preserving_streaming(mut self) {
+        let batch = self.transcript.drain_flush_batch(false);
+        if !batch.is_empty() {
+            let _ = self.writer.send((batch, None)).await;
+        }
+        drop(self.writer);
+        let _ = self.write_task.await;
+    }
+
+    /// Flushes all pre-steer captured entries to SQLite (waiting for the writer commit barrier so
+    /// their `seq` values are finalized) and seals existing lead-thread segments so post-steer
+    /// output starts new entries below the steered user message.
+    pub(crate) async fn flush_and_seal_for_steer(&mut self, active_turn_id: Option<&str>) {
+        for captured in &mut self.transcript.entries {
+            if captured.entry.thread_key == self.lead_thread
+                && active_turn_id.is_none_or(|turn_id| captured.entry.turn_id == turn_id)
+            {
+                captured.sealed = true;
+            }
+        }
+        self.transcript.evicted_assistants.retain(|(thread, turn)| {
+            thread != &self.lead_thread || active_turn_id.is_some_and(|active| turn != active)
+        });
+        let batch = self.transcript.drain_flush_batch(false);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.writer.send((batch, Some(ack_tx))).await.is_ok() {
+            let _ = ack_rx.await;
+        }
+    }
+
+    pub(crate) async fn finish(mut self, status: ChatTurnStatus, turn_id: Option<&str>) {
+        if self.transcript.loss {
+            if let Some(turn_id) = turn_id {
+                let target_scope = self.target.clone();
+                let thread = self.thread_key(&target_scope, EventOrigin::LiveTurn);
+                let has_assistant = self.transcript.entries.iter().any(|c| {
+                    matches!(c.key, EntryKey::Assistant(_))
+                        && c.entry.turn_id == turn_id
+                        && c.entry.thread_key == thread
+                }) || self
+                    .transcript
+                    .evicted_assistants
+                    .contains(&(thread.clone(), turn_id.to_owned()));
+                if !has_assistant {
+                    self.ingest(
+                        FencedDriverEvent {
+                            fence: self.fence.clone(),
+                            thread_scope: target_scope,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::AssistantDelta {
+                                turn_id: turn_id.to_owned(),
+                                child_id: None,
+                                item_id: None,
+                                text_delta: String::new(),
+                            },
+                        },
+                        Some(turn_id),
+                    );
+                }
+            }
+        }
+        let target_thread = match &self.target {
+            ThreadScope::Lead => self.lead_thread.clone(),
+            ThreadScope::Child { child_id, .. } => {
+                format!("child:{}:{child_id}", self.fence.seat_id)
+            }
+        };
+        for entry in &mut self.transcript.evicted_backlog {
+            if entry.turn_status == ChatTurnStatus::Streaming {
+                entry.turn_status = self
+                    .settled_turns
+                    .get(&(entry.thread_key.clone(), entry.turn_id.clone()))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let is_target = Some(entry.turn_id.as_str()) == turn_id
+                            && entry.thread_key == target_thread;
+                        if is_target || status == ChatTurnStatus::Interrupted {
+                            status
+                        } else {
+                            ChatTurnStatus::Indeterminate
+                        }
+                    });
+                entry.updated_at = Utc::now().max(entry.updated_at);
+            }
+        }
+        for captured in &mut self.transcript.entries {
+            if captured.entry.turn_status == ChatTurnStatus::Streaming {
+                let is_target = Some(captured.entry.turn_id.as_str()) == turn_id
+                    && captured.entry.thread_key == target_thread;
+                settle(
+                    captured,
+                    if is_target || status == ChatTurnStatus::Interrupted {
+                        status
+                    } else {
+                        ChatTurnStatus::Indeterminate
+                    },
+                );
+            }
+        }
+        for (turn_id, pending) in std::mem::take(&mut self.review) {
+            let cwd = self.cwd.clone();
+            let Ok(changes) = tokio::task::spawn_blocking(move || pending.build(&cwd)).await else {
+                continue;
+            };
+            if changes.is_empty() {
+                self.transcript
+                    .entries
+                    .retain(|entry| entry.key != EntryKey::Diff || entry.entry.turn_id != turn_id);
+                continue;
+            }
+            let summary = changes.summary();
+            match self
+                .review_store
+                .store_turn_changes(&self.operation_id, &turn_id, &changes.into_files())
+                .await
+            {
+                Ok(()) => {
+                    for captured in self
+                        .transcript
+                        .entries
+                        .iter_mut()
+                        .filter(|entry| entry.entry.turn_id == turn_id)
+                    {
+                        if let ChatContent::Diff { summary: text } = &mut captured.entry.content {
+                            text.clone_from(&summary);
+                        }
+                    }
+                    let _ = self.review_events.send(DaemonEvent::TurnChangesUpdated {
+                        daemon_epoch: self.fence.daemon_epoch,
+                        seat_id: self.fence.seat_id.clone(),
+                        turn_id,
+                    });
+                }
+                Err(error) => {
+                    self.transcript.entries.retain(|entry| {
+                        entry.key != EntryKey::Diff || entry.entry.turn_id != turn_id
+                    });
+                    tracing::warn!(%error, "turn changes persistence failed");
+                }
+            }
+        }
+        let batch = self.transcript.drain_flush_batch(true);
+        if !batch.is_empty() {
+            let _ = self.writer.send((batch, None)).await;
+        }
+        drop(self.writer);
+        let _ = self.write_task.await;
+        if self.transcript.evicted_any {
+            let target_thread_turn = turn_id.map(|id| (target_thread.as_str(), id));
+            match self
+                .review_store
+                .settle_streaming_chat_entries(
+                    &self.operation_id,
+                    target_thread_turn,
+                    status,
+                    &self.settled_turns,
+                )
+                .await
+            {
+                Ok(settled) if !settled.is_empty() => {
+                    let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
+                    for entry in settled {
+                        threads
+                            .entry(entry.thread_key.clone())
+                            .or_default()
+                            .push(entry);
+                    }
+                    for (thread_key, entries) in threads {
+                        let _ = self.review_events.send(DaemonEvent::ChatUpsert {
+                            daemon_epoch: self.fence.daemon_epoch,
+                            thread_key,
+                            entries,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, operation_id = %self.operation_id, "settling evicted chat entries failed");
+                }
+            }
+        }
+    }
+}
+
+/// Shared in-memory timeline. The caller owns routing and persistence, so a side
+/// question can use the same redaction and item reconciliation without a writer.
+pub(crate) struct ChatTranscript {
+    // Ephemeral entries never go through SQLite's AUTOINCREMENT.
+    side_question_seq: i64,
+    seat_id: String,
+    project_id: String,
+    author_label: String,
+    child_names: HashMap<String, String>,
+    loss: bool,
+    entries: Vec<CapturedEntry>,
+    /// Ordered overflow queue for entries evicted from `entries` before `flush_live` drained them;
+    /// always flushed ahead of `entries` so SQLite `seq` order never reverses.
+    evicted_backlog: Vec<ChatEntry>,
+    /// Set once any entry is evicted out of `entries`, so `finish()` settles any evicted rows still
+    /// marked `streaming` in SQLite and broadcasts their terminal state.
+    evicted_any: bool,
+    /// `(thread_key, turn_id)` pairs that already emitted non-empty assistant text in an evicted
+    /// entry since the last steer boundary, so turn-wide fallback snapshots will not duplicate them.
+    evicted_assistants: HashSet<(String, String)>,
+}
+
+impl ChatTranscript {
+    pub(crate) fn new(seat: &SeatInstance) -> Self {
+        Self {
+            side_question_seq: 0,
+            seat_id: seat.seat_id.clone(),
+            project_id: seat.project_id.clone(),
+            author_label: bounded_chat_text(&seat.display_name, CHAT_IDENTIFIER_BYTES).0,
+            child_names: HashMap::new(),
+            loss: false,
+            entries: Vec::new(),
+            evicted_backlog: Vec::new(),
+            evicted_any: false,
+            evicted_assistants: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn push_side_question(&mut self, id: &str, event: DriverEvent) {
+        self.record(
+            id.to_owned(),
+            id.to_owned(),
+            ThreadScope::Lead,
+            Utc::now(),
+            event,
+        );
+        if let Some(last) = self.entries.last_mut().filter(|last| last.entry.seq == 0) {
+            self.side_question_seq += 1;
+            last.entry.seq = self.side_question_seq;
+        }
+    }
+
+    pub(crate) fn side_question_batch(&mut self, status: Option<ChatTurnStatus>) -> Vec<ChatEntry> {
+        if let Some(status) = status {
+            for entry in &mut self.entries {
+                settle(entry, status);
+            }
+        }
+        self.drain_flush_batch(false)
+    }
+
+    /// Some live text of this turn was dropped. Only text without a final snapshot can miss it.
+    pub(crate) fn note_loss(&mut self) {
+        if !self.loss {
+            self.loss = true;
+            for captured in &mut self.entries {
+                captured.dirty = true;
+            }
+        }
+    }
+
+    fn record(
+        &mut self,
+        thread_key: String,
+        turn_id: String,
+        thread_scope: ThreadScope,
+        emitted_at: chrono::DateTime<Utc>,
+        event: DriverEvent,
+    ) {
+        let key = match &event {
             DriverEvent::ToolStarted { tool_call_id, .. }
             | DriverEvent::ToolCompleted { tool_call_id, .. } => {
                 // Native tool IDs are only used within this session, never serialized to the UI.
@@ -487,23 +896,21 @@ impl ChatCapture {
             | DriverEvent::AssistantSnapshot { item_id, .. } => {
                 EntryKey::Assistant(item_id.clone().filter(|id| valid_id(id)))
             }
-            _ => EntryKey::Assistant(None),
+            _ => return,
         };
         let starts_compaction = matches!(
-            envelope.event,
+            event,
             DriverEvent::TurnActivity {
                 activity: TurnActivity::Compacting,
                 ..
             }
         );
-        let snapshot_text = match &envelope.event {
+        let snapshot_text = match &event {
             DriverEvent::AssistantSnapshot { text, .. } => Some(text.as_str()),
             _ => None,
         };
-        let is_turn_wide_fallback = matches!(
-            envelope.event,
-            DriverEvent::AssistantSnapshot { item_id: None, .. }
-        );
+        let is_turn_wide_fallback =
+            matches!(event, DriverEvent::AssistantSnapshot { item_id: None, .. });
         let existing = if is_turn_wide_fallback {
             let assistant_indices: Vec<usize> = self
                 .entries
@@ -565,7 +972,7 @@ impl ChatCapture {
             None if self.ensure_capacity(high_priority) => {
                 let content = match key {
                     EntryKey::Assistant(_) => {
-                        let name = match &envelope.thread_scope {
+                        let name = match &thread_scope {
                             ThreadScope::Child { child_id, .. } => {
                                 self.child_names.get(child_id).unwrap_or(&self.author_label)
                             }
@@ -607,9 +1014,9 @@ impl ChatCapture {
                         parsed_output: None,
                     },
                 };
-                let entry_id = match (&key, &envelope.thread_scope) {
+                let entry_id = match (&key, &thread_scope) {
                     (EntryKey::ChildPrompt(Some(item_id)), ThreadScope::Child { child_id, .. }) => {
-                        deterministic_child_prompt_id(&self.fence.seat_id, child_id, item_id)
+                        deterministic_child_prompt_id(&self.seat_id, child_id, item_id)
                     }
                     (EntryKey::ChildPrompt(_), _) => {
                         format!("{CHILD_PROMPT_ID_PREFIX}{}", Uuid::new_v4())
@@ -632,12 +1039,12 @@ impl ChatCapture {
                         attachments: Vec::new(),
                         id: entry_id,
                         seq: 0,
-                        seat_id: self.fence.seat_id.clone(),
+                        seat_id: self.seat_id.clone(),
                         project_id: self.project_id.clone(),
                         thread_key,
                         turn_id,
-                        created_at: envelope.emitted_at,
-                        updated_at: envelope.emitted_at,
+                        created_at: emitted_at,
+                        updated_at: emitted_at,
                         turn_status: initial_status,
                         truncated: false,
                         content,
@@ -652,8 +1059,8 @@ impl ChatCapture {
         };
         let captured = &mut self.entries[index];
         captured.dirty = true;
-        captured.entry.updated_at = captured.entry.updated_at.max(envelope.emitted_at);
-        match (envelope.event, &mut captured.entry.content) {
+        captured.entry.updated_at = captured.entry.updated_at.max(emitted_at);
+        match (event, &mut captured.entry.content) {
             (
                 DriverEvent::AssistantDelta {
                     item_id,
@@ -881,9 +1288,6 @@ impl ChatCapture {
                 .map(|(idx, _)| idx);
             if let Some(idx) = dirty_inactive_idx {
                 self.evict_at(idx, true);
-                if self.evicted_backlog.len() >= 64 {
-                    self.flush_live();
-                }
                 return true;
             }
 
@@ -907,9 +1311,6 @@ impl ChatCapture {
                     .map(|(idx, _)| idx);
                 if let Some(idx) = fallback_idx {
                     self.evict_at(idx, true);
-                    if self.evicted_backlog.len() >= 64 {
-                        self.flush_live();
-                    }
                     return true;
                 }
             }
@@ -939,346 +1340,6 @@ impl ChatCapture {
         let mut batch = std::mem::take(&mut self.evicted_backlog);
         batch.extend(snapshot_entries(&mut self.entries, self.loss, all));
         batch
-    }
-
-    pub(crate) fn record_turn_error(
-        &mut self,
-        scope: &ThreadScope,
-        origin: EventOrigin,
-        turn_id: Option<&str>,
-        status: ChatTurnStatus,
-        message: &str,
-    ) {
-        let trimmed = message.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let thread_key = self.thread_key(scope, origin);
-        let turn_id = turn_id
-            .filter(|id| !id.is_empty())
-            .unwrap_or(&self.operation_id)
-            .to_owned();
-        if self.entries.iter().any(|captured| {
-            captured.key == EntryKey::Error
-                && captured.entry.thread_key == thread_key
-                && captured.entry.turn_id == turn_id
-        }) {
-            return;
-        }
-        let (safe_text, truncated) = bounded_chat_text(trimmed, 2048);
-        let safe_text = safe_text.trim().to_owned();
-        if safe_text.is_empty() {
-            return;
-        }
-        // Claude sends an API error (a usage limit, an unknown model) as a reply, then again as the
-        // failed result. Keep one row: the reply becomes the error, unless it was already saved.
-        if let Some(index) = latest_visible_in_turn(&self.entries, &thread_key, &turn_id) {
-            let captured = &mut self.entries[index];
-            if matches!(captured.key, EntryKey::Assistant(_))
-                && bounded_chat_text(&captured.assistant.render(false, false).0, 2048)
-                    .0
-                    .trim()
-                    == safe_text
-            {
-                if !captured.persisted {
-                    captured.key = EntryKey::Error;
-                    captured.entry.id = format!("turn-error-{}", Uuid::new_v4());
-                }
-                settle(captured, status);
-                return;
-            }
-        }
-        if !self.ensure_capacity(true) {
-            return;
-        }
-        let mut assistant = AssistantText::default();
-        assistant.apply(None, &safe_text, true, truncated);
-        let now = Utc::now();
-        self.entries.push(CapturedEntry {
-            key: EntryKey::Error,
-            assistant,
-            dirty: true,
-            persisted: false,
-            sealed: false,
-            entry: ChatEntry {
-                rewound_at: None,
-                attachments: Vec::new(),
-                id: format!("turn-error-{}", Uuid::new_v4()),
-                seq: 0,
-                seat_id: self.fence.seat_id.clone(),
-                project_id: self.project_id.clone(),
-                thread_key,
-                turn_id,
-                created_at: now,
-                updated_at: now,
-                turn_status: status,
-                truncated,
-                content: ChatContent::Assistant {
-                    text: safe_text,
-                    author_label: self.author_label.clone(),
-                },
-            },
-        });
-    }
-
-    pub(crate) fn settle_turn(
-        &mut self,
-        scope: &ThreadScope,
-        origin: EventOrigin,
-        turn_id: &str,
-        outcome: &TurnOutcome,
-    ) {
-        let thread_key = self.thread_key(scope, origin);
-        let status = match outcome {
-            TurnOutcome::Completed => ChatTurnStatus::Completed,
-            TurnOutcome::Interrupted | TurnOutcome::Cancelled => ChatTurnStatus::Interrupted,
-            TurnOutcome::Failed { .. } => ChatTurnStatus::Failed,
-        };
-        self.settled_turns
-            .insert((thread_key.clone(), turn_id.to_owned()), status);
-        for entry in &mut self.evicted_backlog {
-            if entry.thread_key == thread_key && entry.turn_id == turn_id {
-                entry.turn_status = status;
-                entry.updated_at = Utc::now().max(entry.updated_at);
-            }
-        }
-        for captured in &mut self.entries {
-            if captured.entry.thread_key == thread_key && captured.entry.turn_id == turn_id {
-                settle(captured, status);
-            }
-        }
-        if let TurnOutcome::Failed { error_message } = outcome {
-            self.record_turn_error(
-                scope,
-                origin,
-                Some(turn_id),
-                ChatTurnStatus::Failed,
-                error_message,
-            );
-        }
-    }
-
-    pub(crate) fn flush_live(&mut self) {
-        let Ok(slot) = self.writer.try_reserve() else {
-            return;
-        };
-        let mut batch = std::mem::take(&mut self.evicted_backlog);
-        batch.extend(snapshot_entries(&mut self.entries, self.loss, false));
-        if !batch.is_empty() {
-            slot.send((batch, None));
-        }
-    }
-
-    /// Marks all currently streaming entries for `child_id` as settled (`Completed` / `Failed` /
-    /// etc.) when a background subagent transitions to `Idle` or `Completed` while pinned.
-    pub(crate) fn settle_child(&mut self, child_id: &str, status: ChatTurnStatus) {
-        let thread_key = format!("child:{}:{child_id}", self.fence.seat_id);
-        for entry in &mut self.evicted_backlog {
-            if entry.thread_key == thread_key && entry.turn_status == ChatTurnStatus::Streaming {
-                entry.turn_status = status;
-                entry.updated_at = Utc::now().max(entry.updated_at);
-                self.settled_turns
-                    .insert((entry.thread_key.clone(), entry.turn_id.clone()), status);
-            }
-        }
-        for captured in &mut self.entries {
-            if captured.entry.thread_key == thread_key
-                && captured.entry.turn_status == ChatTurnStatus::Streaming
-            {
-                self.settled_turns.insert(
-                    (
-                        captured.entry.thread_key.clone(),
-                        captured.entry.turn_id.clone(),
-                    ),
-                    status,
-                );
-                settle(captured, status);
-            }
-        }
-    }
-
-    /// Flushes all pending dirty/evicted entries and shuts down the background writer without
-    /// altering `Streaming` status on still-active background child threads (used when handing a
-    /// pinned session back to a new lead turn).
-    pub(crate) async fn finish_preserving_streaming(mut self) {
-        let batch = self.drain_flush_batch(false);
-        if !batch.is_empty() {
-            let _ = self.writer.send((batch, None)).await;
-        }
-        drop(self.writer);
-        let _ = self.write_task.await;
-    }
-
-    /// Flushes all pre-steer captured entries to SQLite (waiting for the writer commit barrier so
-    /// their `seq` values are finalized) and seals existing lead-thread segments so post-steer
-    /// output starts new entries below the steered user message.
-    pub(crate) async fn flush_and_seal_for_steer(&mut self, active_turn_id: Option<&str>) {
-        for captured in &mut self.entries {
-            if captured.entry.thread_key == self.lead_thread
-                && active_turn_id.is_none_or(|turn_id| captured.entry.turn_id == turn_id)
-            {
-                captured.sealed = true;
-            }
-        }
-        self.evicted_assistants.retain(|(thread, turn)| {
-            thread != &self.lead_thread || active_turn_id.is_some_and(|active| turn != active)
-        });
-        let batch = self.drain_flush_batch(false);
-        let (ack_tx, ack_rx) = oneshot::channel();
-        if self.writer.send((batch, Some(ack_tx))).await.is_ok() {
-            let _ = ack_rx.await;
-        }
-    }
-
-    pub(crate) async fn finish(mut self, status: ChatTurnStatus, turn_id: Option<&str>) {
-        if self.loss {
-            if let Some(turn_id) = turn_id {
-                let target_scope = self.target.clone();
-                let thread = self.thread_key(&target_scope, EventOrigin::LiveTurn);
-                let has_assistant = self.entries.iter().any(|c| {
-                    matches!(c.key, EntryKey::Assistant(_))
-                        && c.entry.turn_id == turn_id
-                        && c.entry.thread_key == thread
-                }) || self
-                    .evicted_assistants
-                    .contains(&(thread.clone(), turn_id.to_owned()));
-                if !has_assistant {
-                    self.ingest(
-                        FencedDriverEvent {
-                            fence: self.fence.clone(),
-                            thread_scope: target_scope,
-                            origin: EventOrigin::LiveTurn,
-                            emitted_at: Utc::now(),
-                            event: DriverEvent::AssistantDelta {
-                                turn_id: turn_id.to_owned(),
-                                child_id: None,
-                                item_id: None,
-                                text_delta: String::new(),
-                            },
-                        },
-                        Some(turn_id),
-                    );
-                }
-            }
-        }
-        let target_thread = match &self.target {
-            ThreadScope::Lead => self.lead_thread.clone(),
-            ThreadScope::Child { child_id, .. } => {
-                format!("child:{}:{child_id}", self.fence.seat_id)
-            }
-        };
-        for entry in &mut self.evicted_backlog {
-            if entry.turn_status == ChatTurnStatus::Streaming {
-                entry.turn_status = self
-                    .settled_turns
-                    .get(&(entry.thread_key.clone(), entry.turn_id.clone()))
-                    .copied()
-                    .unwrap_or_else(|| {
-                        let is_target = Some(entry.turn_id.as_str()) == turn_id
-                            && entry.thread_key == target_thread;
-                        if is_target || status == ChatTurnStatus::Interrupted {
-                            status
-                        } else {
-                            ChatTurnStatus::Indeterminate
-                        }
-                    });
-                entry.updated_at = Utc::now().max(entry.updated_at);
-            }
-        }
-        for captured in &mut self.entries {
-            if captured.entry.turn_status == ChatTurnStatus::Streaming {
-                let is_target = Some(captured.entry.turn_id.as_str()) == turn_id
-                    && captured.entry.thread_key == target_thread;
-                settle(
-                    captured,
-                    if is_target || status == ChatTurnStatus::Interrupted {
-                        status
-                    } else {
-                        ChatTurnStatus::Indeterminate
-                    },
-                );
-            }
-        }
-        for (turn_id, pending) in std::mem::take(&mut self.review) {
-            let cwd = self.cwd.clone();
-            let Ok(changes) = tokio::task::spawn_blocking(move || pending.build(&cwd)).await else {
-                continue;
-            };
-            if changes.is_empty() {
-                self.entries
-                    .retain(|entry| entry.key != EntryKey::Diff || entry.entry.turn_id != turn_id);
-                continue;
-            }
-            let summary = changes.summary();
-            match self
-                .review_store
-                .store_turn_changes(&self.operation_id, &turn_id, &changes.into_files())
-                .await
-            {
-                Ok(()) => {
-                    for captured in self
-                        .entries
-                        .iter_mut()
-                        .filter(|entry| entry.entry.turn_id == turn_id)
-                    {
-                        if let ChatContent::Diff { summary: text } = &mut captured.entry.content {
-                            text.clone_from(&summary);
-                        }
-                    }
-                    let _ = self.review_events.send(DaemonEvent::TurnChangesUpdated {
-                        daemon_epoch: self.fence.daemon_epoch,
-                        seat_id: self.fence.seat_id.clone(),
-                        turn_id,
-                    });
-                }
-                Err(error) => {
-                    self.entries.retain(|entry| {
-                        entry.key != EntryKey::Diff || entry.entry.turn_id != turn_id
-                    });
-                    tracing::warn!(%error, "turn changes persistence failed");
-                }
-            }
-        }
-        let batch = self.drain_flush_batch(true);
-        if !batch.is_empty() {
-            let _ = self.writer.send((batch, None)).await;
-        }
-        drop(self.writer);
-        let _ = self.write_task.await;
-        if self.evicted_any {
-            let target_thread_turn = turn_id.map(|id| (target_thread.as_str(), id));
-            match self
-                .review_store
-                .settle_streaming_chat_entries(
-                    &self.operation_id,
-                    target_thread_turn,
-                    status,
-                    &self.settled_turns,
-                )
-                .await
-            {
-                Ok(settled) if !settled.is_empty() => {
-                    let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
-                    for entry in settled {
-                        threads
-                            .entry(entry.thread_key.clone())
-                            .or_default()
-                            .push(entry);
-                    }
-                    for (thread_key, entries) in threads {
-                        let _ = self.review_events.send(DaemonEvent::ChatUpsert {
-                            daemon_epoch: self.fence.daemon_epoch,
-                            thread_key,
-                            entries,
-                        });
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, operation_id = %self.operation_id, "settling evicted chat entries failed");
-                }
-            }
-        }
     }
 }
 
@@ -1344,11 +1405,9 @@ fn find_entry(
             return None;
         }
         EntryKey::ChildPrompt(Some(_)) => {
-            return entries
-                .iter()
-                .rposition(|captured| {
-                    captured.key == *key && captured.entry.thread_key == thread_key
-                });
+            return entries.iter().rposition(|captured| {
+                captured.key == *key && captured.entry.thread_key == thread_key
+            });
         }
         _ => {}
     }
@@ -1627,10 +1686,14 @@ mod tests {
             Some("t1"),
         );
         capture.ingest(delta("b", "Only live text"), Some("t1"));
-        let marks: Vec<bool> = snapshot_entries(&mut capture.entries, capture.loss, true)
-            .iter()
-            .map(|entry| entry.truncated)
-            .collect();
+        let marks: Vec<bool> = snapshot_entries(
+            &mut capture.transcript.entries,
+            capture.transcript.loss,
+            true,
+        )
+        .iter()
+        .map(|entry| entry.truncated)
+        .collect();
         assert_eq!(marks, [false, false, true]);
     }
 
@@ -1690,7 +1753,7 @@ mod tests {
             ),
             Some("t1"),
         );
-        let acp_rendered = snapshot_entries(&mut acp.entries, false, true);
+        let acp_rendered = snapshot_entries(&mut acp.transcript.entries, false, true);
         assert_eq!(acp_rendered.len(), 4);
         assert!(matches!(
             &acp_rendered[0].content,
@@ -1764,7 +1827,7 @@ mod tests {
             ),
             Some("t2"),
         );
-        let native_rendered = snapshot_entries(&mut native.entries, false, true);
+        let native_rendered = snapshot_entries(&mut native.transcript.entries, false, true);
         assert_eq!(native_rendered.len(), 4);
         assert!(matches!(
             &native_rendered[0].content,
@@ -1859,7 +1922,7 @@ mod tests {
             Some("t1"),
         );
 
-        let rendered = snapshot_entries(&mut capture.entries, false, true);
+        let rendered = snapshot_entries(&mut capture.transcript.entries, false, true);
         let thinking_entries: Vec<_> = rendered
             .iter()
             .filter(|e| matches!(e.content, ChatContent::Thinking { .. }))
@@ -1936,7 +1999,7 @@ mod tests {
             Some("t1"),
         );
 
-        let rendered = snapshot_entries(&mut capture.entries, false, true);
+        let rendered = snapshot_entries(&mut capture.transcript.entries, false, true);
         let assistants: Vec<&str> = rendered
             .iter()
             .filter_map(|e| match &e.content {
@@ -1978,7 +2041,7 @@ mod tests {
             ),
             Some("t2"),
         );
-        let fallback_rendered = snapshot_entries(&mut fallback_only.entries, false, true);
+        let fallback_rendered = snapshot_entries(&mut fallback_only.transcript.entries, false, true);
         assert_eq!(fallback_rendered.len(), 2);
         assert!(matches!(
             &fallback_rendered[1].content,
@@ -2053,7 +2116,7 @@ mod tests {
             ChatTurnStatus::Failed,
             "second duplicate error",
         );
-        let rendered = snapshot_entries(&mut capture.entries, false, true);
+        let rendered = snapshot_entries(&mut capture.transcript.entries, false, true);
         assert_eq!(rendered.len(), 1);
         assert!(rendered[0].id.starts_with("turn-error-"));
         assert_eq!(rendered[0].turn_status, ChatTurnStatus::Failed);
@@ -2079,7 +2142,7 @@ mod tests {
             error_message: message.into(),
         };
         let rows = |capture: &mut ChatCapture| {
-            snapshot_entries(&mut capture.entries, false, true)
+            snapshot_entries(&mut capture.transcript.entries, false, true)
                 .into_iter()
                 .map(|entry| {
                     let ChatContent::Assistant { text, .. } = entry.content else {
@@ -2096,26 +2159,47 @@ mod tests {
         for event in [reply("m1", "Working on it"), reply("m2", limit)] {
             capture.ingest(fenced(&fence, event), Some("turn-limit"));
         }
-        capture.settle_turn(&ThreadScope::Lead, EventOrigin::LiveTurn, "turn-limit", &failed(limit));
+        capture.settle_turn(
+            &ThreadScope::Lead,
+            EventOrigin::LiveTurn,
+            "turn-limit",
+            &failed(limit),
+        );
         assert_eq!(
             rows(&mut capture),
-            [(false, "Working on it".to_owned()), (true, limit.to_owned())]
+            [
+                (false, "Working on it".to_owned()),
+                (true, limit.to_owned())
+            ]
         );
 
         // A reply that was already saved keeps its row and is not repeated.
         let (mut capture, fence, _store) = make_capture().await;
         capture.ingest(fenced(&fence, reply("m2", limit)), Some("turn-limit"));
-        snapshot_entries(&mut capture.entries, false, false);
-        capture.settle_turn(&ThreadScope::Lead, EventOrigin::LiveTurn, "turn-limit", &failed(limit));
+        snapshot_entries(&mut capture.transcript.entries, false, false);
+        capture.settle_turn(
+            &ThreadScope::Lead,
+            EventOrigin::LiveTurn,
+            "turn-limit",
+            &failed(limit),
+        );
         assert_eq!(rows(&mut capture), [(false, limit.to_owned())]);
 
         // A different error says something new, so both stay.
         let (mut capture, fence, _store) = make_capture().await;
         capture.ingest(fenced(&fence, reply("m2", limit)), Some("turn-limit"));
-        capture.settle_turn(&ThreadScope::Lead, EventOrigin::LiveTurn, "turn-limit", &failed("claude exited"));
+        capture.settle_turn(
+            &ThreadScope::Lead,
+            EventOrigin::LiveTurn,
+            "turn-limit",
+            &failed("claude exited"),
+        );
         assert_eq!(
             rows(&mut capture),
-            [(false, limit.to_owned()), (true, "claude exited".to_owned())]
+            [
+                (false, limit.to_owned()),
+                (true, "claude exited".to_owned())
+            ]
         );
     }
 
@@ -2314,10 +2398,13 @@ mod tests {
             Some(turn_id),
         );
         assert!(
-            capture.entries.len() <= MAX_ENTRIES,
+            capture.transcript.entries.len() <= MAX_ENTRIES,
             "in-memory live window must remain bounded"
         );
-        assert!(!capture.loss, "evicting settled entries must not mark loss");
+        assert!(
+            !capture.transcript.loss,
+            "evicting settled entries must not mark loss"
+        );
 
         capture
             .finish(ChatTurnStatus::Completed, Some(turn_id))
@@ -2399,7 +2486,11 @@ mod tests {
             ChatTurnStatus::Failed,
             "CLI exited with code 1",
         );
-        assert!(capture.entries.iter().any(|c| c.key == EntryKey::Error));
+        assert!(capture
+            .transcript
+            .entries
+            .iter()
+            .any(|c| c.key == EntryKey::Error));
     }
 
     #[tokio::test]
@@ -2648,7 +2739,11 @@ mod tests {
             .iter()
             .filter(|e| e.id.starts_with("child-prompt-"))
             .collect();
-        assert_eq!(prompts.len(), 1, "step-0 prompt must deduplicate across captures");
+        assert_eq!(
+            prompts.len(),
+            1,
+            "step-0 prompt must deduplicate across captures"
+        );
         assert!(matches!(
             &prompts[0].content,
             ChatContent::Assistant { text, author_label }

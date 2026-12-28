@@ -137,6 +137,7 @@ export type ChatWireEntry = ChatWireEntryBase & (
       text: string;
       /** The Whiteboard post it came from: a post to several agents has one card per recipient. */
       postId?: string;
+      delivery?: "queued" | "delivered" | "failed";
     }
 );
 

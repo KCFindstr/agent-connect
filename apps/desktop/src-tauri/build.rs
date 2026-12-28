@@ -131,6 +131,8 @@ fn main() {
             "create_pairing_challenge",
             "cancel_pairing_challenge",
             "interrupt_turn",
+            "list_prompt_prediction_capabilities",
+            "predict_next_prompt",
             "start_btw_question",
             "cancel_btw_question",
             "list_activity",

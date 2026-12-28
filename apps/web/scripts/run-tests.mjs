@@ -95,6 +95,9 @@ try {
   const historyMod = await server.ssrLoadModule("/src/features/stats/historyMath.test.ts");
   console.log(`PASS historyMath.test.ts (${(await historyMod.runHistoryMathTests()).passed} groups)`);
 
+  const contextSessionsMod = await server.ssrLoadModule("/src/features/stats/contextSessions.test.ts");
+  console.log(`PASS contextSessions.test.ts (${contextSessionsMod.runContextSessionsTests().passed} groups)`);
+
   const noticeMod = await server.ssrLoadModule("/src/features/notices/noticeDiff.test.ts");
   console.log(`PASS noticeDiff.test.ts (${noticeMod.runNoticeDiffTests().passed} groups)`);
 
@@ -154,6 +157,9 @@ try {
     exportConvMod.runExportConversationTests() + (await exportConvMod.runExportConversationAsyncTests());
   console.log(`PASS exportConversation.test.ts (${exportGroups} groups)`);
 
+  const mentionsMod = await server.ssrLoadModule("/src/services/mentions.test.ts");
+  console.log(`PASS mentions.test.ts (${(await mentionsMod.runMentionsTests()).passed} groups)`);
+
   const workSummaryMod = await server.ssrLoadModule("/src/features/shared/workSummary.test.ts");
   console.log(`PASS workSummary.test.ts (${workSummaryMod.runWorkSummaryTests().passed} groups)`);
 
@@ -175,6 +181,7 @@ try {
     ["/src/features/review/peerDiffReview.test.ts", "runPeerDiffReviewTests"],
     ["/src/stores/liveTaskList.test.ts", "runLiveTaskListTests"],
     ["/src/stores/btwStore.test.ts", "runBtwStoreTests"],
+    ["/src/features/inspector/composer/promptPrediction.test.ts", "runPromptPredictionTests"],
     ["/src/features/inspector/btwPanel.test.tsx", "runBtwPanelTests"],
     ["/src/features/inspector/seatAppearance.test.tsx", "runSeatAppearanceTests"],
     ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],

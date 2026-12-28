@@ -5,13 +5,13 @@
 import type { AttachmentKind, ProjectId, WhiteboardArtifact } from "@acr/shared-types";
 import { Loader2, X } from "lucide-react";
 import type { MouseEvent, ReactElement } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
-import { getClient } from "../../stores/guild/support";
+import { useThumbnail } from "../shared/useThumbnail";
 import { cx } from "../../ui";
-import { ArtifactPreviewModal } from "../shared/artifactPreview";
+import { ArtifactPreviewModal } from "../shared/ArtifactPreviewModal";
 import { FILE_CARD, FileCardBody } from "../shared/FileCard";
 import { formatBytes } from "../shared/format";
 import { openRichContextMenu } from "../shared/RichContextMenu";
@@ -34,28 +34,11 @@ function useArtifactThumbnail(
   mimeType: string,
   enabled: boolean,
 ): string | null {
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
-    if (!enabled) {
-      setUrl(null);
-      return undefined;
-    }
-    let made: string | null = null;
-    let cancelled = false;
-    void getClient()
-      .readWhiteboardArtifact(projectId, artifactId)
-      .then(({ mime, bytes }) => {
-        if (cancelled) return;
-        made = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime || mimeType }));
-        setUrl(made);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-      if (made !== null) URL.revokeObjectURL(made);
-    };
-  }, [projectId, artifactId, mimeType, enabled]);
-  return url;
+  return useThumbnail(
+    enabled ? `artifact:${projectId}:${artifactId}` : null,
+    mimeType,
+    (client) => client.readWhiteboardArtifact(projectId, artifactId),
+  );
 }
 
 function QuestAttachmentCard({

@@ -33,6 +33,7 @@ import {
   workbenchScrollTabKey,
 } from "./workbenchScroll";
 import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX, isEphemeralWorkbenchTabKind, parseDiffSource } from "./workbenchTypes";
+import { reconcilePanes } from "./workbenchPanes";
 import type { OpenWorkbenchTabInput } from "./workbenchReducer";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -45,6 +46,32 @@ function approx(a: number, b: number, eps = 1e-6): boolean {
 
 export function runWorkbenchReducerTests(): { passed: number } {
   let passed = 0;
+
+  // The reducer owns open tabs. Only views actually visited should allocate a page.
+  {
+    let state = openTab(createInitialWorkbenchState(), { id: "a", kind: "seat_chat", seatId: "a", title: "A" }, { preview: false });
+    state = openTab(state, { id: "file", kind: "file", title: "pic", relPath: "pic.png" }, { preview: true });
+    const group = state.groups[0]!.id;
+    let views = reconcilePanes([], state.groups, state.groups);
+    assert(views.length === 1 && views[0]?.tab.id === "file", "restoring a layout leaves unvisited tabs cold");
+    state = focusTab(state, group, "a");
+    views = reconcilePanes(views, state.groups, state.groups);
+    const chat = views[1]!;
+    state = switchTabKind(state, group, "a", "seat_profile");
+    views = reconcilePanes(views, state.groups, state.groups);
+    assert(views.length === 3 && views[1]?.column === -1, "the chat is parked behind the profile");
+    state = switchTabKind(state, group, "a", "seat_chat");
+    state = splitTabRight(state, group, "a");
+    views = reconcilePanes(views, state.groups, state.groups);
+    assert(views[1]?.key === chat.key && views[1].column === 1 && views[0]?.column === 0, "split keeps DOM order and moves the chat");
+    views = reconcilePanes(views, state.groups, []);
+    assert(views.length === 3 && views.every((view) => view.column === -1), "hiding the workbench parks every page");
+    state = closeTab(state, state.groups[1]!.id, "a");
+    state = openTab(state, { id: "next", kind: "file", title: "other", relPath: "other.png" }, { preview: true });
+    views = reconcilePanes(views, state.groups, state.groups);
+    assert(views.length === 1 && views[0]?.tab.id === "next", "close releases every seat view and preview replacement releases the old file");
+    passed += 1;
+  }
 
   // 1. Initial state, auto-open, preview replacement, duplicate focus, and non-preview pinning.
   {

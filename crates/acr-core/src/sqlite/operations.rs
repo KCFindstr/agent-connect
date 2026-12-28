@@ -852,7 +852,18 @@ impl SqliteStore {
                 auto_wake_config: None,
             },
         };
-        let op_record = row_to_operation(op_row)?;
+        let mut op_record = row_to_operation(op_row)?;
+        // The durable thread key holds the child ID only. Keep the admitted native
+        // address with the live operation for both dispatch and interruption.
+        if let (
+            ThreadScope::Child {
+                native_thread_id, ..
+            },
+            Some(ChildAddressHandle::CodexThread { thread_id }),
+        ) = (&mut op_record.target_thread, &intent.child_handle)
+        {
+            *native_thread_id = Some(thread_id.clone());
+        }
         // Another turn of the agent takes over from the one that waits to continue.
         if op_record.target_thread == ThreadScope::Lead
             && op_record.kind != OperationKind::SlashCommand
@@ -860,7 +871,7 @@ impl SqliteStore {
             super::quota_resume::drop_quota_resume_tx(&mut tx, &op_record.seat_id, Some(&op_id))
                 .await?;
         }
-        super::chat::reposition_user_chat_entry_tx(&mut tx, &op_id, Utc::now()).await?;
+        super::chat::reposition_chat_entry_tx(&mut tx, &op_id, Utc::now()).await?;
 
         tx.commit()
             .await

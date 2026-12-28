@@ -156,13 +156,17 @@ export function ZoomableImageStage({
     }
   }, [src, reclampForSizes]);
 
+  const source = useRef({ resetKey, src });
   useEffect(() => {
     touchPointersRef.current.clear();
     multiTouchActiveRef.current = false;
     safariGestureActiveRef.current = false;
     panDragRef.current = null;
     setPanning(false);
-    applyTransform(IDENTITY_IMAGE_ZOOM);
+    if (source.current.resetKey !== resetKey || source.current.src !== src) {
+      source.current = { resetKey, src };
+      applyTransform(IDENTITY_IMAGE_ZOOM);
+    }
   }, [resetKey, src, applyTransform]);
 
   // Global touch release guard so lifting a pinch finger outside the viewport never leaves multi-touch stuck.

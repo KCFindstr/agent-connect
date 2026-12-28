@@ -14,7 +14,7 @@ import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { pushToast } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
-import { resolveArtifactProvenance } from "./ArtifactCard";
+import { resolveArtifactProvenance } from "./artifactProvenance";
 import { copyToClipboard } from "./clipboard";
 import { findArtifact } from "./findArtifact";
 import { normalizeAbsoluteLocalPath } from "./markdownParser";

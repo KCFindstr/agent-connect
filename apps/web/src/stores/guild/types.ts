@@ -1,6 +1,5 @@
 import type {
   ApprovalChoice,
-  SubagentSummary,
   ApprovalFullPayloadView,
   ApprovalId,
   ApprovalMode,
@@ -55,6 +54,7 @@ import type {
   SeatActivityHint,
 } from "../../campus/types";
 import type { ArtifactDraftRef, DraftImageAnnotation, DraftLineComment } from "../../features/inspector/composer/drafts";
+import type { Conversation } from "../../features/shared/conversations";
 import type {
   ApprovalDeliveryOutcome,
   BuildEditRequest,
@@ -221,7 +221,8 @@ export interface GuildSeatActions {
   setSeatAutonomyMode: (seatId: SeatId, mode: AutonomyMode) => Promise<void>;
   setSeatAwake: (seatId: SeatId, awake: boolean) => Promise<void>;
   stopSeatBackgroundTasks: (seatId: SeatId) => Promise<void>;
-  interruptSeat: (seatId: SeatId, child?: SubagentSummary | null) => Promise<void>;
+  /** Stop the turn of one conversation, or without one the turn the seat runs in any of them. */
+  interruptSeat: (seatId: SeatId, conversation?: Conversation) => Promise<void>;
   /** Whether a stopped turn continues when the usage limit resets. Shows at once; reverts if the daemon refuses. */
   setQuotaResume: (seatId: SeatId, operationId: string, enabled: boolean) => Promise<void>;
   /** Two-Layer Drag Guard outcome: re-seat in-pod, summary-fork move, or summon a new seat. */

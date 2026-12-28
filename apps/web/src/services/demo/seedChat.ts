@@ -149,7 +149,10 @@ export function seedChatThreads(locale: Locale = "en"): ChatThreads {
     ],
     [seatThreadKey(SEAT_ARCHIVIST)]: [
       { ...seeded("seed-chat-archivist-prompt", humanMessage(t("demo.chat.archivist.prompt"), "delivered", isoAgo(91 * MINUTE_MS))), turnId: "demo-archivist-notes" },
-      seeded("seed-chat-archivist-1", agentMessage(SEAT_ARCHIVIST, archivistName, t("demo.chat.archivist.1"), isoAgo(90 * MINUTE_MS))),
+      {
+        ...seeded("seed-chat-archivist-1", agentMessage(SEAT_ARCHIVIST, archivistName, t("demo.chat.archivist.1"), isoAgo(90 * MINUTE_MS))),
+        turnId: "demo-archivist-notes", turnStatus: "completed",
+      },
     ],
     [childThreadKey(SEAT_GPT, CHILD_TEST_RUNNER)]: [
       seeded("seed-chat-runner-1", agentMessage(SEAT_GPT, testRunnerName, t("demo.chat.testRunner.1"), isoAgo(2 * MINUTE_MS))),

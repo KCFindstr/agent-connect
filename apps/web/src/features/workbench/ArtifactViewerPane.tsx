@@ -26,7 +26,7 @@ import {
   useArtifactContent,
   useArtifactFrameUrl,
 } from "../shared/artifactPreview";
-import { resolveArtifactProvenance } from "../shared/ArtifactCard";
+import { resolveArtifactProvenance } from "../shared/artifactProvenance";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { languageForPath } from "../shared/highlightCode";
 import { workspaceDocumentDirectory } from "../shared/markdownParser";

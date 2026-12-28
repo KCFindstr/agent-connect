@@ -822,7 +822,9 @@ pub fn drain_active_subagent_events(
         TurnOutcome::Completed => None,
         TurnOutcome::Interrupted => Some("Interrupted".to_string()),
         TurnOutcome::Cancelled => Some("Cancelled".to_string()),
-        TurnOutcome::Failed { error_message } => Some(redact_sensitive_text(error_message)),
+        TurnOutcome::Failed { error_message } | TurnOutcome::UsageLimit { error_message } => {
+            Some(redact_sensitive_text(error_message))
+        }
     };
     let mut events = Vec::new();
     let mut retire_ids = Vec::new();

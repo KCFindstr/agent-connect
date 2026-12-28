@@ -18,11 +18,9 @@ import { MultiFilterPills } from "../shared/FilterPills";
 import { NewQuestForm } from "./NewQuestForm";
 import { QuestTaskCard } from "./QuestTaskCard";
 import {
-  DEFAULT_CHECKLIST_UI,
   type QuestAssigneeFilter,
   type QuestStatusFilterItem,
   toggleQuestStatusSelection,
-  useWhiteboardDraftStore,
 } from "./whiteboardDrafts";
 import { ALL_TASK_STATUSES, TASK_STATUSES, TASK_STATUS_VISUALS } from "./whiteboardMeta";
 
@@ -40,29 +38,19 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
   const updateWhiteboardTask = useGuildStore((state) => state.updateWhiteboardTask);
   const sendWhiteboardTasksToOwners = useGuildStore((state) => state.sendWhiteboardTasksToOwners);
   const canEdit = useGuildStore((state) => state.capabilities.whiteboardTaskTransition);
-  const checklist = useWhiteboardDraftStore((state) => state.checklistByPod[pod.id] ?? DEFAULT_CHECKLIST_UI);
-  const patchChecklist = useWhiteboardDraftStore((state) => state.patchChecklist);
-  const setStoredSelectedIds = useWhiteboardDraftStore((state) => state.setSelectedIds);
-  const { selectedStatuses, assigneeFilter, query, composing } = checklist;
+  const [selectedStatuses, setSelectedStatuses] = useState<WhiteboardTaskStatus[]>([]);
+  const [assigneeFilter, setAssigneeFilter] = useState<AssigneeFilter>("all");
+  const [query, setQuery] = useState("");
+  const [composing, setComposing] = useState(false);
+  const [selection, setSelection] = useState<string[]>([]);
+  const selectedIds = useMemo(() => new Set(selection), [selection]);
   const isAllStatuses = selectedStatuses.length === 0;
   const selectedStatusPills = useMemo<ReadonlySet<StatusFilterItem>>(
     () => (isAllStatuses ? new Set<StatusFilterItem>(["all"]) : new Set<StatusFilterItem>(selectedStatuses)),
     [isAllStatuses, selectedStatuses],
   );
-  const toggleStatusFilter = useCallback(
-    (clicked: StatusFilterItem) => {
-      const current = useWhiteboardDraftStore.getState().checklistByPod[pod.id]?.selectedStatuses ?? [];
-      patchChecklist(pod.id, { selectedStatuses: toggleQuestStatusSelection(current, clicked) });
-    },
-    [patchChecklist, pod.id],
-  );
-  const setAssigneeFilter = useCallback(
-    (next: AssigneeFilter) => patchChecklist(pod.id, { assigneeFilter: next }),
-    [patchChecklist, pod.id],
-  );
-  const setQuery = useCallback((next: string) => patchChecklist(pod.id, { query: next }), [patchChecklist, pod.id]);
-  const setComposing = useCallback((next: boolean) => patchChecklist(pod.id, { composing: next }), [patchChecklist, pod.id]);
-  const selectedIds = useMemo(() => new Set(checklist.selectedIds), [checklist.selectedIds]);
+  const toggleStatusFilter = (clicked: StatusFilterItem): void =>
+    setSelectedStatuses((current) => toggleQuestStatusSelection(current, clicked));
   const [archivingDone, setArchivingDone] = useState(false);
   const [sendingToOwners, setSendingToOwners] = useState(false);
   const [bulkUpdating, setBulkUpdating] = useState(false);
@@ -72,12 +60,12 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
   const seatsById = useMemo(() => new Map((snapshot?.seats ?? []).map((seat) => [seat.seatId, seat])), [snapshot?.seats]);
   const tasks = board?.tasks ?? [];
 
-  // Prune deleted or archived tasks from persisted selection once board tasks are loaded.
+  // Prune deleted or archived tasks from the selection once board tasks are loaded.
   useEffect(() => {
     if (!board) return;
     const validIds = new Set(tasks.filter((task) => task.status !== "archived").map((task) => task.taskId));
-    setStoredSelectedIds(pod.id, (prev) => prev.filter((id) => validIds.has(id)));
-  }, [board, pod.id, setStoredSelectedIds, tasks]);
+    setSelection((prev) => prev.every((id) => validIds.has(id)) ? prev : prev.filter((id) => validIds.has(id)));
+  }, [board, tasks]);
 
   const filteredTasks = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -128,15 +116,15 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
 
   const toggleSelectTask = useCallback(
     (taskId: string) => {
-      setStoredSelectedIds(pod.id, (prev) =>
+      setSelection((prev) =>
         prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId],
       );
     },
-    [pod.id, setStoredSelectedIds],
+    [],
   );
 
   const toggleSelectAllVisible = useCallback(() => {
-    setStoredSelectedIds(pod.id, (prev) => {
+    setSelection((prev) => {
       const next = new Set(prev);
       if (allVisibleSelected) {
         for (const task of visibleSelectableTasks) next.delete(task.taskId);
@@ -145,7 +133,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
       }
       return [...next];
     });
-  }, [allVisibleSelected, pod.id, setStoredSelectedIds, visibleSelectableTasks]);
+  }, [allVisibleSelected, visibleSelectableTasks]);
 
   const handleBulkUpdate = useCallback(
     async (patch: { status?: WhiteboardTaskStatus; claimedBySeatId?: string | null }): Promise<void> => {
@@ -205,7 +193,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
           .filter((task) => !task.claimedBySeatId || !undeliveredSet.has(task.claimedBySeatId))
           .map((task) => task.taskId),
       );
-      setStoredSelectedIds(pod.id, (prev) => prev.filter((id) => !sentIds.has(id)));
+      setSelection((prev) => prev.filter((id) => !sentIds.has(id)));
     } else if (result.undeliveredSeatIds.length > 0) {
       pushToast({
         tone: "warning",
@@ -362,7 +350,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
           {selectedInView.length > 0 ? (
             <button
               type="button"
-              onClick={() => setStoredSelectedIds(pod.id, () => [])}
+              onClick={() => setSelection([])}
               className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11.5px] font-semibold text-ink-muted transition-colors hover:bg-vellum hover:text-ink"
             >
               {t("whiteboard.quests.clearSelection")}

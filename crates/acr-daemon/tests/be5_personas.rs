@@ -38,6 +38,7 @@ struct Launch {
     resumed: bool,
     instructions: String,
     prompt: String,
+    predictions: Vec<String>,
     isolated_project_config: bool,
     mode: acr_core::domain::ApprovalMode,
     trust: acr_core::domain::TrustProfile,
@@ -55,7 +56,7 @@ fn stop_at_limit(channels: &mut DriverEventChannels, resets_in: Option<Duration>
     tokio::spawn(async move {
         while let Some(mut frame) = inner.recv().await {
             if let DriverEvent::TurnTerminal { outcome, .. } = &mut frame.event {
-                *outcome = TurnOutcome::Failed {
+                *outcome = TurnOutcome::UsageLimit {
                     error_message: "usage limit reached".into(),
                 };
                 let mut limit = frame.clone();
@@ -88,6 +89,20 @@ impl AgentDriver for Recorder {
     fn manifest(&self) -> &DriverManifest {
         self.inner.manifest()
     }
+    async fn predict_next_prompt(
+        &self,
+        req: acr_drivers::prediction::PredictionRequest,
+        _cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<String> {
+        self.launches
+            .lock()
+            .unwrap()
+            .last_mut()?
+            .predictions
+            .push(req.prompt);
+        Some("  Check\n the\u{202e} result  ".into())
+    }
+
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
         self.inner.probe_health().await
     }
@@ -192,7 +207,8 @@ async fn start(
 ) -> DaemonHandle {
     let daemon = DaemonHandle::bootstrap(config(root)).await.unwrap();
     let driver = Recorder {
-        inner: FakeDriver::new(HarnessKind::ClaudeCode),
+        inner: FakeDriver::new(HarnessKind::ClaudeCode)
+            .with_prediction(acr_drivers::prediction::PredictionMode::HelperSession),
         launches: Arc::clone(launches),
         hold_next: Arc::clone(hold_next),
         limits: Arc::clone(limits),
@@ -2721,5 +2737,95 @@ async fn a_message_receipt_names_the_usage_limit_that_holds_it_back() {
         .await;
     assert_eq!(sent.structured_content["waitReason"], "asleep");
     assert!(sent.structured_content.get("usageLimit").is_none());
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prediction_is_opt_in_shared_and_bound_to_the_finished_turn() {
+    let fixture = boot().await;
+    let daemon = &fixture.daemon;
+    let id = CLAUDE.to_string();
+    let caps = daemon.list_prompt_prediction_capabilities().await.unwrap();
+    let cap = caps
+        .iter()
+        .find(|m| m.harness == HarnessKind::ClaudeCode)
+        .unwrap();
+    assert!(cap.confirm_usage && !cap.enabled);
+    let mut settings = daemon.get_settings().await.unwrap();
+    settings
+        .prompt_predictions
+        .insert(HarnessKind::ClaudeCode, true);
+    daemon.update_settings(&settings).await.unwrap();
+    fixture.run("first").await;
+    let ask =
+        || daemon.predict_next_prompt(&LOCAL, &id, "fake-turn-first", Some(daemon.daemon_epoch()));
+    assert!(fixture.launches.lock().unwrap()[0].predictions.is_empty());
+    let (a, b) = tokio::join!(ask(), ask());
+    for reply in [a, b] {
+        assert_eq!(reply.unwrap().as_deref(), Some("Check the result"));
+    }
+    let calls = fixture.launches.lock().unwrap()[0].predictions.clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("prompt first") && calls[0].contains("ack:"));
+    assert_eq!(
+        ended(daemon, 1).await.len(),
+        1,
+        "never submits the suggestion"
+    );
+    fixture.run("next").await;
+    assert_eq!(ask().await.unwrap(), None);
+    let mut settings = daemon.get_settings().await.unwrap();
+    settings.prompt_predictions.clear();
+    daemon.update_settings(&settings).await.unwrap();
+    assert_eq!(
+        daemon
+            .predict_next_prompt(&LOCAL, &id, "fake-turn-next", None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(fixture.launches.lock().unwrap()[1].predictions.is_empty());
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prediction_refuses_a_replaced_trusted_directory_before_launch() {
+    let fixture = boot().await;
+    let daemon = &fixture.daemon;
+    let review = daemon.inspect_project_trust(&LOCAL, PROJECT).await.unwrap();
+    daemon
+        .set_project_trust(
+            &LOCAL,
+            PROJECT,
+            Some(&review.settings_hash),
+            true,
+            daemon.daemon_epoch(),
+        )
+        .await
+        .unwrap();
+    let mut settings = daemon.get_settings().await.unwrap();
+    settings
+        .prompt_predictions
+        .insert(HarnessKind::ClaudeCode, true);
+    daemon.update_settings(&settings).await.unwrap();
+    fixture.run("first").await;
+    let folder = fixture.root.join("folder");
+    std::fs::rename(&folder, fixture.root.join("moved")).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    assert_eq!(
+        daemon
+            .predict_next_prompt(&LOCAL, &CLAUDE.to_owned(), "fake-turn-first", None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(fixture.launches.lock().unwrap()[0].predictions.is_empty());
+    assert!(daemon
+        .store()
+        .get_project(&PROJECT.to_owned())
+        .await
+        .unwrap()
+        .repo_trust_hash
+        .is_none());
     daemon.graceful_shutdown().await.unwrap();
 }

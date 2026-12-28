@@ -165,6 +165,8 @@ pub enum ChatContent {
         /// each with its own delivery and visibility, and this shows that they belong together.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         post_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<ChatUserDelivery>,
     },
 }
 
@@ -393,9 +395,9 @@ pub(super) async fn write_chat_entry_with_session(
     Ok(seq)
 }
 
-pub(super) async fn reposition_user_chat_entry_tx(
+pub(super) async fn reposition_chat_entry_tx(
     conn: &mut SqliteConnection,
-    operation_id: &str,
+    entry_id: &str,
     now: DateTime<Utc>,
 ) -> CoreResult<Option<i64>> {
     let row = sqlx::query(
@@ -404,7 +406,7 @@ pub(super) async fn reposition_user_chat_entry_tx(
          FROM chat_entries
          WHERE id = ?",
     )
-    .bind(operation_id)
+    .bind(entry_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(storage)?;
@@ -421,7 +423,7 @@ pub(super) async fn reposition_user_chat_entry_tx(
     .fetch_one(&mut *conn)
     .await
     .map_err(storage)?;
-    if !has_later_in_thread {
+    if !has_later_in_thread && !entry_id.starts_with("xchg:") {
         return Ok(Some(old_seq));
     }
 
@@ -440,7 +442,7 @@ pub(super) async fn reposition_user_chat_entry_tx(
     let ts_rfc3339 = ts.to_rfc3339();
 
     sqlx::query("DELETE FROM chat_entries WHERE id = ?")
-        .bind(operation_id)
+        .bind(entry_id)
         .execute(&mut *conn)
         .await
         .map_err(storage)?;
@@ -449,7 +451,7 @@ pub(super) async fn reposition_user_chat_entry_tx(
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING seq",
     )
-    .bind(operation_id)
+    .bind(entry_id)
     .bind(&seat_id)
     .bind(&project_id)
     .bind(&thread_key)
@@ -470,7 +472,7 @@ pub(super) async fn reposition_user_chat_entry_tx(
         .bind(new_seq)
         .bind(&ts_rfc3339)
         .bind(ts.timestamp_millis())
-        .bind(operation_id)
+        .bind(entry_id)
         .execute(&mut *conn)
         .await
         .map_err(storage)?;
@@ -543,9 +545,10 @@ static CHAT_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let attachments = super::prompt_attachments::ATTACHMENTS_JSON_SQL;
     format!("SELECT c.*, CASE WHEN m.role = 'user' THEN {attachments} ELSE '[]' END AS attachments, m.role, m.content_md, t.tool_name, t.status AS tool_status, t.input_json, t.output_summary,
             o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.kind AS operation_kind, o.error_code, o.client_request_id, o.terminal_at, o.rewound_at,
-            CASE WHEN m.role = 'agent_exchange' THEN (SELECT i.post_id FROM agent_inbox i WHERE i.id = substr(c.turn_id, length('xchg:') + 1)) END AS inbox_post_id
+            peer.post_id AS inbox_post_id, peer.state AS inbox_state
      FROM chat_entries c
      LEFT JOIN messages m ON m.id = c.id
+     LEFT JOIN agent_inbox peer ON m.role = 'agent_exchange' AND peer.id = substr(c.turn_id, length('xchg:') + 1)
      LEFT JOIN tool_calls t ON t.tool_call_id = c.id
      LEFT JOIN operations o ON o.op_id = c.operation_id")
 });
@@ -647,9 +650,25 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
                     .ok()
                     .filter(|content| matches!(content, ChatContent::AgentExchange { .. }))
-                    .ok_or_else(|| CoreError::Storage("invalid agent exchange chat entry".into()))?;
+                    .ok_or_else(|| {
+                        CoreError::Storage("invalid agent exchange chat entry".into())
+                    })?;
             // Cards from before the post ID was stored still have it on their inbox message.
-            if let ChatContent::AgentExchange { post_id, .. } = &mut content {
+            if let ChatContent::AgentExchange {
+                post_id, delivery, ..
+            } = &mut content
+            {
+                *delivery = match row
+                    .try_get::<Option<&str>, _>("inbox_state")
+                    .map_err(storage)?
+                {
+                    Some("pending") => Some(ChatUserDelivery::Queued),
+                    Some("woke" | "steered" | "in_next_turn" | "read_on_board") => {
+                        Some(ChatUserDelivery::Delivered)
+                    }
+                    Some("dropped") => Some(ChatUserDelivery::Failed),
+                    _ => None,
+                };
                 if post_id.is_none() {
                     *post_id = row.try_get("inbox_post_id").map_err(storage)?;
                 }
@@ -711,9 +730,42 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let seq = reposition_user_chat_entry_tx(&mut tx, operation_id, Utc::now()).await?;
+        let seq = reposition_chat_entry_tx(&mut tx, operation_id, Utc::now()).await?;
         tx.commit().await.map_err(storage)?;
         Ok(seq)
+    }
+
+    /// Prediction never competes with admitted work, including a held user prompt.
+    pub async fn prediction_turn_is_idle(&self, seat: &str, op: &str) -> CoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM operations WHERE seat_id=? AND op_id=? AND state='completed'
+                 AND rewound_at IS NULL AND COALESCE(rewound_conversation, 0) = 0)
+             AND NOT EXISTS (SELECT 1 FROM operations WHERE seat_id=?
+                 AND state IN ('queued', 'dispatching', 'accepted', 'cancelling'))",
+        )
+        .bind(seat).bind(op).bind(seat)
+        .fetch_one(&self.pool).await.map_err(storage)
+    }
+
+    /// Only the bounded, visible exchange. No tool results, thought, attachment or child entries.
+    pub async fn prediction_exchange(
+        &self,
+        seat: &str,
+        op: &str,
+    ) -> CoreResult<Option<(String, String)>> {
+        sqlx::query_as(
+            "SELECT substr(u.content_md, -2000), substr(a.content_md, -4000)
+             FROM chat_entries c JOIN messages a ON a.id=c.id AND a.role='assistant'
+             JOIN messages u ON u.id=c.operation_id AND u.role='user' AND u.seat_id=c.seat_id
+             WHERE c.thread_key=? AND c.seat_id=? AND c.operation_id=? AND c.status='completed'
+             ORDER BY c.seq DESC LIMIT 1",
+        )
+        .bind(seat)
+        .bind(seat)
+        .bind(op)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)
     }
 
     pub async fn chat_user_entry(&self, operation_id: &str) -> CoreResult<Option<ChatEntry>> {

@@ -1,7 +1,7 @@
 /** Files that went out with a prompt, shown with a queued prompt or a chat message. */
 import type { PromptAttachment } from "@acr/shared-types";
 import type { MouseEvent, ReactElement } from "react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
@@ -13,37 +13,18 @@ import {
   PromptAttachmentPreviewModal,
 } from "../workbench/PromptAttachmentViewerPane";
 import { FILE_CARD, FileCardBody } from "./FileCard";
+import { useThumbnail } from "./useThumbnail";
 import { formatBytes } from "./format";
 import { openRichContextMenu } from "./RichContextMenu";
 import { canOpenPromptAttachmentExternally } from "./richMenu";
 
-/** A picture the daemon holds, as an object URL. */
-function usePicture(attachment: PromptAttachment, enabled: boolean): string | null {
-  const [url, setUrl] = useState<string | null>(null);
-  const { attachmentId, mime, available } = attachment;
-  useEffect(() => {
-    if (!enabled || !available) return undefined;
-    let made: string | null = null;
-    let cancelled = false;
-    void getClient()
-      .readPromptAttachment(attachmentId)
-      .then(({ bytes }) => {
-        if (cancelled) return;
-        made = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
-        setUrl(made);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-      if (made !== null) URL.revokeObjectURL(made);
-    };
-  }, [attachmentId, mime, available, enabled]);
-  return url;
-}
-
 function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElement {
   const { t, locale } = useI18n();
-  const url = usePicture(attachment, attachment.kind === "image");
+  const url = useThumbnail(
+    attachment.kind === "image" && attachment.available ? `attachment:${attachment.attachmentId}` : null,
+    attachment.mime,
+    (client) => client.readPromptAttachment(attachment.attachmentId),
+  );
   const workbenchHosted = useUiStore((state) => state.workbenchHosted);
   const canOpenExternally =
     useGuildStore((state) => canOpenPromptAttachmentExternally(state.transportMode, state.capabilities.desktopAuthority)) &&

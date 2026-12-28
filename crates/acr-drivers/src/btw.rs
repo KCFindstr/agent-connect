@@ -18,17 +18,50 @@ pub struct BtwDriverRequest {
     pub port_base: u16,
 }
 
+impl BtwDriverRequest {
+    /// Private to this fork's normalizer. Never admitted to the live seat event bus.
+    pub(crate) fn display_fence(
+        &self,
+        session_id: Option<String>,
+    ) -> acr_core::runtime::SessionFence {
+        acr_core::runtime::SessionFence {
+            connection_id: self.btw_id.clone(),
+            seat_id: self.seat_id.clone(),
+            daemon_epoch: 0,
+            conn_gen: 0,
+            harness_session_id: session_id,
+        }
+    }
+}
+
 /// Incremental driver events emitted while an ephemeral `/btw` side question runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BtwDriverEvent {
     /// Emitted once the ephemeral session is bound (reporting whether native fork succeeded).
-    Started { forked_from_session: bool },
-    /// Streaming assistant text chunk.
-    Delta { text: String },
-    /// Human-readable label for a read-only inspection tool call (e.g. `Read src/config.ts`).
-    ToolActivity { label: String },
-    /// Final authoritative text (optional if already delivered via deltas).
-    Completed { final_text: Option<String> },
+    Started {
+        forked_from_session: bool,
+    },
+    /// Lead-thread display event from the same normalizer as a regular conversation.
+    Chat(Box<crate::protocol::DriverEvent>),
+    Completed,
+}
+
+impl BtwDriverEvent {
+    /// Keep the fork display-only: never forward controls, approvals, child or runtime events.
+    pub(crate) fn from_display(frame: crate::protocol::FencedDriverEvent) -> Option<Self> {
+        use crate::protocol::DriverEvent;
+        if frame.thread_scope != acr_core::runtime::ThreadScope::Lead {
+            return None;
+        }
+        match frame.event {
+            DriverEvent::AssistantDelta { .. }
+            | DriverEvent::AssistantSnapshot { .. }
+            | DriverEvent::Thinking { .. }
+            | DriverEvent::ToolStarted { .. }
+            | DriverEvent::ToolCompleted { .. } => Some(Self::Chat(Box::new(frame.event))),
+            _ => None,
+        }
+    }
 }
 
 /// Concise user-turn framing for `/btw` side questions. Placed in the user prompt rather than

@@ -12,6 +12,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useUserName } from "../../stores";
 import type { GuildMenuItem } from "../../ui";
 import { CharacterPortraitFrame, GuildButton, cx, seatVisualFamily } from "../../ui";
+import { resolveArtifactProvenance } from "./artifactProvenance";
 import type { HtmlViewMode } from "./artifactPreview";
 import {
   ArtifactFullscreenModal,
@@ -66,32 +67,6 @@ export function artifactViewReducer(state: ArtifactViewState, action: ArtifactVi
 
 export function shouldLoadArtifactContent(state: ArtifactViewState): boolean {
   return state.previewOpen || state.fullscreenOpen;
-}
-
-export interface ResolvedArtifactProvenance {
-  branch: string | null;
-  commit: string | null;
-  relPath: string;
-  producer: string | null;
-}
-
-/** Normalizes repository vs generated provenance fields across wire and demo artifacts. */
-export function resolveArtifactProvenance(artifact: WhiteboardArtifact): ResolvedArtifactProvenance {
-  const provenance = artifact.provenance;
-  if (provenance?.kind === "generated") {
-    return {
-      branch: null,
-      commit: null,
-      relPath: provenance.relPath || artifact.sourceRelPath,
-      producer: provenance.producer,
-    };
-  }
-  return {
-    branch: provenance?.kind === "repository" ? provenance.branch : artifact.sourceBranch,
-    commit: provenance?.kind === "repository" ? provenance.commitSha : artifact.sourceCommitSha,
-    relPath: provenance?.relPath ?? artifact.sourceRelPath,
-    producer: null,
-  };
 }
 
 /** Returns pinned artifacts sorted newest-first without mutating the input array. */

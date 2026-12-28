@@ -13,6 +13,7 @@
 import { MAX_AUTO_EXPANDED_HTML_EMBEDS, MAX_MARKDOWN_CHARS } from "@acr/shared-types";
 
 import { isAllowedExternalUrl } from "../../services/externalLinks";
+import { MENTION_SEPARATOR, mentionStarts, mentionToken } from "../../services/mentions";
 
 export { MAX_AUTO_EXPANDED_HTML_EMBEDS, MAX_MARKDOWN_CHARS };
 
@@ -438,7 +439,7 @@ function isWordCharCode(code: number): boolean {
   );
 }
 
-function isMentionBoundaryBefore(text: string, index: number): boolean {
+function isRefBoundaryBefore(text: string, index: number): boolean {
   if (index <= 0) return true;
   const ch = text[index - 1] ?? "";
   return (
@@ -446,20 +447,6 @@ function isMentionBoundaryBefore(text: string, index: number): boolean {
     ch === "," || ch === ";" || ch === ":" || ch === "\u300c" || ch === "\uff08" ||
     ch === "\u3001" || ch === "\uff0c"
   );
-}
-
-function isHandleStart(code: number): boolean {
-  return (
-    (code >= 0x30 && code <= 0x39) ||
-    (code >= 0x41 && code <= 0x5a) ||
-    (code >= 0x61 && code <= 0x7a) ||
-    code === 0x5f ||
-    (code >= 0x4e00 && code <= 0x9fff)
-  );
-}
-
-function isHandleBody(code: number): boolean {
-  return isHandleStart(code) || code === 0x2d || code === 0x2e;
 }
 
 function isIdBody(code: number): boolean {
@@ -779,6 +766,7 @@ export function parseMarkdownInline(
   if (depth >= MAX_INLINE_DEPTH) return [{ kind: "text", text: input }];
 
   const limits = computeInlineLimits(input);
+  const mentions = new Set(mentionStarts(input));
   const nodes: MarkdownInlineNode[] = [];
   const len = input.length;
   let i = 0;
@@ -931,7 +919,7 @@ export function parseMarkdownInline(
     }
 
     // 8. Agent mentions: `@seat:<seatId>` or bare `@Handle`
-    if (ch === "@" && isMentionBoundaryBefore(input, i)) {
+    if (ch === "@" && mentions.has(i)) {
       if (input.startsWith("@seat:", i)) {
         let j = i + "@seat:".length;
         while (j < len && isIdBody(input.charCodeAt(j))) j += 1;
@@ -942,13 +930,12 @@ export function parseMarkdownInline(
           i += raw.length;
           continue;
         }
-      } else if (i + 1 < len && isHandleStart(input.charCodeAt(i + 1))) {
-        let j = i + 1;
-        while (j < len && isHandleBody(input.charCodeAt(j))) j += 1;
-        const cleanHandle = trimTrailingPunctuation(input.slice(i + 1, j));
-        if (cleanHandle.length > 0) {
-          const raw = `@${cleanHandle}`;
-          nodes.push({ kind: "agent_mention", handle: cleanHandle, raw });
+      } else {
+        // The project name after the separator stays in the next text node (`mentionContinuation`).
+        const handle = mentionToken(input, i).split(MENTION_SEPARATOR)[0] ?? "";
+        if (handle.length > 0) {
+          const raw = `@${handle}`;
+          nodes.push({ kind: "agent_mention", handle, raw });
           i += raw.length;
           continue;
         }
@@ -956,7 +943,7 @@ export function parseMarkdownInline(
     }
 
     // 9. Bare artifact ref: `artifact:<id>`
-    if (ch === "a" && input.startsWith("artifact:", i) && isMentionBoundaryBefore(input, i)) {
+    if (ch === "a" && input.startsWith("artifact:", i) && isRefBoundaryBefore(input, i)) {
       let j = i + "artifact:".length;
       while (j < len && isIdBody(input.charCodeAt(j))) j += 1;
       const cleanId = trimTrailingPunctuation(input.slice(i + "artifact:".length, j));

@@ -53,10 +53,9 @@ use crate::protocol::{
 use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
-    ProvisionalAckBuffer, spawn_ndjson_reader, spawn_ndjson_reader_cancellable,
-    teardown_supervised_transport, AbortOnDrop, BoundedEventPublisher,
-    NdjsonWriterHandle, PendingRpcTable, TryPushBatchErr, FRAME_QUEUED,
-    FRAME_WRITING,
+    spawn_ndjson_reader, spawn_ndjson_reader_cancellable, teardown_supervised_transport,
+    AbortOnDrop, BoundedEventPublisher, NdjsonWriterHandle, PendingRpcTable, ProvisionalAckBuffer,
+    TryPushBatchErr, FRAME_QUEUED, FRAME_WRITING,
 };
 
 use self::wire::{
@@ -249,6 +248,7 @@ impl ClaudeCodeDriver {
     pub fn new() -> Self {
         Self {
             manifest: DriverManifest {
+                prediction: Some(crate::prediction::PredictionMode::NativePush),
                 driver_id: "claude-code-stream-json".to_string(),
                 harness: HarnessKind::ClaudeCode,
                 display_name: "Claude Code (Native Stream-JSON)".to_string(),
@@ -534,6 +534,7 @@ impl ClaudeCodeDriver {
             stdin,
             process_handle,
             false,
+            true,
         )
         .await
     }
@@ -548,6 +549,7 @@ impl ClaudeCodeDriver {
         stdin: W,
         process_handle: Option<ClaudeProcessHandle>,
         isolate_project_config: bool,
+        prompt_suggestions: bool,
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -634,6 +636,7 @@ impl ClaudeCodeDriver {
         approved_mcps.insert("acr_world".to_string());
         let expected_version = expected_claude_version(&verified_cli_version);
         let normalizer = Arc::new(Mutex::new(ClaudeNormalizerState {
+            prompt_suggestions,
             trust_profile: request.trust_profile,
             expected_cwd: Some(request.canonical_cwd.clone()),
             expected_version,
@@ -1622,7 +1625,14 @@ impl AgentDriver for ClaudeCodeDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let args = build_claude_launch_args(&plan.request);
+        let mut args = build_claude_launch_args(&plan.request);
+        // The supported 2.1.340 baseline already has this print/stream-json flag.
+        let prompt_suggestions = plan.prompt_suggestions
+            && SemVer::parse_from_banner(&plan.verified_cli_version)
+                .is_some_and(|version| version >= SemVer::new(2, 1, 340));
+        if prompt_suggestions {
+            args.extend(["--prompt-suggestions".into(), "true".into()]);
+        }
         let (environment, claude_env) = claude_session_env(&plan.request);
         let proc = spawn_supervised_stdio_with_harness_env(
             plan.request.connection_id.clone(),
@@ -1656,6 +1666,7 @@ impl AgentDriver for ClaudeCodeDriver {
             proc.stdin,
             Some(handle),
             false,
+            prompt_suggestions,
         )
         .await
         .map(|(session, mut channels)| {
@@ -1762,21 +1773,6 @@ pub(crate) fn build_claude_btw_args(
     args
 }
 
-fn format_claude_btw_tool_activity(name: &str, input: Option<&Value>) -> String {
-    let target = input.and_then(|v| {
-        v.get("file_path")
-            .or_else(|| v.get("path"))
-            .or_else(|| v.get("pattern"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
-    match target {
-        Some(t) => format!("{name} {t}"),
-        None => name.to_string(),
-    }
-}
-
 async fn run_claude_btw_once(
     exe: &Path,
     req: &crate::btw::BtwDriverRequest,
@@ -1813,8 +1809,11 @@ async fn run_claude_btw_once(
         }
     });
     let mut emitted_output = false;
-    let mut saw_stream_deltas = false;
-    let mut accumulated = String::new();
+    let mut normalizer = ClaudeNormalizerState {
+        active_human_turn_uuid: Some(req.btw_id.clone()),
+        ..Default::default()
+    };
+    let fence = req.display_fence(None);
     let mut started_emitted = false;
     let mut run_result: Result<(), DriverError> = Ok(());
 
@@ -1868,6 +1867,9 @@ async fn run_claude_btw_once(
             };
             match frame.get("type").and_then(Value::as_str).unwrap_or("") {
                 "system" if frame.get("subtype").and_then(Value::as_str) == Some("init") => {
+                    if let Some(id) = frame["session_id"].as_str().filter(|id| !id.is_empty()) {
+                        normalizer.observed_session_id = Some(id.to_owned());
+                    }
                     if !started_emitted {
                         started_emitted = true;
                         let _ = events
@@ -1877,8 +1879,8 @@ async fn run_claude_btw_once(
                             .await;
                     }
                 }
-                "stream_event" => {
-                    if !started_emitted {
+                "stream_event" | "assistant" | "user" => {
+                    if !started_emitted && frame["type"] != "user" {
                         started_emitted = true;
                         let _ = events
                             .send(BtwDriverEvent::Started {
@@ -1886,92 +1888,23 @@ async fn run_claude_btw_once(
                             })
                             .await;
                     }
-                    let Some(ev) = frame.get("event") else {
-                        continue;
-                    };
-                    match ev.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "content_block_delta" => {
-                            if ev.pointer("/delta/type").and_then(Value::as_str)
-                                == Some("text_delta")
-                            {
-                                if let Some(text) =
-                                    ev.pointer("/delta/text").and_then(Value::as_str)
-                                {
-                                    if !text.is_empty() {
-                                        saw_stream_deltas = true;
-                                        emitted_output = true;
-                                        accumulated.push_str(text);
-                                        let _ = events
-                                            .send(BtwDriverEvent::Delta {
-                                                text: text.to_string(),
-                                            })
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
-                        "content_block_start" => {
-                            if ev.pointer("/content_block/type").and_then(Value::as_str)
-                                == Some("tool_use")
-                            {
-                                if let Some(name) =
-                                    ev.pointer("/content_block/name").and_then(Value::as_str)
-                                {
-                                    emitted_output = true;
-                                    let _ = events
-                                        .send(BtwDriverEvent::ToolActivity {
-                                            label: format_claude_btw_tool_activity(
-                                                name,
-                                                ev.pointer("/content_block/input"),
-                                            ),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                "assistant" => {
-                    if !started_emitted {
-                        started_emitted = true;
-                        let _ = events
-                            .send(BtwDriverEvent::Started {
-                                forked_from_session: fork_source,
-                            })
-                            .await;
-                    }
-                    if let Some(blocks) = frame.pointer("/message/content").and_then(Value::as_array)
+                    if frame
+                        .get("parent_tool_use_id")
+                        .is_some_and(|id| !id.is_null())
                     {
-                        for block in blocks {
-                            match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                                "text" if !saw_stream_deltas => {
-                                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                        if !text.is_empty() {
-                                            emitted_output = true;
-                                            accumulated.push_str(text);
-                                            let _ = events
-                                                .send(BtwDriverEvent::Delta {
-                                                    text: text.to_string(),
-                                                })
-                                                .await;
-                                        }
-                                    }
+                        continue;
+                    }
+                    if let Ok(wire_frame) =
+                        serde_json::from_value::<ClaudeInboundFrame>(frame)
+                    {
+                        if let Ok(normalized) =
+                            normalize_claude_frame(&fence, &mut normalizer, wire_frame)
+                        {
+                            for (_, item) in normalized {
+                                if let Some(chat) = BtwDriverEvent::from_display(item) {
+                                    emitted_output = true;
+                                    let _ = events.send(chat).await;
                                 }
-                                "tool_use" => {
-                                    if let Some(name) = block.get("name").and_then(Value::as_str) {
-                                        emitted_output = true;
-                                        let _ = events
-                                            .send(BtwDriverEvent::ToolActivity {
-                                                label: format_claude_btw_tool_activity(
-                                                    name,
-                                                    block.get("input"),
-                                                ),
-                                            })
-                                            .await;
-                                    }
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -2010,17 +1943,24 @@ async fn run_claude_btw_once(
                             })
                             .await;
                     }
-                    let final_text = if !accumulated.is_empty() {
-                        Some(accumulated.clone())
-                    } else {
-                        frame
-                            .get("result")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    };
-                    let _ = events
-                        .send(BtwDriverEvent::Completed { final_text })
-                        .await;
+                    if let Ok(wire_frame) =
+                        serde_json::from_value::<ClaudeInboundFrame>(frame)
+                    {
+                        if let Ok(normalized) =
+                            normalize_claude_frame(&fence, &mut normalizer, wire_frame)
+                        {
+                            for (_, item) in normalized {
+                                if matches!(item.thread_scope, ThreadScope::Lead)
+                                    && matches!(&item.event, DriverEvent::AssistantSnapshot { .. })
+                                {
+                                    let _ = events
+                                        .send(BtwDriverEvent::Chat(Box::new(item.event)))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    let _ = events.send(BtwDriverEvent::Completed).await;
                     break;
                 }
                 _ => {}
@@ -2114,6 +2054,26 @@ impl ClaudeSession {
 
 #[async_trait]
 impl DriverSession for ClaudeSession {
+    async fn predict_next_prompt(
+        &self,
+        req: crate::prediction::PredictionRequest,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        if *cancel.borrow() {
+            return None;
+        }
+        let mut slot = self
+            .normalizer
+            .lock()
+            .await
+            .suggestion_for(&req.session_id, &req.turn_id)?;
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => None,
+            value = slot.wait_for(Option::is_some) => value.ok().and_then(|value| (*value).clone()),
+        }
+    }
+
     fn prompt_steer_options(&self) -> acr_core::runtime::PromptSteerOptions {
         acr_core::runtime::PromptSteerOptions {
             supported: true,
@@ -2366,6 +2326,7 @@ impl DriverSession for ClaudeSession {
                         .insert(msg_uuid.clone(), client_request_id.clone());
                     norm.acknowledged_human_uuids.insert(msg_uuid.clone());
                     norm.pending_unreplayed_steer_uuids.clear();
+                    norm.prompt_suggestion = None;
                     norm.active_human_turn_uuid = Some(msg_uuid.clone());
                     norm.human_turn_started_on_wire = false;
                     norm.register_canonical_attachment_read_paths(
@@ -3197,22 +3158,56 @@ mod project_settings_tests {
     #[test]
     fn claude_ack_preserves_idless_controls_after_the_first_live_event() {
         let (display, _rx) = DriverDeltaSender::channel(1);
-        let mut ack = ClaudePendingAck { turn_id: "t".into(), buffer: Default::default() };
-        let event = |origin, event| (true, FencedDriverEvent {
-            fence: SessionFence { seat_id: "s".into(), connection_id: "c".into(),
-                daemon_epoch: 1, conn_gen: 1, harness_session_id: None },
-            thread_scope: ThreadScope::Lead, origin, emitted_at: Utc::now(), event,
-        });
-        let previous = event(EventOrigin::AutonomousWake, DriverEvent::TurnStarted { turn_id: "w".into() });
+        let mut ack = ClaudePendingAck {
+            turn_id: "t".into(),
+            buffer: Default::default(),
+        };
+        let event = |origin, event| {
+            (
+                true,
+                FencedDriverEvent {
+                    fence: SessionFence {
+                        seat_id: "s".into(),
+                        connection_id: "c".into(),
+                        daemon_epoch: 1,
+                        conn_gen: 1,
+                        harness_session_id: None,
+                    },
+                    thread_scope: ThreadScope::Lead,
+                    origin,
+                    emitted_at: Utc::now(),
+                    event,
+                },
+            )
+        };
+        let previous = event(
+            EventOrigin::AutonomousWake,
+            DriverEvent::TurnStarted {
+                turn_id: "w".into(),
+            },
+        );
         assert_eq!(ack.prepare(vec![previous], &display).unwrap().len(), 1);
-        let live = event(EventOrigin::LiveTurn, DriverEvent::TurnStarted { turn_id: "t".into() });
+        let live = event(
+            EventOrigin::LiveTurn,
+            DriverEvent::TurnStarted {
+                turn_id: "t".into(),
+            },
+        );
         assert!(ack.prepare(vec![live], &display).unwrap().is_empty());
-        let revoked = event(EventOrigin::AutonomousWake, DriverEvent::ApprovalResolvedExternally {
-            native_request_id: acr_core::ids::NativeRequestId::Str { value: "request".into() },
-        });
+        let revoked = event(
+            EventOrigin::AutonomousWake,
+            DriverEvent::ApprovalResolvedExternally {
+                native_request_id: acr_core::ids::NativeRequestId::Str {
+                    value: "request".into(),
+                },
+            },
+        );
         assert!(ack.prepare(vec![revoked], &display).unwrap().is_empty());
         assert_eq!(ack.buffer.control.len(), 2);
-        assert!(matches!(ack.buffer.control[1].event, DriverEvent::ApprovalResolvedExternally { .. }));
+        assert!(matches!(
+            ack.buffer.control[1].event,
+            DriverEvent::ApprovalResolvedExternally { .. }
+        ));
     }
 
     pub(super) fn request() -> DriverLaunchRequest {
@@ -3465,6 +3460,7 @@ mod project_settings_tests {
                     stdout,
                     None,
                     true,
+                    false,
                 ),
             )
             .await

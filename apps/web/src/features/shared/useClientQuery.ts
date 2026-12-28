@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useViewResource } from "../../ui/lib/RetainedView";
 import type { DaemonClient } from "../../services";
 import { toDaemonClientError } from "../../services";
 import { useGuildStore } from "../../stores";
@@ -21,7 +22,7 @@ export interface ClientQuery<T> {
   refreshes: number;
 }
 
-export function useClientQuery<T>(key: string, enabled: boolean, run: (client: DaemonClient) => Promise<T>): ClientQuery<T> {
+export function useClientQuery<T>(key: string, enabled: boolean, run: (client: DaemonClient) => Promise<T>, options?: { retainOnHide: boolean }): ClientQuery<T> {
   const sessionGen = useGuildStore((state) => state.sessionGen);
   const contentGen = useGuildStore((state) => state.contentGen);
   const epoch = useGuildStore((state) => state.confirmedEpoch);
@@ -39,7 +40,7 @@ export function useClientQuery<T>(key: string, enabled: boolean, run: (client: D
   // Disconnected with something to show: the request would only be refused, and the next epoch asks again.
   const waiting = held && epoch === null;
 
-  useEffect(() => {
+  useViewResource(() => {
     if (!enabled || waiting) return undefined;
     let cancelled = false;
     const manual = asked.scope === scope && asked.id !== answeredRef.current;
@@ -64,7 +65,7 @@ export function useClientQuery<T>(key: string, enabled: boolean, run: (client: D
     return () => {
       cancelled = true;
     };
-  }, [scope, content, enabled, waiting, tick, asked]);
+  }, [scope, content, enabled, waiting, tick, asked], options?.retainOnHide ?? false);
 
   const current = state.scope === scope;
   const reload = useCallback(() => setTick((value) => value + 1), []);

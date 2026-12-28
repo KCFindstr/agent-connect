@@ -245,6 +245,11 @@ async fn live_steer_is_fenced_coalesced_and_falls_back_only_on_explicit_rejectio
     ] {
         message(&store, Some(A), &[B], post, kind, post, 0).await;
     }
+    use crate::sqlite::chat::{ChatContent, ChatUserDelivery};
+    let latest_before: i64 = sqlx::query_scalar("SELECT MAX(seq) FROM chat_entries")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
     let mut stale = fence.clone();
     stale.conn_gen += 1;
     assert!(store
@@ -258,6 +263,24 @@ async fn live_steer_is_fenced_coalesced_and_falls_back_only_on_explicit_rejectio
         .unwrap();
     assert_eq!(items.len(), 2);
     assert!(items.iter().all(|item| item.state == InboxState::Steered));
+    let first_id = format!("xchg:{}:from", items[0].id);
+    let second_id = format!("xchg:{}:from", items[1].id);
+    let received = store.chat_user_entry(&first_id).await.unwrap().unwrap();
+    assert!(received.seq > latest_before);
+    assert_eq!(received.created_at, clock(5000, 5).now);
+    let sent = store
+        .chat_user_entry(&format!("xchg:{}:to", items[0].id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sent.seq <= latest_before);
+    assert_eq!(sent.created_at, clock(0, 0).now);
+    let delivery = |entry: crate::sqlite::chat::ChatEntry| match entry.content {
+        ChatContent::AgentExchange { delivery, .. } => delivery.unwrap(),
+        _ => panic!("expected an exchange card"),
+    };
+    assert_eq!(delivery(sent), ChatUserDelivery::Delivered);
+    assert_eq!(delivery(received), ChatUserDelivery::Delivered);
     message(
         &store,
         Some(A),
@@ -281,6 +304,15 @@ async fn live_steer_is_fenced_coalesced_and_falls_back_only_on_explicit_rejectio
         .settle_peer_delivery(&items[1..], true, "steer_not_accepted")
         .await
         .unwrap();
+    for (id, expected) in [
+        (&first_id, ChatUserDelivery::Failed),
+        (&second_id, ChatUserDelivery::Queued),
+    ] {
+        assert_eq!(
+            delivery(store.chat_user_entry(id).await.unwrap().unwrap()),
+            expected
+        );
+    }
     sqlx::query("UPDATE operations SET state = 'completed' WHERE op_id = ?")
         .bind(op)
         .execute(store.pool())
@@ -964,7 +996,13 @@ async fn a_stop_without_a_turn_is_kept_only_for_that_dispatching_prompt() {
         let store = &store;
         async move {
             store
-                .request_dispatching_stop(&Principal::Desktop, seat, &op, "early")
+                .request_dispatching_stop(
+                    &Principal::Desktop,
+                    seat,
+                    &op,
+                    &crate::runtime::ThreadScope::Lead,
+                    "early",
+                )
                 .await
                 .unwrap()
         }
@@ -1449,7 +1487,12 @@ async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
             mode,
             text,
             post_id,
+            delivery,
         } => {
+            assert_eq!(
+                *delivery,
+                Some(crate::sqlite::chat::ChatUserDelivery::Queued)
+            );
             assert_eq!(post_id.as_deref(), Some("post-peer-persist-1"));
             assert_eq!(direction, "to");
             assert_eq!(from_seat_id, A);
@@ -1488,7 +1531,12 @@ async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
             mode,
             text,
             post_id,
+            delivery,
         } => {
+            assert_eq!(
+                *delivery,
+                Some(crate::sqlite::chat::ChatUserDelivery::Queued)
+            );
             assert_eq!(post_id.as_deref(), Some("post-peer-persist-1"));
             assert_eq!(direction, "from");
             assert_eq!(from_seat_id, A);
@@ -1542,14 +1590,27 @@ async fn cards_stored_without_a_post_id_get_it_from_their_inbox_message() {
 }
 
 #[tokio::test]
-async fn mentions_right_after_chinese_or_japanese_text_reach_the_seat() {
+async fn mentions_in_running_text_reach_the_seat() {
     let store = store().await;
     let mut tx = store.pool().begin().await.unwrap();
     for (text, expected) in [
-        ("请问@seat-gpt-lead 看一下", vec![B]),
+        // The web app's `mentions.test.ts` has the same cases.
+        ("请问@seat-gpt-lead，看看", vec![B]),
         ("これを@seat-gpt-lead、見て", vec![B]),
-        ("mail@seat-gpt-lead please", vec![]),
+        ("（@seat-gpt-lead）", vec![B]),
+        ("(@seat-gpt-lead)", vec![B]),
+        ("**@seat-gpt-lead** please", vec![B]),
+        ("Ask @seat-gpt-lead.", vec![B]),
+        ("https://example.com/a，@seat-gpt-lead 看看", vec![B]),
+        ("[a](https://example.com/a)@seat-gpt-lead", vec![B]),
+        ("info@seat-gpt-lead", vec![]),
         ("snake_@seat-gpt-lead", vec![]),
+        ("example.com/@seat-gpt-lead", vec![]),
+        ("https://example.com/@seat-gpt-lead", vec![]),
+        ("https://example.com/你好@seat-gpt-lead", vec![]),
+        ("https://example.com/?to=a,@seat-gpt-lead", vec![]),
+        ("@seat-gpt-lead/cli", vec![]),
+        ("@seat-gpt-lead.dev", vec![]),
     ] {
         let targets = super::mention_targets(&mut tx, POD, text).await.unwrap();
         assert_eq!(targets, expected, "{text}");

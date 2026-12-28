@@ -5,7 +5,7 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
 import { GuildBadge, cx } from "../../../ui";
-import { isHtmlArtifactMeta } from "../../shared/artifactPreview";
+import { isHtmlArtifactMeta } from "../../shared/artifactMetadata";
 
 const MARKDOWN_EXT = /\.(md|markdown|mdx)$/i;
 

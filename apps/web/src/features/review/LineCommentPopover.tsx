@@ -10,6 +10,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { isImeComposing, useRegisterFocusScope } from "../../hooks";
+import { useViewAction } from "../../hooks/useViewAction";
 import { useI18n } from "../../i18n";
 import { GuildButton, cx } from "../../ui";
 import type { TextSelectionComment } from "./useTextSelectionComment";
@@ -163,7 +164,7 @@ export function LineCommentPopover({
   }, [anchor, width, view, selectedText]);
 
   const positioned = place !== null;
-  useEffect(() => {
+  useViewAction(() => {
     if (!positioned) return;
     const textarea = textareaRef.current;
     textarea?.focus({ preventScroll: true });
@@ -174,6 +175,8 @@ export function LineCommentPopover({
     // Capture phase: dismiss before anything else can react to the same press or key.
     const onPointerDown = (event: PointerEvent): void => {
       if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
+      // Tab switches hide the draft with its viewer. Do not dismiss it before the switch.
+      if (event.target instanceof Element && event.target.closest("[data-workbench-group] [role=tablist]")) return;
       closeRef.current();
     };
     const onKey = (event: globalThis.KeyboardEvent): void => {

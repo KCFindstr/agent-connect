@@ -75,6 +75,8 @@ import {
   isOptHarnessSignInCommand,
   isOptSeatRuntimeSnapshot,
   isPlainString,
+  isPromptPredictionCapabilityList,
+  isPromptPredictionReply,
   isProjectAction,
   isProjectFiles,
   isProjectPod,
@@ -1236,6 +1238,13 @@ export function createCompanionClient(): DaemonClient {
           body: {},
         },
         isBtwCancelResult,
+      ),
+    listPromptPredictionCapabilities: () => send("GET /api/v1/prompt-predictions", {}, isPromptPredictionCapabilityList),
+    predictNextPrompt: (seatId, turnId) =>
+      send(
+        "POST /api/v1/seats/:seatId/prompt-prediction",
+        { params: { seatId }, body: { turnId, expectedDaemonEpoch: lastSnapshotEpoch ?? undefined } },
+        isPromptPredictionReply,
       ),
     setPodCollaborationMode: (projectId, collaborationMode) => updateProject({ projectId, collaborationMode }).then(() => undefined),
     updateProject,

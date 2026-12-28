@@ -163,8 +163,11 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const ws = git && ignoreWhitespace;
   const baseKey = target ? `diff\u0001${target.projectId}\u0001${target.seatId ?? ""}\u0001${diffSourceKey(target.source)}\u0001${target.relPath}` : "";
   const syncKey = `${baseKey}${ws ? "\u0001w" : ""}\u0001${refreshNonce}`;
+  // Only commit objects are immutable. Turn changes may have arrived while hidden.
+  const retainOnHide = target?.source.kind === "commit";
   const query = useClientQuery(syncKey, target !== null, (client) =>
     target ? loadDiffTarget(client, target, { ignoreWhitespace: ws }) : Promise.reject(new Error("missing diff target")),
+    { retainOnHide },
   );
   const { reload } = query;
 
@@ -182,6 +185,7 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
     `diff-contents\u0001${syncKey}\u0001${oldPath ?? ""}`,
     canLoadContents,
     (client) => (target ? loadDiffContents(client, target, oldPath) : null) ?? Promise.reject(new Error("no contents for this diff")),
+    { retainOnHide },
   );
   const contents = useMemo(
     () => (canLoadContents && contentsQuery.error === null ? usableContents(contentsQuery.data) : null),

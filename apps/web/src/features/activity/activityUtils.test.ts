@@ -20,6 +20,7 @@ import {
 import { useActivityStore } from "../../stores/activityStore";
 import { getClient, installClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
+import { usePromptPredictionStore } from "../../stores/promptPredictionStore";
 import { useUiStore } from "../../stores/uiStore";
 import { buildPaletteCatalog } from "../palette/paletteItems";
 import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
@@ -611,6 +612,15 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     useGuildStore.getState().applyClientEvent({ kind: "activity_logged", entry: e1, daemonEpoch: 7 });
     assert(useActivityStore.getState().unreadCount === 1, "live push increments unreadCount to 1");
 
+    // Suggested prompts belong to one daemon run, as Activity does.
+    const suggest = (): void =>
+      usePromptPredictionStore.setState({ capabilities: [], bySeat: { seat: { turnId: "t-1", text: "Run the tests", dismissed: false } } });
+    const suggestionsCleared = (): boolean => {
+      const { bySeat, capabilities } = usePromptPredictionStore.getState();
+      return Object.keys(bySeat).length === 0 && capabilities === null;
+    };
+    suggest();
+
     // Transient disconnect -> server adds e2 during gap -> reconnect at SAME epoch 7.
     serverEntries = [e2, e1, e0];
     const shown = { session: useGuildStore.getState().sessionGen, content: useGuildStore.getState().contentGen };
@@ -632,6 +642,7 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       useActivityStore.getState().unreadCount === 2,
       `same-epoch reconnect preserves unread=1 and adds missed gap entry -> unreadCount=2 (got ${useActivityStore.getState().unreadCount})`,
     );
+    assert(usePromptPredictionStore.getState().bySeat.seat?.text === "Run the tests", "a same-epoch reconnect keeps suggested prompts");
 
     // Transient disconnect followed by EPOCH ROLLOVER (7 -> 8) MUST completely clear epoch 7 Activity & unread!
     activeSnapEpoch = 8;
@@ -644,11 +655,17 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
         useActivityStore.getState().unreadCount === 0,
       "confirmed epoch rollover 7 -> 8 clears prior epoch entries and resets unreadCount to 0",
     );
+    assert(suggestionsCleared(), "a restarted daemon drops suggested prompts after a disconnect");
+    suggest();
+    activeSnapEpoch = 9;
+    useGuildStore.getState().applyClientEvent({ kind: "snapshot", snapshot: makeSnap(9), reconcileActivity: true });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert(suggestionsCleared(), "a new epoch without a disconnect drops them too");
     const restarted = useGuildStore.getState().contentGen;
     assert(restarted > shown.content, "a restarted daemon drops loaded content");
 
     // Credential change MUST clear Activity immediately.
-    useGuildStore.getState().applyClientEvent({ kind: "activity_logged", entry: e1, daemonEpoch: 8 });
+    useGuildStore.getState().applyClientEvent({ kind: "activity_logged", entry: e1, daemonEpoch: 9 });
     assert(useActivityStore.getState().unreadCount === 1, "unreadCount incremented before credential change");
     useGuildStore.getState().applyClientEvent({ kind: "scope_reset", credentialChanged: true });
     assert(

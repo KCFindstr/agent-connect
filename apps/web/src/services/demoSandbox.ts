@@ -34,6 +34,7 @@ import type {
   SeatId,
   SeatInstance,
   SeatRuntimeSnapshot,
+  ThreadScope,
   UpdateCheckResult,
   UpdateProjectRequest,
   WhiteboardArtifact,
@@ -49,6 +50,8 @@ import { projectCoordinator } from "../stores/selectors";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { pushToast } from "../ui";
 import { humanMessage, systemMessage } from "./chatFactory";
+import { DemoBtw } from "./demo/btw";
+import { DEMO_PREDICTION_MS, demoPredictionCapabilities } from "./demo/predictions";
 import { queryDemoActivity, recordDemoActivity, type RecordDemoActivityInput } from "./demo/activity";
 import {
   createDemoTask,
@@ -76,7 +79,7 @@ import {
   settleDemoFurniture,
   undoDemoTreat,
 } from "./demo/coins";
-import { DEMO_EPOCH, POD_CORE, SEAT_GEMINI, SEAT_GPT, nowIso, pseudoSha256 } from "./demo/constants";
+import { DEMO_EPOCH, POD_CORE, SEAT_ARCHIVIST, SEAT_GEMINI, SEAT_GPT, nowIso, pseudoSha256 } from "./demo/constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
 import { demoChatHistoryAround, searchDemoHistory } from "./demo/search";
 import { createDemoAttachments, demoAttachmentSupport } from "./demo/attachments";
@@ -653,8 +656,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
   let coinTimer: ReturnType<typeof setInterval> | null = null;
   let ambientTick = 0;
   let settingsChangedAgain = false;
-  let demoBtwSeq = 0;
-  const activeDemoBtws = new Map<string, { seatId: SeatId; cancel: () => void }>();
+  const btw = new DemoBtw(emitter, () => world.snapshot.daemonEpoch);
 
   // Blocked agents get no bubble, as in the app: the seal over them and the "Blocked" state say it.
   const emitSeedHints = (locale: Locale): void => {
@@ -1523,9 +1525,10 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     deleteSeatPreset: (presetId) => respond(() => management.deletePreset(presetId)),
     interruptTurn: ({ seatId, expectedOperationId, expectedTurnId, threadScope }) =>
       respond(() => {
-        if (threadScope?.kind === "child") return { interrupted: false };
         requireSeat(ctx, seatId);
         const running = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.activeOperation ?? null;
+        const childOf = (scope: ThreadScope | undefined): string | null => (scope?.kind === "child" ? scope.childId : null);
+        if (running && childOf(threadScope) !== childOf(running.targetThread)) return { interrupted: false };
         if ((expectedOperationId && running?.opId !== expectedOperationId) || (expectedTurnId && running?.harnessTurnId !== expectedTurnId)) throw new DaemonClientError("CONFLICT", "The turn is no longer running");
         if (!running) return { interrupted: false };
         setStopped(seatId, true);
@@ -1565,107 +1568,16 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         if (seat.harness !== "codex" && seat.harness !== "claude_code" && seat.harness !== "acp") {
           throw new DaemonClientError("INVALID_INPUT", "Ephemeral /btw side questions are not supported for this harness");
         }
-        // Cancel any prior in-flight demo /btw on this seat.
-        for (const [existingId, active] of activeDemoBtws) {
-          if (active.seatId === seatId) {
-            active.cancel();
-            activeDemoBtws.delete(existingId);
-          }
-        }
-        const btwId = `btw-demo-${++demoBtwSeq}`;
-        const daemonEpoch = world.snapshot.daemonEpoch;
-        const forkedFromSession = true;
-        const timers: ReturnType<typeof setTimeout>[] = [];
-        let settled = false;
-        const clearAll = () => {
-          for (const t of timers) clearTimeout(t);
-          timers.length = 0;
-        };
-        const cancel = () => {
-          if (settled) return;
-          settled = true;
-          clearAll();
-          emitter.emit({
-            kind: "btw_updated",
-            daemonEpoch,
-            btwId,
-            seatId,
-            phase: "cancelled",
-            forkedFromSession,
-          });
-        };
-        activeDemoBtws.set(btwId, { seatId, cancel });
-        emitter.emit({
-          kind: "btw_updated",
-          daemonEpoch,
-          btwId,
-          seatId,
-          phase: "starting",
-          forkedFromSession,
-        });
-        const chunks = [
-          "Checked `src/config.ts` in a read-only fork: ",
-          `regarding **${trimmed.slice(0, 80)}**:\n\n`,
-          "- Default retry attempts are set to `3` with a `1500ms` timeout.\n",
-          "- No files or active turns were modified.",
-        ];
-        const fullText = chunks.join("");
-        timers.push(
-          setTimeout(() => {
-            if (settled) return;
-            emitter.emit({
-              kind: "btw_updated",
-              daemonEpoch,
-              btwId,
-              seatId,
-              phase: "streaming",
-              toolActivity: "Read src/config.ts",
-              forkedFromSession,
-            });
-          }, 90),
-        );
-        chunks.forEach((deltaText, idx) => {
-          timers.push(
-            setTimeout(() => {
-              if (settled) return;
-              emitter.emit({
-                kind: "btw_updated",
-                daemonEpoch,
-                btwId,
-                seatId,
-                phase: "streaming",
-                deltaText,
-                forkedFromSession,
-              });
-            }, 180 + idx * 90),
-          );
-        });
-        timers.push(
-          setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            activeDemoBtws.delete(btwId);
-            emitter.emit({
-              kind: "btw_updated",
-              daemonEpoch,
-              btwId,
-              seatId,
-              phase: "completed",
-              finalText: fullText,
-              forkedFromSession,
-            });
-          }, 180 + chunks.length * 90 + 60),
-        );
-        return { btwId, seatId, forkedFromSession };
+        return btw.start(seat, trimmed);
       }),
-    cancelBtwQuestion: (btwId) =>
-      respond(() => {
-        const active = activeDemoBtws.get(btwId);
-        if (!active) return { cancelled: false };
-        activeDemoBtws.delete(btwId);
-        active.cancel();
-        return { cancelled: true };
-      }),
+    cancelBtwQuestion: (btwId) => respond(() => ({ cancelled: btw.cancel(btwId) })),
+    listPromptPredictionCapabilities: () => respond(() => demoPredictionCapabilities(world.settings)),
+    predictNextPrompt: async (seatId) => {
+      const { harness } = requireSeat(ctx, seatId);
+      await new Promise((resolve) => setTimeout(resolve, DEMO_PREDICTION_MS));
+      const enabled = demoPredictionCapabilities(world.settings).some((item) => item.harness === harness && item.enabled);
+      return enabled ? translateCurrent(seatId === SEAT_ARCHIVIST ? "demo.prediction.archivist" : "demo.prediction.next") : null;
+    },
     setPodCollaborationMode: (projectId, collaborationMode) => respond(() => void applyProjectUpdate({ projectId, collaborationMode })),
     updateProject: (request) => respond(() => applyProjectUpdate(request)),
     acceptProjectSettingsChange: ({ projectId, expectedHash }) => respond(() => {
@@ -2310,8 +2222,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     },
     resume: () => undefined,
     dispose: () => {
-      for (const active of activeDemoBtws.values()) active.cancel();
-      activeDemoBtws.clear();
+      btw.dispose();
       unsubscribeLocale();
       if (ambientTimer !== null) clearInterval(ambientTimer);
       ambientTimer = null;

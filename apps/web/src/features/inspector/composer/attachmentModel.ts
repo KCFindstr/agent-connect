@@ -72,14 +72,21 @@ export function withMentions(text: string, from: number, to: number, paths: read
   return { value: `${text.slice(0, start)}${insert}${text.slice(end)}`, caret: start + insert.length };
 }
 
+/** True when the text at `at` names this whole file. */
+export function namesFileAt(text: string, at: number, path: string): boolean {
+  const token = mentionText(path);
+  return (
+    text.startsWith(token, at) &&
+    /\s|[([{"'，。（]/u.test(text[at - 1] ?? " ") &&
+    /[\s.,;:!?)\]}"'，。；：！？）]/u.test(text[at + token.length] ?? " ")
+  );
+}
+
 /** Files picked from the list that the draft still names. */
 export function keptMentions(text: string, paths: readonly string[]): string[] {
   return [...new Set(paths)].filter((path) => {
-    const token = mentionText(path);
-    for (let at = text.indexOf(token); at !== -1; at = text.indexOf(token, at + 1)) {
-      const before = at === 0 ? " " : text[at - 1];
-      const after = text[at + token.length] ?? " ";
-      if (before !== undefined && /\s|[([{"'，。（]/u.test(before) && /[\s.,;:!?)\]}"'，。；：！？）]/u.test(after)) return true;
+    for (let at = text.indexOf("@"); at !== -1; at = text.indexOf("@", at + 1)) {
+      if (namesFileAt(text, at, path)) return true;
     }
     return false;
   });

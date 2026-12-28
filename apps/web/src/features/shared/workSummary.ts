@@ -7,8 +7,10 @@ import type { CampusSnapshot, SeatId, SeatRuntimeSnapshot } from "@acr/shared-ty
 import type { SeatActivityHint } from "../../campus/types";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { ChatActivityEntry, ChatAgentExchangeEntry, ChatEntry, ChatThinkingEntry, ChatToolCallEntry, ChatThreads } from "../../services";
-import { isNonActiveUserEntry } from "../../services/chatHistory";
+import { isInactiveTimelineEntry, isNonActiveUserEntry } from "../../services/chatHistory";
 import { podThreadKey, seatThreadKey } from "../../services/threadKeys";
+import type { Conversation } from "./conversations";
+import { approvalWaitsIn, operationRunsIn } from "./conversations";
 
 export type WorkCategory = "read" | "search" | "edit" | "command" | "web" | "agent" | "plan" | "tool";
 export type WorkCounts = Partial<Record<WorkCategory, number>>;
@@ -426,7 +428,7 @@ export type LiveStatus =
   | { kind: "writing"; since: string };
 
 function isActiveTimelineEntry(entry: ChatEntry, suppressedIds: ReadonlySet<string>): boolean {
-  return entry.kind !== "status" && !isNonActiveUserEntry(entry) && !suppressedIds.has(entry.id);
+  return entry.kind !== "status" && !isInactiveTimelineEntry(entry) && !suppressedIds.has(entry.id);
 }
 
 /**
@@ -577,29 +579,6 @@ export function withLiveStatusHints(
   return merged ?? hints;
 }
 
-export type PendingTurnTarget =
-  | { kind: "seat" }
-  | { kind: "child"; childId: string }
-  | { kind: "pod"; projectId: string };
-
-function operationMatchesTarget(
-  op: NonNullable<SeatRuntimeSnapshot["activeOperation"]>,
-  target: PendingTurnTarget | undefined,
-): boolean {
-  if (!target) return true;
-  const thread = op.targetThread;
-  if (target.kind === "child") {
-    return thread?.kind === "child" && thread.childId === target.childId;
-  }
-  if (target.kind === "pod") {
-    return op.kind === "project_talk";
-  }
-  if (op.kind === "project_talk" || op.kind === "subagent_direct_turn" || op.kind === "subagent_relay_steer") {
-    return false;
-  }
-  return thread === undefined || thread.kind === "lead";
-}
-
 function hasInlineLiveIndicator(
   all: readonly ChatEntry[],
   lastActiveIndex: number,
@@ -628,17 +607,18 @@ function hasInlineLiveIndicator(
  * indicator (the initial wait after delivery, a streaming assistant reply that may pause to
  * think or invoke suppressed tools like `world_message_agent`, or a standalone settled tool call).
  * Returns `null` when an inline thinking/activity/tool/work-group row is already animating, when
- * only a queued prompt exists with no active turn, or when an inline approval card is waiting.
+ * only a queued prompt exists with no active turn, or when this conversation waits for an approval.
  */
 export function pendingTurnSince(
   all: readonly ChatEntry[],
   runtime: (Pick<SeatRuntimeSnapshot, "activeOperation" | "derivedAnimation" | "pendingApprovals" | "updatedAt" | "userPaused"> & {
     subagents?: SeatRuntimeSnapshot["subagents"];
   }) | null,
-  target?: PendingTurnTarget,
+  conversation: Conversation = { kind: "seat" },
   pendingSubmittedAt?: string | null,
 ): string | null {
-  if (runtime && runtime.pendingApprovals.length > 0) return null;
+  const op = runtime?.activeOperation ?? null;
+  if (runtime?.pendingApprovals.some((approval) => approvalWaitsIn(approval, op, conversation))) return null;
   const suppressedIds = suppressedPeerMessageToolIds(all);
   let lastRaw: ChatEntry | undefined;
   let lastActive: ChatEntry | undefined;
@@ -647,7 +627,7 @@ export function pendingTurnSince(
     const candidate = all[i];
     if (!candidate || candidate.kind === "status" || suppressedIds.has(candidate.id)) continue;
     if (lastRaw === undefined) lastRaw = candidate;
-    if (!isNonActiveUserEntry(candidate)) {
+    if (!isInactiveTimelineEntry(candidate)) {
       lastActive = candidate;
       lastActiveIndex = i;
       break;
@@ -656,7 +636,6 @@ export function pendingTurnSince(
   if (lastActive && hasInlineLiveIndicator(all, lastActiveIndex, lastActive, suppressedIds)) {
     return null;
   }
-  const op = runtime?.activeOperation ?? null;
   const opActive = op !== null && (op.state === "dispatching" || op.state === "accepted");
   if (lastRaw?.kind === "message" && lastRaw.author === "human") {
     if (lastRaw.delivery === "sending") {
@@ -672,25 +651,25 @@ export function pendingTurnSince(
       // A trailing queued/canceled/failed/unknown follow-up must not hide the working dots of an
       // already-delivered turn waiting for its first chunk, while a standalone queued prompt with
       // no active prior context still stays quiet.
-      if (lastActive !== undefined && op && opActive && operationMatchesTarget(op, target)) {
+      if (lastActive !== undefined && op && opActive && operationRunsIn(op, conversation)) {
         return op.createdAt;
       }
       return null;
     }
   }
-  if (op && opActive && operationMatchesTarget(op, target)) {
+  if (op && opActive && operationRunsIn(op, conversation)) {
     return op.createdAt;
   }
-  if ((!target || target.kind === "seat") && !op && runtime?.derivedAnimation === "running_turn") {
+  if (conversation.kind === "seat" && !op && runtime?.derivedAnimation === "running_turn") {
     return runtime.updatedAt;
   }
   // Background subagent threads run independently of `activeOperation`; honor their live state.
   if (
-    target?.kind === "child" &&
+    conversation.kind === "child" &&
     lastActive &&
     lastActive.turnStatus === "streaming" &&
     !(lastActive.kind === "message" && lastActive.author === "human") &&
-    runtime?.subagents?.some((child) => child.childId === target.childId && child.lifecycleState === "running")
+    runtime?.subagents?.some((child) => child.childId === conversation.childId && child.lifecycleState === "running")
   ) {
     return lastActive.createdAt;
   }
@@ -744,7 +723,7 @@ export function timelineItems(all: readonly ChatEntry[], entryKey: (entry: ChatE
   // Trailing non-active human prompts (queued/canceled/failed/unconfirmed) never took over the
   // running turn and must not mark its active tail as finished.
   let activeEnd = entries.length;
-  while (activeEnd > 0 && isNonActiveUserEntry(entries[activeEnd - 1] as ChatEntry)) {
+  while (activeEnd > 0 && isInactiveTimelineEntry(entries[activeEnd - 1] as ChatEntry)) {
     activeEnd -= 1;
   }
   const items: TimelineItem[] = [];

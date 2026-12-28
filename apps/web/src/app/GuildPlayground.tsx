@@ -227,15 +227,13 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
         canvasRef={canvasRef}
         campusReady={campusReady}
       />
-      {zenMode ? null : (
-        <PanelErrorBoundary name="workbench">
-          <GuildWorkbench
-            onFocusSeat={handleFocusActivitySeat}
-            onFocusCampusSeat={handleFocusCampusSeat}
-            onFocusProject={handleFocusActivityProject}
-          />
-        </PanelErrorBoundary>
-      )}
+      <PanelErrorBoundary name="workbench">
+        <GuildWorkbench
+          onFocusSeat={handleFocusActivitySeat}
+          onFocusCampusSeat={handleFocusCampusSeat}
+          onFocusProject={handleFocusActivityProject}
+        />
+      </PanelErrorBoundary>
       <SeatContextMenu />
       <ProjectContextMenu />
     </main>

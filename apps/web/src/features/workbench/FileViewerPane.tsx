@@ -322,6 +322,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
           client.readWorkspaceFile(projectId, relPath, { ...(seatId ? { seatId } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }),
         )
       : Promise.reject(new Error("missing file target")),
+    { retainOnHide: true },
   );
   const file = query.data;
   const shownPath = relPath ?? tab.title;

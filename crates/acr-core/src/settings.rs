@@ -83,6 +83,9 @@ pub struct GuildSettings {
     /// Starting model per CLI for new agents; a project's own choice wins.
     #[serde(default)]
     pub default_models: crate::domain::ModelDefaults,
+    /// Missing keys follow the installed driver's default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub prompt_predictions: std::collections::BTreeMap<crate::domain::HarnessKind, bool>,
     /// Optional global name/title agents use to address the user across default personas.
     #[serde(default)]
     pub preferred_user_name: String,
@@ -114,6 +117,7 @@ impl Default for GuildSettings {
             activity_retention: DEFAULT_ACTIVITY_RETENTION,
             usage_retention_days: 0,
             default_models: Default::default(),
+            prompt_predictions: Default::default(),
             preferred_user_name: String::new(),
             stay_awake_minutes: Some(DEFAULT_STAY_AWAKE_MINUTES),
             revision: 0,

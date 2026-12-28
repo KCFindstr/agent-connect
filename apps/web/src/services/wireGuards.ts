@@ -11,7 +11,7 @@ import type {
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, SetQuotaResumeResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
-  ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy,
+  ProjectApprovalModeOutcome, PromptAttachment, PromptPredictionCapability, QueuedPrompt, RemoteApprovalPolicy,
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
   WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
 } from "@acr/shared-types";
@@ -353,6 +353,7 @@ export const isGuildSettings: Guard<GuildSettings> = (v): v is GuildSettings =>
   isRecord(v) && isStr(v.locale) && isBool(v.reduceMotion) && isBool(v.creativeUnlockAll) &&
   isStr(v.defaultApprovalMode) && isStr(v.defaultCollaborationMode) && isPos(v.activityRetention) &&
   isCount(v.usageRetentionDays) && isRemotePolicy(v.remoteApprovalPolicy) && isModelDefaults(v.defaultModels) &&
+  (v.promptPredictions === undefined || (isRecord(v.promptPredictions) && Object.values(v.promptPredictions).every(isBool))) &&
   (v.preferredUserName === undefined || isStr(v.preferredUserName)) &&
   (v.stayAwakeMinutes === undefined || v.stayAwakeMinutes === null || (isCount(v.stayAwakeMinutes) && v.stayAwakeMinutes <= 1440)) &&
   (v.revision === undefined || isCount(v.revision));
@@ -437,7 +438,8 @@ export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
       (v.direction === "to" || v.direction === "from") &&
       isNeStr(v.fromSeatId) && isNeStr(v.toSeatId) && isStr(v.peerLabel) &&
       (v.mode === "ask" || v.mode === "handoff" || v.mode === "answer" || v.mode === "notify") &&
-      isStr(v.text) && (v.postId === undefined || isStr(v.postId))) ||
+      isStr(v.text) && (v.postId === undefined || isStr(v.postId)) &&
+      (v.delivery === undefined || v.delivery === "queued" || v.delivery === "delivered" || v.delivery === "failed")) ||
     (v.kind === "diff" && isStr(v.summary))
   );
 
@@ -506,6 +508,7 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
         isNeStr(v.seatId) &&
         isBtwPhase(v.phase) &&
         isBool(v.forkedFromSession) &&
+        (v.entries === undefined || arrayOf(isChatEntry)(v.entries)) &&
         (v.deltaText === undefined || isStr(v.deltaText)) &&
         (v.finalText === undefined || isStr(v.finalText)) &&
         (v.toolActivity === undefined || isStr(v.toolActivity)) &&
@@ -654,6 +657,12 @@ export const isBtwCancelResult: Guard<import("@acr/shared-types").BtwCancelResul
   v,
 ): v is import("@acr/shared-types").BtwCancelResult =>
   isRecord(v) && isBool(v.cancelled);
+
+export const isPromptPredictionCapabilityList: Guard<PromptPredictionCapability[]> = arrayOf(
+  (v): v is PromptPredictionCapability =>
+    isRecord(v) && isNeStr(v.harness) && isBool(v.defaultEnabled) && isBool(v.confirmUsage) && isBool(v.enabled),
+);
+export const isPromptPredictionReply: Guard<string | null> = isOptStr;
 
 export const isDiffFileContents: Guard<import("@acr/shared-types").DiffFileContents> = (
   v,

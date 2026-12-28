@@ -314,6 +314,7 @@ pub(crate) struct LaunchVerificationProof {
 /// `negotiated_capabilities` after verification.
 #[derive(Debug, Clone)]
 pub struct VerifiedLaunchPlan {
+    pub(crate) prompt_suggestions: bool,
     pub(crate) executable_path: String,
     pub(crate) verified_cli_version: String,
     pub(crate) verified_schema_hash: String,
@@ -342,6 +343,7 @@ impl VerifiedLaunchPlan {
             verified_schema_hash,
             negotiated_capabilities,
             request,
+            prompt_suggestions: false,
             isolate_project_config: false,
             accepted_claude_settings: None,
             proof: LaunchVerificationProof {
@@ -350,6 +352,11 @@ impl VerifiedLaunchPlan {
                 policy_revision,
             },
         }
+    }
+
+    pub fn with_prompt_suggestions(mut self, enabled: bool) -> Self {
+        self.prompt_suggestions = enabled;
+        self
     }
 
     pub fn with_isolated_project_config(mut self) -> Self {
@@ -640,8 +647,20 @@ pub enum ReconcileOutcome {
 pub enum TurnOutcome {
     Completed,
     Failed { error_message: String },
+    /// The CLI explicitly refused this turn for lack of quota. Account state alone
+    /// is not evidence that a particular failed operation should run again.
+    UsageLimit { error_message: String },
     Interrupted,
     Cancelled,
+}
+
+impl TurnOutcome {
+    pub fn failure_message(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error_message } | Self::UsageLimit { error_message } => Some(error_message),
+            Self::Completed | Self::Interrupted | Self::Cancelled => None,
+        }
+    }
 }
 
 /// Origin of a normalized driver event (prevents replay/autonomous wakes settling wrong ops, P1-2).

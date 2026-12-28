@@ -11,12 +11,13 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { childThreadKey, seatThreadKey } from "../../services";
-import { dispatchTargetFor, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
+import { childSessionContextFor, dispatchTargetFor, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { pendingTurnSince } from "../shared/workSummary";
 import { ComposerBar } from "./ComposerBar";
+import { ContextFillPillView } from "./composer/ContextFillPill";
 import { draftKey } from "./composer/drafts";
 import { editResendChatMessage } from "./composer/editResendMessage";
 import type { ApprovalSurface } from "./approvals/useApprovalSurface";
@@ -143,6 +144,22 @@ export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatPr
   );
 }
 
+/** A subagent thread's own context fill, read only: `/compact` belongs to the lead session. */
+function useChildContextPill(seat: SeatInstance, child: SubagentSummary | null): ReactElement | null {
+  const runtime = useRuntime(child ? seat.seatId : null);
+  const context = useGuildStore((state) => (child ? childSessionContextFor(state.ledgers, seat, runtime, child) : null));
+  if (!child || !context || context.contextWindowLimit <= 0) return null;
+  return (
+    <ContextFillPillView
+      resetKey={child.childId}
+      usedTokens={context.contextTokensUsed}
+      limitTokens={context.contextWindowLimit}
+      fillRatio={context.fillRatio}
+      canCompact={false}
+    />
+  );
+}
+
 /**
  * Composer that switches between Lead session, Direct Native Thread, and "Steer via Lead" relay:
  * only for actions the child explicitly offers; approval-and-cancel children get no composer.
@@ -153,11 +170,15 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
   const runtime = useRuntime(child ? null : seat.seatId);
   const taskList = runtime?.activeTaskList ?? null;
   const backgroundTasks = runtime?.backgroundTasks ?? [];
+  const contextPill = useChildContextPill(seat, child);
   if (!target) {
     return (
-      <p role="note" className="w-full rounded-xl border-2 border-dashed border-lavender/60 px-2.5 py-1.5 text-[12px] text-ink-soft">
-        {t("composer.noChildChat", { name: child?.nickname ?? "" })}
-      </p>
+      <div className="flex w-full min-w-0 items-center gap-2 rounded-xl border-2 border-dashed border-lavender/60 px-2.5 py-1.5">
+        <p role="note" className="min-w-0 flex-1 text-[12px] text-ink-soft">
+          {t("composer.noChildChat", { name: child?.nickname ?? "" })}
+        </p>
+        {contextPill}
+      </div>
     );
   }
   const direct = target.kind === "subagent_direct";
@@ -169,9 +190,12 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
       : t("composer.placeholder.relay", { name: child.nickname, lead: seat.displayName });
   const modeLabel =
     direct || relay ? (
-      <GuildBadge size="sm" tone={direct ? "mint" : "lavender"} icon={direct ? <Radio size={11} /> : <GitBranch size={11} />}>
-        {direct ? t("composer.mode.direct") : t("composer.mode.relay", { lead: seat.displayName })}
-      </GuildBadge>
+      <>
+        <GuildBadge size="sm" tone={direct ? "mint" : "lavender"} icon={direct ? <Radio size={11} /> : <GitBranch size={11} />}>
+          {direct ? t("composer.mode.direct") : t("composer.mode.relay", { lead: seat.displayName })}
+        </GuildBadge>
+        {contextPill}
+      </>
     ) : null;
   return (
     <div className="flex w-full min-w-0 flex-col gap-2">

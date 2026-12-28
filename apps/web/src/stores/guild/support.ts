@@ -3,7 +3,7 @@ import type { GuildSettings, ProjectId } from "@acr/shared-types";
 import type { StoreApi } from "zustand";
 
 import type { WhiteboardSnapshot } from "../../services/types";
-import { chatEntryKey, compareChatEntries, isQueuedUserEntry, reconcileChatEntry } from "../../services/chatHistory";
+import { chatEntryKey, compareChatEntries, isQueuedTimelineEntry, reconcileChatEntry } from "../../services/chatHistory";
 import { rejectionMessage } from "../../services/errors";
 import { translateCurrent } from "../../i18n";
 import type { ChatEntry, ChatThreadKey, ChatThreads, DaemonClient, DaemonClientListener } from "../../services";
@@ -119,11 +119,11 @@ function insertOrderedEntry(entries: readonly ChatEntry[], entry: ChatEntry): Ch
   if (!hasPositiveSeq(entry)) {
     // Keep unsynced local entries immune to host/client clock skew: queued entries append at the
     // end, while active local entries sit at the tail of non-queued entries.
-    if (isQueuedUserEntry(entry)) {
+    if (isQueuedTimelineEntry(entry)) {
       next.push(entry);
       return next;
     }
-    const firstQueuedIdx = next.findIndex(isQueuedUserEntry);
+    const firstQueuedIdx = next.findIndex(isQueuedTimelineEntry);
     if (firstQueuedIdx >= 0) {
       next.splice(firstQueuedIdx, 0, entry);
       return next;
@@ -132,8 +132,8 @@ function insertOrderedEntry(entries: readonly ChatEntry[], entry: ChatEntry): Ch
     return next;
   }
   const insertAt = next.findIndex((existing) => {
-    if (isQueuedUserEntry(existing) && !isQueuedUserEntry(entry)) return true;
-    if (!isQueuedUserEntry(existing) && isQueuedUserEntry(entry)) return false;
+    if (isQueuedTimelineEntry(existing) && !isQueuedTimelineEntry(entry)) return true;
+    if (!isQueuedTimelineEntry(existing) && isQueuedTimelineEntry(entry)) return false;
     if (hasPositiveSeq(existing)) return compareChatEntries(entry, existing) < 0;
     return false;
   });
@@ -154,7 +154,7 @@ export function upsertThreadEntry(threads: ChatThreads, threadKey: ChatThreadKey
     const existing = thread[index]!;
     const reconciled = reconcileChatEntry(existing, entry);
     const sameOrderSlot =
-      reconciled.seq === existing.seq && isQueuedUserEntry(reconciled) === isQueuedUserEntry(existing);
+      reconciled.seq === existing.seq && isQueuedTimelineEntry(reconciled) === isQueuedTimelineEntry(existing);
     if (sameOrderSlot) {
       const next = thread.map((item, i) => (i === index ? reconciled : item));
       return { ...threads, [threadKey]: next };

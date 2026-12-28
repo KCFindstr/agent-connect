@@ -136,6 +136,8 @@
     "allow-create-pairing-challenge",
     "allow-cancel-pairing-challenge",
     "allow-interrupt-turn",
+    "allow-list-prompt-prediction-capabilities",
+    "allow-predict-next-prompt",
     "allow-start-btw-question",
     "allow-cancel-btw-question",
     "allow-list-activity",

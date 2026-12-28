@@ -1,7 +1,4 @@
-/**
- * Session-scoped store preserving Guild Whiteboard UI state, pending submit flags, draft
- * generations, and unsaved quest/comms drafts across Workbench tab switches.
- */
+/** Shared drafts, version baselines and in-flight saves outlive individual views of a board. */
 import type { ProjectId, SeatId, WhiteboardTask, WhiteboardTaskStatus } from "@acr/shared-types";
 import { create } from "zustand";
 import { ALL_TASK_STATUSES } from "./whiteboardMeta";
@@ -25,14 +22,6 @@ export function toggleQuestStatusSelection(
   else next.add(clicked);
   if (next.size === 0) return [];
   return ALL_TASK_STATUSES.filter((status) => next.has(status));
-}
-
-export interface ChecklistUiDraft {
-  selectedStatuses: WhiteboardTaskStatus[];
-  assigneeFilter: QuestAssigneeFilter;
-  query: string;
-  composing: boolean;
-  selectedIds: string[];
 }
 
 export interface CommsDraft {
@@ -110,14 +99,6 @@ export function buildTaskEditSavePlan(
   return { kind: "save", expectedVersion, patch };
 }
 
-export const DEFAULT_CHECKLIST_UI: Readonly<ChecklistUiDraft> = Object.freeze({
-  selectedStatuses: [],
-  assigneeFilter: "all",
-  query: "",
-  composing: false,
-  selectedIds: [],
-});
-
 export const DEFAULT_COMMS_DRAFT: Readonly<CommsDraft> = Object.freeze({
   text: "",
   revision: 0,
@@ -133,20 +114,13 @@ export const DEFAULT_NEW_QUEST_DRAFT: Readonly<NewQuestDraft> = Object.freeze({
 });
 
 interface WhiteboardDraftsState {
-  paneByPod: Record<ProjectId, WhiteboardPaneTab>;
-  commsFilterByPod: Record<ProjectId, WhiteboardChannelFilter>;
   commsByPod: Record<ProjectId, CommsDraft>;
-  checklistByPod: Record<ProjectId, ChecklistUiDraft>;
   newQuestByPod: Record<ProjectId, NewQuestDraft>;
   taskEditById: Record<string, TaskEditDraft>;
 
-  setPane: (podId: ProjectId, pane: WhiteboardPaneTab) => void;
-  setCommsFilter: (podId: ProjectId, filter: WhiteboardChannelFilter) => void;
   setCommsDraft: (podId: ProjectId, text: string) => void;
   beginCommsSend: (podId: ProjectId) => number | null;
   finishCommsSend: (podId: ProjectId, submittedRevision: number, succeeded: boolean) => boolean;
-  patchChecklist: (podId: ProjectId, patch: Partial<ChecklistUiDraft>) => void;
-  setSelectedIds: (podId: ProjectId, updater: (prev: readonly string[]) => string[]) => void;
   patchNewQuest: (podId: ProjectId, patch: Partial<Pick<NewQuestDraft, "title" | "description" | "assignee">>) => void;
   beginNewQuestSave: (podId: ProjectId) => number | null;
   finishNewQuestSave: (podId: ProjectId, submittedRevision: number, succeeded: boolean) => boolean;
@@ -169,26 +143,13 @@ interface WhiteboardDraftsState {
 }
 
 const EMPTY_STATE = {
-  paneByPod: {} as Record<ProjectId, WhiteboardPaneTab>,
-  commsFilterByPod: {} as Record<ProjectId, WhiteboardChannelFilter>,
   commsByPod: {} as Record<ProjectId, CommsDraft>,
-  checklistByPod: {} as Record<ProjectId, ChecklistUiDraft>,
   newQuestByPod: {} as Record<ProjectId, NewQuestDraft>,
   taskEditById: {} as Record<string, TaskEditDraft>,
 };
 
 export const useWhiteboardDraftStore = create<WhiteboardDraftsState>()((set, get) => ({
   ...EMPTY_STATE,
-
-  setPane: (podId, pane) =>
-    set((state) => (state.paneByPod[podId] === pane ? state : { paneByPod: { ...state.paneByPod, [podId]: pane } })),
-
-  setCommsFilter: (podId, filter) =>
-    set((state) =>
-      state.commsFilterByPod[podId] === filter
-        ? state
-        : { commsFilterByPod: { ...state.commsFilterByPod, [podId]: filter } },
-    ),
 
   setCommsDraft: (podId, text) =>
     set((state) => {
@@ -239,35 +200,6 @@ export const useWhiteboardDraftStore = create<WhiteboardDraftsState>()((set, get
     });
     return cleared;
   },
-
-  patchChecklist: (podId, patch) =>
-    set((state) => {
-      const prev = state.checklistByPod[podId] ?? DEFAULT_CHECKLIST_UI;
-      return {
-        checklistByPod: {
-          ...state.checklistByPod,
-          [podId]: { ...prev, ...patch },
-        },
-      };
-    }),
-
-  setSelectedIds: (podId, updater) =>
-    set((state) => {
-      const prev = state.checklistByPod[podId] ?? DEFAULT_CHECKLIST_UI;
-      const nextIds = updater(prev.selectedIds);
-      if (
-        nextIds.length === prev.selectedIds.length &&
-        nextIds.every((id, idx) => id === prev.selectedIds[idx])
-      ) {
-        return state;
-      }
-      return {
-        checklistByPod: {
-          ...state.checklistByPod,
-          [podId]: { ...prev, selectedIds: nextIds },
-        },
-      };
-    }),
 
   patchNewQuest: (podId, patch) =>
     set((state) => {

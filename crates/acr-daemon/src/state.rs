@@ -934,6 +934,7 @@ impl DaemonHandle {
             });
         }
         if !admitted.ack.deduplicated {
+            self.runtime.cancel_prediction(&admitted.seat_id).await;
             self.runtime.refresh_prompt_queue(&admitted.seat_id).await;
         }
         // Wake durable dispatch on fresh and deduplicated admissions.
@@ -1252,7 +1253,7 @@ impl DaemonHandle {
         &self,
         seat_id: &str,
         catalog_revision: CatalogRevision,
-        _command_id: &str,
+        command_id: &str,
         arg_text: &str,
         cursor_utf16: u32,
     ) -> CoreResult<Vec<CompletionCandidate>> {
@@ -1266,8 +1267,9 @@ impl DaemonHandle {
                 ),
             ));
         }
-        Ok(complete_entries_utf16(
+        Ok(complete_command_candidates(
             &catalog.entries,
+            command_id,
             arg_text,
             cursor_utf16,
         ))
@@ -1651,22 +1653,19 @@ impl DaemonHandle {
             .await
     }
 
-    /// Starts an ephemeral read-only `/btw` side question on `seat_id` without touching SQLite
-    /// chat/operation state or blocking any active turn.
-    pub async fn start_btw_question(
+    async fn conversation_tool_seat(
         &self,
         principal: &Principal,
         seat_id: &SeatId,
-        prompt: String,
         expected_daemon_epoch: Option<DaemonEpoch>,
-    ) -> CoreResult<acr_core::btw::BtwStartResult> {
+    ) -> CoreResult<acr_core::domain::SeatInstance> {
         if !matches!(
             principal,
             Principal::Desktop | Principal::RemoteDevice { .. }
         ) {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
-                "Side questions require desktop or Companion authority",
+                "Conversation tools require desktop or Companion authority",
             ));
         }
         if expected_daemon_epoch.is_some_and(|epoch| epoch != self.daemon_epoch()) {
@@ -1708,6 +1707,62 @@ impl DaemonHandle {
                 }
             }
         }
+        Ok(seat)
+    }
+
+    pub async fn list_prompt_prediction_capabilities(
+        &self,
+    ) -> CoreResult<Vec<PromptPredictionCapability>> {
+        let settings = self.get_settings().await?;
+        Ok(self
+            .runtime
+            .list_driver_manifests()
+            .await
+            .into_iter()
+            .filter_map(|manifest| {
+                let mode = manifest.prediction?;
+                let harness = manifest.harness;
+                Some(PromptPredictionCapability {
+                    harness,
+                    default_enabled: mode.default_enabled(),
+                    confirm_usage: mode.confirm_usage(),
+                    enabled: settings
+                        .prompt_predictions
+                        .get(&harness)
+                        .copied()
+                        .unwrap_or(mode.default_enabled()),
+                })
+            })
+            .collect())
+    }
+
+    pub async fn predict_next_prompt(
+        &self,
+        principal: &Principal,
+        seat_id: &SeatId,
+        turn_id: &str,
+        expected_daemon_epoch: Option<DaemonEpoch>,
+    ) -> CoreResult<Option<String>> {
+        let seat = self
+            .conversation_tool_seat(principal, seat_id, expected_daemon_epoch)
+            .await?;
+        let suggestion = self.runtime.predict_next_prompt(&seat, turn_id).await;
+        self.verify_remote_principal_active(principal).await?;
+        Ok(suggestion)
+    }
+
+    /// Starts an ephemeral read-only `/btw` side question on `seat_id` without touching SQLite
+    /// chat/operation state or blocking any active turn.
+    pub async fn start_btw_question(
+        &self,
+        principal: &Principal,
+        seat_id: &SeatId,
+        prompt: String,
+        expected_daemon_epoch: Option<DaemonEpoch>,
+    ) -> CoreResult<acr_core::btw::BtwStartResult> {
+        let seat = self
+            .conversation_tool_seat(principal, seat_id, expected_daemon_epoch)
+            .await?;
         self.runtime.start_btw_question(&seat, prompt).await
     }
 
@@ -3506,6 +3561,9 @@ impl DaemonHandle {
         self.runtime
             .apply_stay_awake_setting(saved.stay_awake_minutes)
             .await;
+        if saved.prompt_predictions != previous.prompt_predictions {
+            self.runtime.reset_predictions(Some(&saved)).await;
+        }
         if saved.scope_agents_to_projects != previous.scope_agents_to_projects {
             self.runtime
                 .apply_peer_scope_setting(saved.scope_agents_to_projects)
@@ -4669,6 +4727,21 @@ fn windows_explorer_quoted_path(path: &str) -> CoreResult<String> {
     Ok(format!("\"{normalized}\""))
 }
 
+// An empty command ID requests command names. Argument completion has no provider yet;
+// returning command names for a selected command would insert them into its arguments.
+fn complete_command_candidates(
+    entries: &[acr_core::commands::CommandEntry],
+    command_id: &str,
+    text: &str,
+    cursor_utf16: u32,
+) -> Vec<CompletionCandidate> {
+    if command_id.is_empty() {
+        complete_entries_utf16(entries, text, cursor_utf16)
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod acp_control_command_tests {
     use super::*;
@@ -4725,6 +4798,14 @@ mod acp_control_command_tests {
             unverified: false,
             scheduling_policy: CommandSchedulingPolicy::ImmediateControl,
         };
+        let named = make_entry("acp:compact", "/compact");
+        let mut freeform = named.clone();
+        freeform.arg_schema = CommandArgSchema::Freeform { hint: "instructions".into() };
+        let candidates = vec![named, freeform];
+        assert!(!complete_command_candidates(&candidates, "", "comp", 4).is_empty());
+        assert!(complete_command_candidates(&candidates, "acp:compact", "", 0).is_empty());
+        assert!(complete_command_candidates(&candidates, "missing", "", 0).is_empty());
+
         daemon
             .set_seat_command_catalog(CommandCatalog {
                 seat_id: seat.seat_id.clone(),
@@ -5117,4 +5198,13 @@ mod acp_control_command_tests {
             Some(acr_core::store::CompanionTurnOutcome::Cancelled)
         );
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptPredictionCapability {
+    pub harness: acr_core::domain::HarnessKind,
+    pub default_enabled: bool,
+    pub confirm_usage: bool,
+    pub enabled: bool,
 }

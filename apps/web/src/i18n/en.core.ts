@@ -592,7 +592,9 @@ export const enCore = {
   "stats.account.session": "This session, by model",
   "stats.account.noHistory": "This CLI reports limits but no token history.",
   "stats.account.unavailable": "This CLI is not ready. Check it in Settings.",
-  "stats.context.staleHidden": "{count} readings from earlier sessions hidden",
+  "stats.context.subagent": "Subagent",
+  "stats.context.past": "Earlier sessions ({count})",
+  "stats.context.pastNote": "Last recorded values, not live",
 
   // ── history ───────────────────────────────────────────────
   "history.cliReviewer": "Reviewed by the CLI",

@@ -86,7 +86,8 @@ export function recordUsage(ctx: SandboxContext, seat: SeatInstance, childId: st
   };
   ledgers.usageSamples = [sample, ...ledgers.usageSamples].slice(0, 200);
   ledgers.sessionContexts = ledgers.sessionContexts.map((metrics) => {
-    if (metrics.seatId !== seat.seatId) return metrics;
+    const open = `sess-${seat.seatId}`;
+    if (childId === null ? metrics.harnessSessionId !== open : !metrics.harnessSessionId.startsWith(`${open}::child::`)) return metrics;
     const used = Math.min(metrics.contextWindowLimit, metrics.contextTokensUsed + input + output);
     return { ...metrics, contextTokensUsed: used, fillRatio: used / metrics.contextWindowLimit, updatedAt: new Date().toISOString() };
   });

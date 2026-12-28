@@ -83,6 +83,8 @@ export const enDemo = {
   "demo.chat.gpt.sys1": "Test Runner is waiting for approval to run a high-risk shell command.",
   "demo.chat.archivist.1": "Filed the PCR palette research notes on the shelf. Taking a nap: @mention me to wake me.",
   "demo.chat.archivist.prompt": "File the PCR palette research notes.",
+  "demo.prediction.archivist": "List the three palettes you filed, with their main colors.",
+  "demo.prediction.next": "Run the related tests and list anything that still fails.",
   "demo.chat.testRunner.1": "Ready. I need approval for the full workspace command (it writes logs and cleans temp files).",
   "demo.chat.exploreScout.1": "Mapped 14 Companion routes; 3 mutate state and need CSRF + origin checks.",
   "demo.chat.podCore.sys1": "Chief of Staff (Claude) is coordinating Phase C · Wave 1.",

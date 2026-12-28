@@ -11,6 +11,7 @@
 import type { RejectionCode } from "@acr/shared-types";
 import { useEffect, useRef, useState } from "react";
 
+import { useViewResource } from "../../ui/lib/RetainedView";
 import type { DaemonClient } from "../../services";
 import { toDaemonClientError } from "../../services";
 import { useGuildStore } from "../../stores";
@@ -92,6 +93,20 @@ export function useSessionStableLoad<T>(
     keepFailureRef.current = keepFailure;
   });
 
+  // Dropped only with its key: cleanups run before the next load starts, so that load finds nothing held or
+  // under way, and a key that comes back later never shows the released value.
+  useViewResource(
+    () => () => {
+      if (flightRef.current) flightRef.current.alive = false;
+      flightRef.current = null;
+      const held = heldRef.current;
+      heldRef.current = null;
+      setSlot(null);
+      if (held?.state === "ready") disposeRef.current?.(held.value);
+    },
+    [scopedKey, input],
+  );
+
   useEffect(() => {
     if (scopedKey === null || heldRef.current !== null || flightRef.current !== null) return;
     const flight = { alive: true };
@@ -125,20 +140,6 @@ export function useSessionStableLoad<T>(
       },
     );
   }, [scopedKey, input, session, retry]);
-
-  // Dropped only with its key: cleanups run before the next load starts, so that load finds nothing held or
-  // under way, and a key that comes back later never shows the released value.
-  useEffect(
-    () => () => {
-      if (flightRef.current) flightRef.current.alive = false;
-      flightRef.current = null;
-      const held = heldRef.current;
-      heldRef.current = null;
-      setSlot(null);
-      if (held?.state === "ready") disposeRef.current?.(held.value);
-    },
-    [scopedKey, input],
-  );
 
   return visibleStableLoad(slot, scopedKey, input, session);
 }

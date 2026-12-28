@@ -67,7 +67,14 @@ export function useImeGuard(): ImeGuard {
     }
   }, []);
 
-  useEffect(() => clearReleaseTimer, [clearReleaseTimer]);
+  // Hiding a retained tab also ends the composition: its timer is gone and no `compositionend` may follow.
+  useEffect(
+    () => () => {
+      clearReleaseTimer();
+      composingRef.current = false;
+    },
+    [clearReleaseTimer],
+  );
 
   const onCompositionStart = useCallback((): void => {
     clearReleaseTimer();

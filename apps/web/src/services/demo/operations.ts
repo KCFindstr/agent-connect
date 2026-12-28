@@ -59,6 +59,10 @@ function markActive(ctx: SandboxContext, seat: SeatInstance, opId: string, reque
       seatId: seat.seatId,
       clientRequestId: request.clientRequestId,
       kind: OPERATION_KIND[request.target.kind],
+      targetThread:
+        request.target.kind === "subagent_direct"
+          ? { kind: "child", childId: request.target.childId, nativeThreadId: findChild(ctx, seat.seatId, request.target.childId)?.nativeThreadId ?? null }
+          : { kind: "lead" },
       state: "accepted",
       connectionId: runtime.fence.connectionId ?? null,
       connGen: runtime.fence.connGen,
@@ -107,11 +111,10 @@ export function startDemoOperation(ctx: SandboxContext, request: OperationAdmiss
   ctx.scheduler.after(5200, () => recordUsage(ctx, seat, target.kind === "seat" || target.kind === "project_talk" ? null : target.childId), seat.seatId);
 }
 
-const MODEL_SLUGS = ["gpt-5.5-codex", "gpt-5.5-codex-mini", "o5-pro"];
-
 export function completeDemoCommand(ctx: SandboxContext, args: CompleteCommandArgs): CompletionCandidate[] {
   const entry = ctx.world.catalogs[args.seatId]?.entries.find((candidate) => candidate.commandId === args.commandId);
-  const values = entry?.commandId === "codex.model" ? MODEL_SLUGS : entry?.commandId === "acp.memory" ? ["show", "refresh"] : [];
+  const choices = entry?.argSchema?.kind === "structured" ? entry.argSchema.jsonSchema.enum : null;
+  const values = Array.isArray(choices) ? choices.filter((value): value is string => typeof value === "string") : [];
   const prefix = args.argText.slice(0, args.cursor).trim();
   return values
     .filter((value) => value.startsWith(prefix))

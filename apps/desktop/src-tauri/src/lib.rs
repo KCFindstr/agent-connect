@@ -275,6 +275,8 @@ pub fn run() {
             ipc_commands::create_pairing_challenge,
             ipc_commands::cancel_pairing_challenge,
             ipc_commands::interrupt_turn,
+            ipc_commands::list_prompt_prediction_capabilities,
+            ipc_commands::predict_next_prompt,
             ipc_commands::start_btw_question,
             ipc_commands::cancel_btw_question,
             ipc_commands::list_activity,

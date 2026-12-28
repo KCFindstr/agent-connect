@@ -634,6 +634,29 @@ pub async fn set_quota_resume(
 }
 
 #[tauri::command]
+pub async fn list_prompt_prediction_capabilities(
+    daemon: State<'_, DaemonHandle>,
+) -> Result<Vec<acr_daemon::state::PromptPredictionCapability>, CoreRejection> {
+    daemon
+        .list_prompt_prediction_capabilities()
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn predict_next_prompt(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    turn_id: String,
+    expected_daemon_epoch: Option<DaemonEpoch>,
+) -> Result<Option<String>, CoreRejection> {
+    daemon
+        .predict_next_prompt(&Principal::Desktop, &seat_id, &turn_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn start_btw_question(
     daemon: State<'_, DaemonHandle>,
     seat_id: SeatId,

@@ -9,6 +9,7 @@ import { createDemoWorld } from "../../services/demo/world";
 import { pushToast, useToastStore } from "../../ui";
 import { incomingToastKey, useChatUnreadStore } from "../chatUnreadStore";
 import { useGuildStore } from "../guildStore";
+import { usePromptPredictionStore } from "../promptPredictionStore";
 import { installClient } from "./support";
 
 function assert(condition: boolean, message: string): void {
@@ -71,6 +72,8 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
         chatCursorByThread: { [seatId]: null },
         pendingSubmitByThread: {},
       });
+      const suggested = { turnId: "t-2", text: "Run the tests", dismissed: false };
+      usePromptPredictionStore.setState({ bySeat: { [seatId]: suggested, [SEAT_GPT]: suggested } });
 
       useGuildStore.getState().applyClientEvent({
         kind: "seat_rewound",
@@ -86,6 +89,10 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
         "files-only rewind must keep chat entries untouched",
       );
       assert(fetchCalls === 0, "files-only rewind must not trigger chat history refetch");
+      assert(
+        Object.keys(usePromptPredictionStore.getState().bySeat).join() === SEAT_GPT,
+        "a rewind drops that seat's suggested prompt and no other",
+      );
       passed += 1;
     }
 

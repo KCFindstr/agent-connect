@@ -71,6 +71,14 @@ export function runWorkSummaryTests(): { passed: number } {
     id: "q-follow", createdAt: at(5), turnId: "op-queued", turnStatus: "streaming",
     kind: "message", author: "human", authorLabel: "Guild Master", seatId: null, text: "also check B", delivery: "queued",
   };
+  const waitingPeer: ChatEntry = {
+    ...base("xchg:pending", 6, "completed"), kind: "agent_exchange", direction: "from", delivery: "queued",
+    fromSeatId: "other", toSeatId: "seat", peerLabel: "Other", mode: "notify", text: "Later",
+  };
+  const withPeer = [...running, waitingPeer];
+  const group = timelineItems(withPeer, (entry) => entry.id)[1];
+  expect(group?.kind === "work" && group.live && liveBubble(withPeer, t)?.toolLabel === "Bash" && !!liveStatus(withPeer),
+    "a queued incoming exchange keeps the running work group, status and bubble live");
   const runningWithQueued = [...running, queuedFollowUp];
   expect(liveStatusText(liveStatus(runningWithQueued)!, t) === "Running 1 command, reading 2 files", "trailing queued prompt does not hide live status");
   expect(liveBubble(runningWithQueued, t)?.toolLabel === "Bash", "trailing queued prompt does not hide overhead running tool bubble");
@@ -172,6 +180,8 @@ export function runWorkSummaryTests(): { passed: number } {
     pendingTurnSince([humanSent, { ...humanSent, id: "h-c", delivery: "canceled", turnId: "op-c" }], runningRuntime) === at(11),
     "canceling a queued follow-up during initial response wait keeps running dots visible",
   );
+  expect(pendingTurnSince([humanSent, thinking("planning", 12), waitingPeer], runningRuntime) === null,
+    "a queued exchange does not add a second live indicator after streaming thinking");
   expect(pendingTurnSince([humanSent, thinking("planning", 12)], runningRuntime) === null, "hides running dots once thinking streams");
   expect(pendingTurnSince([humanSent, thinking("", 12)], runningRuntime) === null, "hides running dots when opaque thinking row is live");
   expect(pendingTurnSince([humanSent, tool("Read", 12, "running")], runningRuntime) === null, "hides running dots while a standalone tool call is actively running");
@@ -272,6 +282,10 @@ export function runWorkSummaryTests(): { passed: number } {
   };
   expect(pendingTurnSince([humanSent], childRuntime, { kind: "seat" }) === null, "subagent op does not trigger pending dots in lead chat");
   expect(pendingTurnSince([humanSent], childRuntime, { kind: "child", childId: "c1" }) === at(11), "subagent op triggers pending dots in its own thread");
+  const waiting = (childId: string | null) => [{ childId } as never];
+  expect(pendingTurnSince([humanSent], { ...runningRuntime, pendingApprovals: waiting("c1") }, { kind: "seat" }) === at(11), "a subagent's approval keeps the lead's running dots");
+  expect(pendingTurnSince([humanSent], { ...childRuntime, pendingApprovals: waiting(null) }, { kind: "child", childId: "c1" }) === at(11), "a lead approval keeps the subagent's running dots");
+  expect(pendingTurnSince([humanSent], { ...projectTalkRuntime, pendingApprovals: waiting(null) }, { kind: "pod", projectId: "pod-1" }) === null, "Project Talk's own approval replaces its running dots");
 
   // Consecutive messages from the same speaker hide repeated author/timestamp headers even across work rows.
   const m1: ChatMessageEntry = { id: "m1", createdAt: at(10), turnId: "t1", kind: "message", author: "agent", authorLabel: "Gemini", seatId: "seat", text: "First part" };

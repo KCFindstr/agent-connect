@@ -36,9 +36,21 @@ export function isNonActiveUserEntry(entry: ChatEntry): boolean {
   );
 }
 
+export function isQueuedTimelineEntry(entry: ChatEntry): boolean {
+  return isQueuedUserEntry(entry) ||
+    (entry.kind === "agent_exchange" && entry.direction === "from" && entry.delivery === "queued");
+}
+
+/** A receipt waiting for the recipient cannot replace the current turn as the live tail. */
+export function isInactiveTimelineEntry(entry: ChatEntry): boolean {
+  return entry.kind === "agent_exchange"
+    ? entry.direction === "from" && (entry.delivery === "queued" || entry.delivery === "failed")
+    : isNonActiveUserEntry(entry);
+}
+
 export function compareChatEntries(a: ChatEntry, b: ChatEntry): number {
-  const aQueued = isQueuedUserEntry(a);
-  const bQueued = isQueuedUserEntry(b);
+  const aQueued = isQueuedTimelineEntry(a);
+  const bQueued = isQueuedTimelineEntry(b);
   if (aQueued !== bQueued) {
     return aQueued ? 1 : -1;
   }
@@ -150,7 +162,9 @@ export function createChatProjection() {
           const newTime = comparableChatTimestamp(entry.updatedAt);
           const settledUserEntry = previous.kind === "user" && entry.kind === "user" &&
             ((previous.turnStatus === "streaming" && entry.turnStatus !== "streaming") || previous.delivery !== entry.delivery);
-          if (oldTime > newTime || (oldTime === newTime && !settledUserEntry)) return false;
+          const changedExchange = previous.kind === "agent_exchange" && entry.kind === "agent_exchange" &&
+            previous.delivery !== entry.delivery;
+          if (oldTime > newTime || (oldTime === newTime && !settledUserEntry && !changedExchange)) return false;
         }
       }
       live.delete(entry.id);
@@ -275,6 +289,7 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
         mode: entry.mode,
         text: entry.text,
         postId: entry.postId,
+        delivery: entry.delivery,
       };
     case "diff":
       return { ...base, kind: "diff", seatId, filePath: "", unifiedDiff: entry.summary };

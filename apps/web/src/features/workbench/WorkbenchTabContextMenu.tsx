@@ -10,7 +10,7 @@ import { useI18n } from "../../i18n";
 import type { TranslationKey } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { cx } from "../../ui";
-import { resolveArtifactProvenance } from "../shared/ArtifactCard";
+import { resolveArtifactProvenance } from "../shared/artifactProvenance";
 import type { WorkspacePathTarget } from "../shared/workspacePathActions";
 import { workspacePathActions, runWorkspacePathAction } from "../shared/workspacePathActions";
 import type { TabContextRequest } from "./WorkbenchTabBar";

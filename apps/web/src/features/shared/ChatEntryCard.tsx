@@ -2,7 +2,7 @@
 import type { QuotaResume } from "@acr/shared-types";
 import { AlertCircle, ArrowDownLeft, ArrowUpRight, Check, Clock, Copy, ListChecks, Pencil, RotateCcw, RotateCw, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type {
@@ -61,6 +61,18 @@ function RelativeTime({ at }: { at: string }): ReactElement {
   const { relative } = useFormatters();
   useNow(30_000);
   return <>{relative(at)}</>;
+}
+
+type DeliveryState = NonNullable<ChatMessageEntry["delivery"]>;
+
+/** Where a message is on its way to the agent: the same words and look for prompts and companion messages. */
+function DeliveryLabel({ state, className }: { state: DeliveryState; className?: string }): ReactElement {
+  const { t } = useI18n();
+  return (
+    <span className={cx("text-[10.5px] leading-none font-bold", state === "failed" ? "text-rose-deep" : "text-ink-muted", className)}>
+      {t(`chat.delivery.${state}`)}
+    </span>
+  );
 }
 
 function MessageView({
@@ -254,11 +266,7 @@ function MessageView({
         </div>
       )}
       <SentFiles attachments={attachments} className={rightAligned ? "justify-end" : undefined} />
-      {human && entry.delivery && entry.delivery !== "delivered" ? (
-        <span className={cx("px-1 text-[10.5px] leading-none font-bold", entry.delivery === "failed" ? "text-rose-deep" : "text-ink-muted")}>
-          {t(`chat.delivery.${entry.delivery}`)}
-        </span>
-      ) : null}
+      {human && entry.delivery && entry.delivery !== "delivered" ? <DeliveryLabel state={entry.delivery} className="px-1" /> : null}
       {activeQuotaResume ? (
         <QuotaResumeNotice
           quotaResume={activeQuotaResume}
@@ -380,6 +388,12 @@ function ExchangeView({ entry, copies, richContext }: ExchangeViewProps): ReactE
     return () => observer.disconnect();
   }, [entry.text, expanded]);
   const collapsible = expanded || overflows;
+  // An incoming card that is here has arrived, like a prompt; only a waiting or failed one says so.
+  const recipients = [entry, ...copies];
+  const states = new Set(recipients.map((card) => (outgoing || card.delivery !== "delivered" ? card.delivery : undefined)));
+  const shared = states.size === 1 ? [...states][0] : undefined;
+  const ownState = (card: ChatAgentExchangeEntry): ReactElement | null =>
+    states.size > 1 && card.delivery ? <DeliveryLabel state={card.delivery} className="me-1" /> : null;
   const templateKey = outgoing ? "chat.exchange.to" : "chat.exchange.from";
   const peerHeader = (() => {
     if (peerSeatId === "human") {
@@ -390,8 +404,12 @@ function ExchangeView({ entry, copies, richContext }: ExchangeViewProps): ReactE
       <span className="inline-flex min-w-0 flex-wrap items-center gap-1">
         {prefix.trim() ? <span>{prefix.trim()}</span> : null}
         <ExchangePeer seatId={peerSeatId} label={entry.peerLabel} />
+        {ownState(entry)}
         {copies.map((copy) => (
-          <ExchangePeer key={copy.id} seatId={copy.toSeatId} label={copy.peerLabel} />
+          <Fragment key={copy.id}>
+            <ExchangePeer seatId={copy.toSeatId} label={copy.peerLabel} />
+            {ownState(copy)}
+          </Fragment>
         ))}
         {suffix.trim() ? <span>{suffix.trim()}</span> : null}
       </span>
@@ -405,6 +423,7 @@ function ExchangeView({ entry, copies, richContext }: ExchangeViewProps): ReactE
         <GuildBadge size="sm" tone="lavender" variant="outline" className="ms-1">
           {t(`projectTalk.mode.${entry.mode}`)}
         </GuildBadge>
+        {shared ? <DeliveryLabel state={shared} /> : null}
       </div>
       <div
         ref={bodyRef}

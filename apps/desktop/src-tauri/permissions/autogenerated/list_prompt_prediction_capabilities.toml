@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-prompt-prediction-capabilities"
+description = "Enables the list_prompt_prediction_capabilities command without any pre-configured scope."
+commands.allow = ["list_prompt_prediction_capabilities"]
+
+[[permission]]
+identifier = "deny-list-prompt-prediction-capabilities"
+description = "Denies the list_prompt_prediction_capabilities command without any pre-configured scope."
+commands.deny = ["list_prompt_prediction_capabilities"]

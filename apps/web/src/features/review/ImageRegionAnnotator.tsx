@@ -71,11 +71,15 @@ export function ImageRegionAnnotator({ artifact, imageUrl, reviewKey, className 
     setDrag(next.drag);
   }, []);
 
+  const annotationTarget = useRef(reviewKey);
   useEffect(() => {
-    setAnnotating(false);
+    if (annotationTarget.current !== reviewKey) {
+      setAnnotating(false);
+      setPopover(null);
+    }
+    annotationTarget.current = reviewKey;
     releaseCapture(gestureRef.current.drag?.pointerId ?? null);
     syncGesture(INITIAL_ANNOTATION_GESTURE);
-    setPopover(null);
   }, [reviewKey, releaseCapture, syncGesture]);
 
   const onGestureInterrupt = useCallback((): void => {

@@ -29,6 +29,7 @@ import type {
   HarnessSignInCommand,
   HarnessSignInResult,
   ProjectWorktree,
+  PromptPredictionCapability,
   RemoveWorktreeOutcome,
   RemoveWorktreeRequest,
   RepositoryInspection,
@@ -336,6 +337,7 @@ export interface ChatAgentExchangeEntry extends ChatEntryBase {
   text: string;
   /** Shared by the copies of one Whiteboard post, one per recipient. */
   postId?: string;
+  delivery?: "queued" | "delivered" | "failed";
 }
 
 export interface ChatCommandResultEntry extends ChatEntryBase {
@@ -424,6 +426,7 @@ export type DaemonClientEvent =
   | { kind: "connection"; state: ConnectionState }
   | Extract<DaemonEvent, { kind: "seat_task_list_updated" }>
   | Extract<DaemonEvent, { kind: "btw_updated" }>
+  | Extract<DaemonEvent, { kind: "settings_updated" }>
   | Extract<DaemonEvent, { kind: "seat_background_tasks_updated" }>
   | Extract<DaemonEvent, { kind: "coins_updated" | "coins_invalidated" | "agent_outing" | "treat_given" }>
   | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>
@@ -546,6 +549,10 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   startBtwQuestion(seatId: SeatId, prompt: string): Promise<BtwStartResult>;
   /** Cancel an active `/btw` side question. */
   cancelBtwQuestion(btwId: string): Promise<BtwCancelResult>;
+  /** The CLIs that can suggest the next prompt (rejects on a daemon without the feature). */
+  listPromptPredictionCapabilities(): Promise<PromptPredictionCapability[]>;
+  /** A suggested next prompt after this finished turn, or `null`. May take several seconds. */
+  predictNextPrompt(seatId: SeatId, turnId: string): Promise<string | null>;
   setPodCollaborationMode(projectId: ProjectId, mode: CollaborationMode): Promise<void>;
   /**
    * Patch a project's identity / budget caps. Omitted keys stay unchanged; an explicit `null` clears a

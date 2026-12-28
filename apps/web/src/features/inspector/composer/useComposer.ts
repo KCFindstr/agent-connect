@@ -34,7 +34,8 @@ import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/s
 import { pushToast } from "../../../ui";
 import { subscribeComposerFocus } from "../../review/composerFocus";
 import { isAnnotatableRasterMime, renderAnnotatedImageFiles } from "../../review/imageAnnotationCanvas";
-import { isSeatTurnRunning } from "../useSeatControls";
+import { conversationForTarget } from "../../shared/conversations";
+import { isSeatTurnRunning, resolveStopTarget } from "../seatStopTarget";
 import { MAX_FILES, MAX_TOTAL_BYTES, handover, keptMentions, withMentions } from "./attachmentModel";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
 import type { SelectedCommand } from "./composerModel";
@@ -172,6 +173,7 @@ export interface ComposerOptions {
 }
 
 export interface ComposerController {
+  surface: "panel" | "quick";
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   value: string;
   busy: boolean;
@@ -187,8 +189,10 @@ export interface ComposerController {
   projectId: ProjectId | null;
   /** Rows across every suggestion group, in the order the keyboard walks them. */
   suggestionCount: number;
-  /** The agent the prompt goes to has a running turn. */
+  /** The agent the prompt goes to has a running turn, in this conversation or another one: Send queues. */
   running: boolean;
+  /** Stops this conversation's own turn; null while it has none that can be stopped. */
+  stop: (() => void) | null;
   promptOptions: PromptOptions | null;
   /** Nothing typed, attached, or added as review context. */
   empty: boolean;
@@ -210,6 +214,11 @@ export interface ComposerController {
   previewMention: (seatId: SeatId | null) => void;
   /** Replace the whole draft (starter templates) and park the caret at its end; ignored mid-IME composition. */
   prefill: (text: string) => void;
+  /** Like `prefill`, but only into an empty draft. Without `focus`, a field that is not focused stays that way. */
+  fillEmpty: (text: string, focus: boolean) => void;
+  isComposing: (event: KeyboardEvent<HTMLTextAreaElement>) => boolean;
+  /** An IME draws its own text in the field, which `value` may not hold yet. */
+  composing: boolean;
   stashedDraft: string | null;
   restoreStashedDraft: () => void;
   discardStashedDraft: () => void;
@@ -244,17 +253,25 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     historyIndexRef.current = null;
     draftBeforeHistoryRef.current = "";
   }, []);
+  const historyThread = useRef(threadKey);
   useEffect(() => {
-    resetHistoryBrowse();
+    if (historyThread.current !== threadKey) resetHistoryBrowse();
+    historyThread.current = threadKey;
   }, [threadKey, resetHistoryBrowse]);
   const [caret, setCaret] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
+  const [composing, setComposing] = useState(false);
+  useEffect(() => () => setComposing(false), []);
+  const endComposition = (): void => {
+    ime.compositionHandlers.onCompositionEnd();
+    setComposing(false);
+  };
   const [hoverSeatId, setHoverSeatId] = useState<SeatId | null>(null);
   const [selected, setSelected] = useState<SelectedCommand | null>(null);
   const [ambiguous, setAmbiguous] = useState<CommandEntry[] | null>(null);
-  const [completions, setCompletions] = useState<CompletionCandidate[]>([]);
+  const [completionResult, setCompletionResult] = useState<{ key: string; items: CompletionCandidate[] } | null>(null);
   useRegisterFocusScope("composer", focused);
 
   const catalog = useGuildStore((state) => (commandSeatId ? (state.commandCatalogsBySeat[commandSeatId] ?? null) : null));
@@ -282,6 +299,10 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const runtime = useRuntime(originSeatId);
   const options = runtime?.promptOptions ?? null;
   const running = isSeatTurnRunning(runtime) && talks;
+  const interruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
+  const interruptSeat = useGuildStore((state) => state.interruptSeat);
+  const conversation = conversationForTarget(target);
+  const stoppable = originSeatId !== null && resolveStopTarget(runtime, conversation) !== null && interruptTurn;
   const projectId = target.kind === "project_talk" ? target.projectId : (snapshot?.seats.find(({ seatId }) => seatId === originSeatId)?.projectId ?? null);
   const directory = useMemo(() => sortMentionDirectory(rawDirectory, projectId), [rawDirectory, projectId]);
   // The project's pinned artifacts, searched by `#` and `@` (loaded on first use).
@@ -337,33 +358,37 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
 
   // Typed argument completion for a resolved command whose arguments hold the caret.
   const span = invocation?.kind === "match" ? argumentSpan(value) : null;
-  const completing = canComplete && commandSeatId !== null && invocation?.kind === "match" && span !== null && caret >= span.offset && token.kind === "none";
+  const completing = canComplete && commandSeatId !== null && invocation?.kind === "match" && invocation.entry.argSchema?.kind === "structured" && span !== null && caret >= span.offset && token.kind === "none";
   const completionSeatId = completing ? commandSeatId : null;
   const completionCommandId = completing && invocation?.kind === "match" ? invocation.entry.commandId : null;
   const completionArgs = completing && span ? span.argText : "";
   const completionCursor = completing && span ? caret - span.offset : 0;
+  const completionKey = JSON.stringify([completionSeatId, completionCommandId, catalog?.scope?.sessionGen, catalog?.catalogRevision, completionArgs, completionCursor]);
+  const completions = completionResult?.key === completionKey && completing ? completionResult.items : [];
   useEffect(() => {
     if (completionSeatId === null || completionCommandId === null) {
-      setCompletions([]);
+      setCompletionResult(null);
       return undefined;
     }
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void completeCommand(completionSeatId, completionCommandId, completionArgs, completionCursor).then((items) => {
-        if (!cancelled) setCompletions(items);
+        if (!cancelled) setCompletionResult({ key: completionKey, items });
       });
     }, COMPLETION_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [completionSeatId, completionCommandId, completionArgs, completionCursor, completeCommand]);
+  }, [completionSeatId, completionCommandId, completionArgs, completionCursor, completionKey, completeCommand]);
 
   const suggestions = useMemo<ComposerSuggestions>(() => {
     if (dismissed) return null;
     if (ambiguous) return { kind: "command", items: ambiguous, catalog };
     if (token.kind === "command" && commandSeatId) {
-      return { kind: "command", items: catalog ? filterCommands(runnable, token.query) : [], catalog };
+      const exact = invocation?.kind === "match" && `/${token.query}` === invocation.entry.nativeSpelling.toLowerCase();
+      const items = catalog ? filterCommands(runnable, token.query) : [];
+      return exact && items.length === 1 ? null : { kind: "command", items, catalog };
     }
     if (token.kind === "mention") {
       const items = filterMentions(directory, token.query);
@@ -376,7 +401,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     }
     if (completions.length > 0) return { kind: "completion", items: completions };
     return null;
-  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, directory, files, truncated, pinned, completions]);
+  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, invocation, directory, files, truncated, pinned, completions]);
   const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.artifacts.length + suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
   const leadingAgentMention = useMemo(() => leadingMention(value, directory, projectId), [value, directory, projectId]);
@@ -490,7 +515,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       const end = current.offset + Math.max(0, Math.min(candidate.replaceEnd, current.argText.length));
       const next = replaceRange(value, start, Math.max(start, end), candidate.value);
       resetHistoryBrowse();
-      setCompletions([]);
+      setCompletionResult(null);
       applyValue(next.value, next.caret);
     },
     [value, applyValue, resetHistoryBrowse],
@@ -505,6 +530,24 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       applyValue(text, text.length);
     },
     [ime.composingRef, applyValue, resetHistoryBrowse],
+  );
+
+  const fillEmpty = useCallback(
+    (text: string, focus: boolean): void => {
+      if (ime.composingRef.current || readDraft(draft).text !== "") return;
+      resetHistoryBrowse();
+      setSelected(null);
+      setAmbiguous(null);
+      if (focus || document.activeElement === textareaRef.current) {
+        applyValue(text, text.length, true);
+        return;
+      }
+      writeDraft(draft, { text });
+      setCaret(text.length);
+      setActiveIndex(0);
+      setDismissed(true);
+    },
+    [ime.composingRef, applyValue, draft, resetHistoryBrowse],
   );
 
   const restoreStashedDraft = useCallback((): void => {
@@ -816,6 +859,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   };
 
   return {
+    surface,
     textareaRef,
     value,
     busy,
@@ -829,6 +873,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     projectId,
     suggestionCount: itemCount,
     running,
+    stop: stoppable ? () => void interruptSeat(originSeatId, conversation) : null,
     promptOptions: options,
     empty,
     canSend,
@@ -845,13 +890,20 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     acceptCompletion,
     previewMention: setHoverSeatId,
     prefill,
+    fillEmpty,
+    isComposing: ime.isComposing,
+    composing,
     stashedDraft,
     restoreStashedDraft,
     discardStashedDraft,
     submit: () => void send(false),
     sendPlain: () => void send(true),
     inputProps: {
-      ...ime.compositionHandlers,
+      onCompositionStart: () => {
+        ime.compositionHandlers.onCompositionStart();
+        setComposing(true);
+      },
+      onCompositionEnd: endComposition,
       value,
       onChange: (event) => {
         const nextValue = event.target.value;
@@ -883,6 +935,8 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       onSelect: (event) => setCaret(event.currentTarget.selectionStart),
       onFocus: () => setFocused(true),
       onBlur: () => {
+        // Some IMEs lose the field without a `compositionend`.
+        endComposition();
         setFocused(false);
         setHoverSeatId(null);
       },

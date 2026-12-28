@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-predict-next-prompt"
+description = "Enables the predict_next_prompt command without any pre-configured scope."
+commands.allow = ["predict_next_prompt"]
+
+[[permission]]
+identifier = "deny-predict-next-prompt"
+description = "Denies the predict_next_prompt command without any pre-configured scope."
+commands.deny = ["predict_next_prompt"]

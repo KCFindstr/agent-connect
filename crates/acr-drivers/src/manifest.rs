@@ -39,6 +39,8 @@ pub struct DriverCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriverManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction: Option<crate::prediction::PredictionMode>,
     pub driver_id: String,
     pub harness: HarnessKind,
     pub display_name: String,

@@ -8,12 +8,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { readDemoArtifact } from "../../services/demo/demoArtifactContent";
 import { DEMO_ARTIFACTS } from "../../services/demo/seedWhiteboard";
 import { buildTauriArtifactFrameUrl } from "../../services/tauriBridge";
+import { resolveArtifactProvenance } from "./artifactProvenance";
 import {
   ArtifactCard,
   ArtifactList,
   artifactViewReducer,
   initialArtifactViewState,
-  resolveArtifactProvenance,
   shouldLoadArtifactContent,
   sortArtifactsNewestFirst,
 } from "./ArtifactCard";

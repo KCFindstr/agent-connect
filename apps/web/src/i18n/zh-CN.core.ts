@@ -594,7 +594,9 @@ export const zhCNCore = {
   "stats.account.session": "本次会话（按模型）",
   "stats.account.noHistory": "此 CLI 只报告额度，不报告 Token 历史。",
   "stats.account.unavailable": "此 CLI 尚未就绪，请在设置中检查。",
-  "stats.context.staleHidden": "已隐藏 {count} 条较早会话的记录",
+  "stats.context.subagent": "子代理",
+  "stats.context.past": "较早的会话（{count}）",
+  "stats.context.pastNote": "最后一次记录，不是当前用量",
 
   // ── history ───────────────────────────────────────────────
   "history.cliReviewer": "由 CLI 审批",

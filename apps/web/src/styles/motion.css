@@ -109,6 +109,13 @@
   }
 }
 
+/* Two short nudges that show a suggestion can be swiped in. */
+@keyframes pcr-swipe-hint {
+  50% {
+    translate: 5px 0;
+  }
+}
+
 @keyframes pcr-fade-out {
   from {
     opacity: 1;

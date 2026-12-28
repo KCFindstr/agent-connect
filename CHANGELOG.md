@@ -31,6 +31,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **Session Approvals and MCP Forms:** Claude Code tools and Codex MCP tools can now be approved for the rest of the session when the CLI offers it. Forms from MCP servers now appear as question cards with defaults, optional fields and input checks.
 - **Long-Press Menus:** On touch screens, press and hold a workbench tab, a character, a file card, a link or a changed file to open its right-click menu. Holding these, or a portrait to see its details, no longer brings up the browser's own image menu, link preview or text selection.
 - **Continue After a Usage Limit:** When a Claude Code or Codex agent stops at a usage limit, it continues the same conversation by itself once the limit resets, also after an app restart. The error card shows when, with a switch to turn this off and on again. A new prompt from you takes over instead.
+- **Next Prompt Suggestions:** When an agent finishes, the empty message box can suggest your next prompt in gray. Press Tab or the Right arrow to fill it in, or swipe right on a touch screen. Nothing is sent until you press Send. Settings has a switch for each CLI, and Antigravity's starts off because each suggestion uses about 16k input tokens.
 
 ### Changed
 
@@ -50,6 +51,8 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Grok's usage limit and the time it resets now show next to the other agents' limits.
 - An agent that messages a teammate learns at once when the message has to wait and why, such as a usage limit and the time it resets.
 - The badge on an agent's portrait and nameplate shows the logo of its CLI (Codex, Claude, Antigravity or Grok) instead of a letter.
+- Message cards between agents show whether each recipient's message is queued, delivered or failed, as your own messages do.
+- The chat of a Codex subagent shows how full its context window is. In Stats, the context page also lists earlier conversations with their last recorded value.
 - Quota bars show how much is left instead of how much is used. They turn amber at 30% left and red at 10%.
 - Chat, the Whiteboard, exports and agents use the nickname from Settings instead of the default Guild Master title.
 - New guilds start with a simpler room that includes the Coin Mint, and layout imports apply all at once or not at all.
@@ -65,6 +68,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - One-time Claude Code timers leave the background task bar after they run. Before, they stayed there as waiting and kept the agent's CLI process open.
 - Stop now also works while a prompt is still starting. Before, nothing happened and the prompt ran.
 - A stop request that arrives late no longer stops the next prompt or a turn the agent started itself.
+- The main chat, each subagent and Project Talk now show and stop only their own turn. Before, the main chat could stop a subagent the user was talking to. Subagent chats and Project Talk have their own stop button, and Project Talk shows the approvals it waits for.
 - The time until a usage limit resets no longer stays at an old value when you hover over an agent again after a few minutes.
 - A Whiteboard post to several agents shows once in the sender's chat, with every recipient, instead of once per recipient.
 - The portrait bar at the bottom of the Guildhouse no longer scrolls up and down, and its portraits stay inside the rounded or cut corners.
@@ -95,6 +99,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - ACP tool cards keep the right title and status, and reaching the turn request limit no longer counts as a failure.
 - Slash commands such as `/compact` look the same after a restart.
 - `@` and `#` suggestions work right after Chinese, Japanese, Thai and other text written without spaces.
+- The message box, chats, Project Talk and the Whiteboard agree on what counts as an `@` mention. `请问@Gemini，看看` and `(@Gemini)` reach the agent, and an `@Gemini` inside a link or an email address no longer does.
 - "Load older messages" keeps going until it reaches a message.
 
 ## [0.1.1] - 2026-12-15

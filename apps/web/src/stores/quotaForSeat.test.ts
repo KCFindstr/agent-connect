@@ -7,7 +7,7 @@ import type {
   SessionContextMetrics,
 } from "@acr/shared-types";
 
-import { isContextCurrent, liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "./selectors";
+import { childSessionContextFor, isContextCurrent, liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "./selectors";
 import { buildAgentHoverStats } from "../features/shared/AgentHoverCard";
 import { windowName } from "../features/stats/quotaMath";
 
@@ -187,6 +187,16 @@ export function runQuotaForSeatTests(): { passed: number } {
     liveSessionContextFor(ctxLedgers, "gem", companionOrFresh) === null,
     "seat without harnessSessionId hides context metrics",
   );
+  const codexSeat = seat("gem", "codex");
+  const child = { parentSeatId: "gem", childId: "child-1", nativeThreadId: "c1" };
+  assert(childSessionContextFor(ctxLedgers, codexSeat, resumedLive, child)?.contextTokensUsed === 99_000, "child gets its exact native thread context");
+  assert(childSessionContextFor(ctxLedgers, codexSeat, sleepingResumable, child)?.contextTokensUsed === 99_000, "child context survives a stopped resumable parent");
+  assert(childSessionContextFor(ctxLedgers, codexSeat, companionOrFresh, child) === null, "unknown parent session never guesses a child context");
+  assert(childSessionContextFor(ctxLedgers, codexSeat, resumedLive, { ...child, nativeThreadId: "other" }) === null, "another child is never substituted");
+  assert(childSessionContextFor(ctxLedgers, codexSeat, resumedLive, { ...child, parentSeatId: "other" }) === null, "another parent cannot claim the metric");
+  assert(childSessionContextFor(ctxLedgers, gemSeat, resumedLive, child) === null, "other harnesses do not use Codex child keys");
+  const fallbackChild = { ...child, childId: "c1", nativeThreadId: null };
+  assert(childSessionContextFor(ctxLedgers, codexSeat, resumedLive, fallbackChild)?.contextTokensUsed === 99_000, "child ID matches the driver fallback when native thread is absent");
   passed += 1;
   return { passed };
 }

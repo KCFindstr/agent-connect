@@ -1287,10 +1287,7 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
             .saturating_add(account_id.len())
             .saturating_add(64),
         DriverEvent::TurnTerminal { turn_id, outcome } => {
-            let extra = match outcome {
-                crate::protocol::TurnOutcome::Failed { error_message } => error_message.len(),
-                _ => 0,
-            };
+            let extra = outcome.failure_message().map_or(0, str::len);
             turn_id.len().saturating_add(extra)
         }
         DriverEvent::ReconciliationResult {

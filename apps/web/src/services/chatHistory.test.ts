@@ -180,6 +180,20 @@ export function runChatHistoryTests(): number {
   const t1Reply1: ChatWireEntry = { ...assistant, id: "asst-1", seq: 2, turnId: "t-1", text: "Part 1", truncated: false };
   const queuedOpAdmit: ChatWireEntry = { ...user, id: "op-2", seq: 3, turnId: "op-2", turnStatus: "streaming", text: "Follow-up", clientRequestId: "crq-t2", delivery: "queued" };
   const t1Reply2: ChatWireEntry = { ...assistant, id: "asst-2", seq: 4, turnId: "t-1", text: "Part 2", truncated: false };
+  const peer: ChatWireEntry = {
+    ...assistant, kind: "agent_exchange", direction: "from", id: "xchg:1:from", seq: 3,
+    fromSeatId: "peer", toSeatId: assistant.seatId, peerLabel: "Peer", text: "Hello", mode: "ask", delivery: "queued",
+  };
+  const receipt: ChatWireEntry = { ...peer, delivery: "delivered", seq: 5 };
+  let peers = upsertThreadEntry({}, threadKey, chatEntryForUi(peer));
+  peers = upsertThreadEntry(peers, threadKey, chatEntryForUi(t1Reply2));
+  check(peers[threadKey]?.[1]?.id === peer.id, "pending incoming exchange stays below new replies");
+  peers = upsertThreadEntry(peers, threadKey, chatEntryForUi(receipt));
+  const received = peers[threadKey]?.[1];
+  check(received?.kind === "agent_exchange" && received.delivery === "delivered" && received.seq === 5 &&
+    peers[threadKey]?.length === 2, "receipt repositions the existing incoming card once");
+  check(orderProjection.shouldPublish(peer) && orderProjection.shouldPublish(receipt) && !orderProjection.shouldPublish(peer),
+    "stale queued history cannot revert the receipt");
   const queuedOpDelivered: ChatWireEntry = { ...queuedOpAdmit, seq: 5, turnStatus: "completed", delivery: "delivered" };
   const t2Reply: ChatWireEntry = { ...assistant, id: "asst-3", seq: 6, turnId: "t-2", text: "Follow-up reply", truncated: false };
 

@@ -6,14 +6,14 @@
  */
 import { Columns2 } from "lucide-react";
 import type { ReactElement } from "react";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { PanelResizeHandle, cx, useResizableWidth } from "../../ui";
 import { WorkbenchActivityRail } from "./WorkbenchActivityRail";
-import { WorkbenchColumnGroup } from "./WorkbenchColumnGroup";
+import { WorkbenchColumnGroup, WorkbenchPanels } from "./WorkbenchColumnGroup";
 import type { WorkbenchHostActions } from "./WorkbenchPane";
 import { WorkbenchHostContext } from "./WorkbenchPane";
 import type { TabContextRequest } from "./WorkbenchTabBar";
@@ -53,12 +53,13 @@ function WorkbenchDivider({ leftWidthPx, rightWidthPx, getLeftWidth, onMoveTo, o
   );
 }
 
-function WorkbenchColumns({ onContextMenu }: { onContextMenu: (request: TabContextRequest) => void }): ReactElement {
+function WorkbenchColumns({ shown, onContextMenu }: { shown: boolean; onContextMenu: (request: TabContextRequest) => void }): ReactElement {
   const { t } = useI18n();
   const groups = useUiStore((state) => state.workbench.groups);
   const activeGroupId = useUiStore((state) => state.workbench.activeGroupId);
   const soloGroupId = useUiStore((state) => state.workbench.soloGroupId);
   const setActiveGroup = useUiStore((state) => state.setActiveWorkbenchGroup);
+  const idBase = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const width = useElementWidth(containerRef);
   const [resizing, setResizing] = useState(false);
@@ -98,33 +99,37 @@ function WorkbenchColumns({ onContextMenu }: { onContextMenu: (request: TabConte
 
   return (
     <div ref={containerRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex min-h-0 min-w-0 flex-1">
-        {groups.map((group) => {
-          const index = visible.findIndex((candidate) => candidate.id === group.id);
+      <div
+        className="grid min-h-0 min-w-0 flex-1 grid-rows-[auto_minmax(0,1fr)]"
+        style={{ gridTemplateColumns: visible.length === 1 ? "minmax(0,1fr)" : widths.map((px) => `${px}px`).join(` ${WORKBENCH_DIVIDER_PX}px `) }}
+      >
+        {visible.map((group, index) => {
           return (
             <Fragment key={group.id}>
               {index > 0 ? (
-                <WorkbenchDivider
-                  leftWidthPx={widths[index - 1] ?? 0}
-                  rightWidthPx={widths[index] ?? 0}
-                  getLeftWidth={() => readLayout().pixels[index - 1] ?? 0}
-                  onMoveTo={(next) => moveDivider(index - 1, next)}
-                  onDraggingChange={setResizing}
-                />
+                <div className="flex" style={{ gridColumn: 2 * index, gridRow: "1 / -1" }}>
+                  <WorkbenchDivider
+                    leftWidthPx={widths[index - 1] ?? 0}
+                    rightWidthPx={widths[index] ?? 0}
+                    getLeftWidth={() => readLayout().pixels[index - 1] ?? 0}
+                    onMoveTo={(next) => moveDivider(index - 1, next)}
+                    onDraggingChange={setResizing}
+                  />
+                </div>
               ) : null}
               <WorkbenchColumnGroup
+                shown={shown}
                 group={group}
-                hidden={index < 0}
+                index={index}
+                idBase={idBase}
                 active={group.id === (activeGroupId ?? visible[0]?.id)}
                 multi={visible.length > 1}
-                widthPx={widths[index] ?? 0}
-                fill={visible.length === 1}
-                resizing={resizing}
                 onContextMenu={onContextMenu}
               />
             </Fragment>
           );
         })}
+        <WorkbenchPanels groups={groups} visible={shown && width > 0 ? visible : []} widths={widths} idBase={idBase} resizing={resizing} />
       </div>
       {hiddenCount > 0 ? (
         <div className="flex flex-none items-center justify-end border-t border-gold/40 bg-vellum/60 px-2 py-1">
@@ -161,9 +166,9 @@ function SnapOverlay(): ReactElement {
   );
 }
 
-function WorkbenchShell({ fullscreen, onContextMenu }: { fullscreen: boolean; onContextMenu: (request: TabContextRequest) => void }): ReactElement {
+function WorkbenchShell({ shown, fullscreen, onContextMenu }: { shown: boolean; fullscreen: boolean; onContextMenu: (request: TabContextRequest) => void }): ReactElement {
   const { t } = useI18n();
-  const bandPx = useHudTopBandPx(fullscreen);
+  const bandPx = useHudTopBandPx(shown && fullscreen);
   const { width: viewportWidth } = useViewport();
   const dockedWidthPx = useUiStore((state) => state.workbench.dockedWidthPx);
   const setDockedWidth = useUiStore((state) => state.setWorkbenchDockedWidth);
@@ -204,7 +209,7 @@ function WorkbenchShell({ fullscreen, onContextMenu }: { fullscreen: boolean; on
           <PanelResizeHandle variant="edge-seam" label={t("common.resizePanel")} value={shownWidth} min={Math.min(WORKBENCH_MIN_DOCKED_WIDTH_PX, maxLive)} max={maxLive} handleProps={handleProps} />
         )}
         <div className={cx("pcr-workbench-frame flex min-h-0 min-w-0 flex-1 overflow-clip rounded-[inherit]", !fullscreen && dragging && "pointer-events-none select-none")}>
-          <WorkbenchColumns onContextMenu={onContextMenu} />
+          <WorkbenchColumns shown={shown} onContextMenu={onContextMenu} />
           <WorkbenchActivityRail />
         </div>
       </aside>
@@ -258,10 +263,14 @@ export function GuildWorkbench({ onFocusSeat, onFocusCampusSeat, onFocusProject 
     if (hydratedSnapshot) useUiStore.getState().pruneWorkbenchForSnapshot(hydratedSnapshot);
   }, [hydratedSnapshot]);
 
-  if (!visible) return null;
+  const contentGen = useGuildStore((state) => state.contentGen);
+  const hasTabs = useUiStore((state) => state.workbench.groups.length > 0);
+  if (!hasTabs) return null;
   return (
     <WorkbenchHostContext.Provider value={host}>
-      <WorkbenchShell fullscreen={fullscreen} onContextMenu={setMenu} />
+      <div className={visible ? "contents" : "hidden"}>
+        <WorkbenchShell key={contentGen} shown={visible} fullscreen={fullscreen} onContextMenu={setMenu} />
+      </div>
       <WorkbenchTabContextMenu request={menu} onClose={closeMenu} />
     </WorkbenchHostContext.Provider>
   );

@@ -6,7 +6,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
-import { chatEntryKey, isNonActiveUserEntry } from "../../services/chatHistory";
+import { chatEntryKey, isInactiveTimelineEntry } from "../../services/chatHistory";
 import { PanelErrorBoundary, cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
@@ -220,7 +220,7 @@ export function ChatTimeline({
     const suppressedIds = suppressedPeerMessageToolIds(entries);
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
-      if (entry && entry.kind !== "status" && !isNonActiveUserEntry(entry) && !suppressedIds.has(entry.id)) {
+      if (entry && entry.kind !== "status" && !isInactiveTimelineEntry(entry) && !suppressedIds.has(entry.id)) {
         return chatEntryKey(entry);
       }
     }
@@ -485,7 +485,7 @@ export function ChatTimeline({
     let visibleAfter = 0;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
-      if (!entry || entry.kind === "status" || isNonActiveUserEntry(entry)) continue;
+      if (!entry || entry.kind === "status" || isInactiveTimelineEntry(entry)) continue;
       if (chatEntryKey(entry) === prevTail) {
         prevIndex = i;
         break;

@@ -17,9 +17,9 @@ import type {
   WhiteboardArtifact,
 } from "@acr/shared-types";
 
-import { resolveMention, type MentionDirectoryEntry } from "../../../services/mentions";
+import { ARTIFACT_LEAD, mentionStarts, mentionToken, resolveMention, urlEnd, type MentionDirectoryEntry } from "../../../services/mentions";
 import { isAllowedExternalUrl } from "../../../services/externalLinks";
-import { mentionText } from "./attachmentModel";
+import { mentionText, namesFileAt } from "./attachmentModel";
 import type { ArtifactDraftRef, DraftImageAnnotation, DraftLineComment } from "./drafts";
 
 export type DraftHighlight = { start: number; end: number; kind: "command" | "mention" | "file" | "link" };
@@ -38,21 +38,28 @@ export function draftHighlights(
     const start = text.length - text.trimStart().length;
     spans.push({ start, end: start + command.length, kind: "command" });
   }
-  const paths = new Set(files.map(mentionText));
-  for (const match of text.matchAll(/https?:\/\/[^\s<>"'`，。！？；、（）【】“”]+|@"[^"\n]+"|@[^\s@]+/giu)) {
+  const mentions = new Set(mentionStarts(text));
+  const marks = /https?:\/\/|@/giu;
+  for (let match = marks.exec(text); match; match = marks.exec(text)) {
     const start = match.index;
-    if (match[0].startsWith("@")) {
-      const token = match[0].replace(/[.,!?;:，。！？；：]+$/u, "");
-      const file = paths.has(token);
-      if (!file && !resolveMention(token.slice(1), directory, projectId)) continue;
-      spans.push({ start, end: start + token.length, kind: file ? "file" : "mention" });
+    let end = start;
+    if (match[0] === "@") {
+      const file = files.find((path) => namesFileAt(text, start, path));
+      if (file !== undefined) {
+        end = start + mentionText(file).length;
+        spans.push({ start, end, kind: "file" });
+      } else if (mentions.has(start)) {
+        const token = mentionToken(text, start);
+        if (!resolveMention(token, directory, projectId)) continue;
+        end = start + 1 + token.length;
+        spans.push({ start, end, kind: "mention" });
+      }
     } else {
-      let url = match[0].replace(/[.,!?;:\]}]+$/u, "");
-      // Exclude Markdown closing delimiters but keep balanced URL parentheses.
-      const extra = url.split(")").length - url.split("(").length;
-      if (extra > 0) url = url.replace(/\)+$/u, (tail) => tail.slice(extra));
+      end = urlEnd(text, marks.lastIndex);
+      const url = text.slice(start, end).replace(/[.,!?;:\]}]+$/u, "");
       if (isAllowedExternalUrl(url)) spans.push({ start, end: start + url.length, kind: "link" });
     }
+    marks.lastIndex = Math.max(marks.lastIndex, end);
   }
   return spans;
 }
@@ -78,49 +85,20 @@ export function attributedContextBlockBytes(block: AttributedContextBlock): numb
   return utf8Bytes(block.sourceKind) + utf8Bytes(block.sourceLabel) + utf8Bytes(block.content);
 }
 
-// A trigger character needs a space before it after letters and digits of scripts that
-// separate words with spaces, and after ASCII punctuation, so `name@example.com` and
-// `issue#42` stay plain text. It needs none after scripts written without spaces between
-// words, or after non-ASCII punctuation and symbols such as `，` `。` `「` or an emoji.
-const NO_SPACE_SCRIPTS = [
-  "Han",
-  "Hiragana",
-  "Katakana",
-  "Bopomofo",
-  "Yi",
-  "Thai",
-  "Lao",
-  "Khmer",
-  "Myanmar",
-  "Tibetan",
-  "Tai_Le",
-  "New_Tai_Lue",
-  "Tai_Tham",
-  "Tai_Viet",
-  "Javanese",
-  "Balinese",
-]
-  .map((script) => `\\p{Script=${script}}`)
-  .join("");
-// The Japanese long vowel mark (and its halfwidth form) belongs to no script of its own.
-const TOKEN_LEAD_EXTRA = "\\u30FC\\uFF70";
-const TOKEN_LEAD = `(^|\\s|[${NO_SPACE_SCRIPTS}${TOKEN_LEAD_EXTRA}]|(?![\\u0000-\\u007F])[\\p{P}\\p{S}])`;
-const MENTION_TOKEN = new RegExp(`${TOKEN_LEAD}@([^\\s@]*)$`, "u");
-const ARTIFACT_TOKEN = new RegExp(`${TOKEN_LEAD}#([^\\s#]*)$`, "u");
+const ARTIFACT_TOKEN = new RegExp(`${ARTIFACT_LEAD}#([^\\s#]*)$`, "u");
 
 /** Token under the caret: a leading `/command` (before the first space), an `@handle`, or a `#artifact` trigger. */
 export function detectToken(value: string, caret: number): ComposerToken {
   const safeCaret = Math.min(Math.max(0, caret), value.length);
   const before = value.slice(0, safeCaret);
   if (/^\/\S*$/.test(before)) return { kind: "command", query: before.slice(1).toLowerCase() };
-  const mention = MENTION_TOKEN.exec(before);
-  if (mention) {
-    const query = mention[2] ?? "";
-    return { kind: "mention", query: query.toLowerCase(), start: safeCaret - query.length - 1, end: safeCaret };
+  const start = before.lastIndexOf("@");
+  if (start !== -1 && !/\s/u.test(before.slice(start)) && mentionStarts(before).at(-1) === start) {
+    return { kind: "mention", query: before.slice(start + 1).toLowerCase(), start, end: safeCaret };
   }
   const artifact = ARTIFACT_TOKEN.exec(before);
   if (artifact) {
-    const query = artifact[2] ?? "";
+    const query = artifact[1] ?? "";
     return { kind: "artifact", query: query.toLowerCase(), start: safeCaret - query.length - 1, end: safeCaret };
   }
   return { kind: "none" };
@@ -130,8 +108,6 @@ function commandRank(entry: CommandEntry, query: string): number {
   const spelling = entry.nativeSpelling.replace(/^\//, "").toLowerCase();
   if (spelling === query) return 0;
   if (spelling.startsWith(query)) return 1;
-  if (entry.displayName.toLowerCase().includes(query)) return 2;
-  if ((entry.description ?? "").toLowerCase().includes(query)) return 3;
   return -1;
 }
 

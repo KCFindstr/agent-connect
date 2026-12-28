@@ -14,7 +14,7 @@ import { findRuntime, liveSeats, useChatUnreadStore, useGuildStore, useSeatAppro
 import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph, seatVisualFamily } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { SeatModelButton } from "../agents";
-import { canInterrupt } from "../inspector/useSeatControls";
+import { canInterrupt } from "../inspector/seatStopTarget";
 import { QuotaRows, useSeatQuota } from "../shared/AgentHoverCard";
 import { goToPocketTab } from "./pocketStore";
 

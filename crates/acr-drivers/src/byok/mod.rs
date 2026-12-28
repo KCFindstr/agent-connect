@@ -242,6 +242,7 @@ impl ByokApiDriver {
 
         Self {
             manifest: DriverManifest {
+                prediction: None,
                 driver_id: "byok-rest-sse".to_string(),
                 harness: HarnessKind::Byok,
                 display_name: "BYOK Direct API (OpenAI / Anthropic / Gemini)".to_string(),

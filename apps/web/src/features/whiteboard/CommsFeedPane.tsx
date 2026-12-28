@@ -33,7 +33,6 @@ import { mergeFeedPosts, reconcileOlderPosts, unseenPostCount } from "./commsFee
 import { commsFilterCounts, guildPostsForFilter, noticeCoins, noticeGift, noticeLine, noticeNote, noticeSeats, noticeSegments, noticeTone, readNotice } from "./whiteboardNotices";
 import {
   type WhiteboardChannelFilter,
-  useWhiteboardDraftStore,
   whiteboardPostAuthorDisplay,
   whiteboardPostAuthorSeatId,
 } from "./whiteboardDrafts";
@@ -346,11 +345,8 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
   const interactive = useCanOpenRichTargets();
   const loadWhiteboardPostsPage = useGuildStore((state) => state.loadWhiteboardPostsPage);
   const nativeTeam = pod.collaborationMode === "native_team";
-  const storedFilter = useWhiteboardDraftStore((state) => state.commsFilterByPod[pod.id]);
-  const setStoredFilter = useWhiteboardDraftStore((state) => state.setCommsFilter);
-  // Native Team keeps the Guild discussion closed; only the read-only Notices view joins the native feed.
-  const filter: ChannelFilter = nativeTeam ? (storedFilter === "notices" ? "notices" : "native") : (storedFilter ?? "all");
-  const setFilter = useCallback((next: ChannelFilter) => setStoredFilter(pod.id, next), [pod.id, setStoredFilter]);
+  const [storedFilter, setFilter] = useState<ChannelFilter>("all");
+  const filter = nativeTeam && storedFilter !== "notices" ? "native" : storedFilter;
   // Track older history and exhaustion per channel so an older native post in "All" never skips unpaged guild posts.
   const [olderGuildPosts, setOlderGuildPosts] = useState<readonly WhiteboardFeedPost[]>([]);
   const [olderNativePosts, setOlderNativePosts] = useState<readonly WhiteboardFeedPost[]>([]);
@@ -382,20 +378,10 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
     setWindowSeen({ podId: pod.id, guild: guildPosts, native: nativePosts });
   }
 
+  const lastFilter = useRef(filter);
   useEffect(() => {
-    setOlderGuildPosts([]);
-    setOlderNativePosts([]);
-    setExhaustedGuild(false);
-    setExhaustedNative(false);
-    setLoadingOlder(false);
-    setIsAwayFromBottom(false);
-    setSeenThroughSeq(null);
-    nearBottomRef.current = true;
-    initialPinnedRef.current = false;
-    lastNewestSeqRef.current = null;
-  }, [pod.id]);
-
-  useEffect(() => {
+    if (lastFilter.current === filter) return;
+    lastFilter.current = filter;
     setIsAwayFromBottom(false);
     setSeenThroughSeq(null);
     nearBottomRef.current = true;

@@ -39,11 +39,11 @@ export function hasWorkbenchTabDrag(): boolean {
 }
 
 /** Moves the dragged tab to the end of `group` (a drop on a column's pane rather than on its tab strip). */
-export function dropWorkbenchTabDragOnGroup(group: WorkbenchGroup): void {
+export function dropWorkbenchTabDragOnGroup(groupId: string): void {
   const drag = activeDrag;
   activeDrag = null;
-  if (!drag || drag.groupId === group.id) return;
-  useUiStore.getState().moveWorkbenchTab(drag.groupId, drag.tabId, group.id);
+  if (!drag || drag.groupId === groupId) return;
+  useUiStore.getState().moveWorkbenchTab(drag.groupId, drag.tabId, groupId);
 }
 
 interface DropMark {
@@ -194,6 +194,7 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
 }
 
 export interface WorkbenchTabBarProps {
+  shown: boolean;
   group: WorkbenchGroup;
   groupActive: boolean;
   /** Shared `id` base so the active pane can be tied to its tab for assistive tech. */
@@ -205,7 +206,7 @@ export function tabDomIdOf(idBase: string, tabId: string): string {
   return `${idBase}-tab-${tabId}`;
 }
 
-export function WorkbenchTabBar({ group, groupActive, idBase, onContextMenu }: WorkbenchTabBarProps): ReactElement {
+export function WorkbenchTabBar({ shown, group, groupActive, idBase, onContextMenu }: WorkbenchTabBarProps): ReactElement {
   const { t } = useI18n();
   const moveTab = useUiStore((state) => state.moveWorkbenchTab);
   const focusTab = useUiStore((state) => state.focusWorkbenchTab);
@@ -214,6 +215,9 @@ export function WorkbenchTabBar({ group, groupActive, idBase, onContextMenu }: W
   const availability = { hasSeat, hasPod };
   const [mark, setMark] = useState<DropMark | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
+  useEffect(() => {
+    if (!shown) setPlusOpen(false);
+  }, [shown]);
   const tabListRef = useRef<HTMLDivElement>(null);
   const plusRef = useRef<HTMLButtonElement>(null);
   const menuId = useId();

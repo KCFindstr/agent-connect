@@ -42,9 +42,10 @@ import { useActivityStore } from "../activityStore";
 import { useAgentPresence } from "../agentPresenceStore";
 import { incomingToastKey, isNotifiableAgentMessage, useChatUnreadStore } from "../chatUnreadStore";
 import { useWhiteboardDraftStore } from "../../features/whiteboard/whiteboardDrafts";
-import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeActions";
+import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeSync";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
 import { useBtwStore } from "../btwStore";
+import { usePromptPredictionStore } from "../promptPredictionStore";
 import { bindCoinScope, useCoinStore } from "../coinStore";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals, findSeat, userNickname } from "../selectors";
@@ -289,6 +290,7 @@ export function createConnectionActions(
     dismissRemoteLocaleSync();
     useWhiteboardDraftStore.getState().resetAll();
     useBtwStore.getState().resetAll();
+    usePromptPredictionStore.getState().reset();
     useCoinStore.getState().reset();
     return {
       snapshot: null,
@@ -458,12 +460,14 @@ export function createConnectionActions(
       countNewActivityUnreadKey = null;
       useActivityStore.getState().reset();
       useChatUnreadStore.getState().reset();
+      usePromptPredictionStore.getState().reset();
     } else if (sameTransientReconnect) {
       countNewActivityUnreadKey = scopeKeyOf(activeSessionGen, incoming.daemonEpoch);
     } else if (hadPreservedActivity || (scopeChanged && current !== null)) {
       countNewActivityUnreadKey = null;
       useActivityStore.getState().reset();
       useChatUnreadStore.getState().reset();
+      usePromptPredictionStore.getState().reset();
     }
     if (scopeChanged || epochChanged || trackedEpoch === null || trackedEpoch !== incoming.daemonEpoch) {
       highestProjectRevision.clear();
@@ -752,6 +756,10 @@ export function createConnectionActions(
       case "btw_updated":
         useBtwStore.getState().applyBtwEvent(event);
         return;
+      case "settings_updated":
+        // A device that may not read the settings still learns which CLIs suggest prompts.
+        if (usePromptPredictionStore.getState().capabilities !== null) void usePromptPredictionStore.getState().loadCapabilities();
+        return;
       case "seat_background_tasks_updated":
         set((state) => {
           if (!state.snapshot?.runtimes.some((runtime) => runtime.seatId === event.seatId)) return state;
@@ -819,7 +827,10 @@ export function createConnectionActions(
         });
         return;
       case "seat_rewound": {
-        if (event.daemonEpoch !== get().confirmedEpoch || !event.conversation) return;
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        // Undoing only the files outdates the suggestion too.
+        usePromptPredictionStore.getState().forgetPrediction(event.seatId);
+        if (!event.conversation) return;
         const dedupeKey = `${event.daemonEpoch}:${event.seatId}:${event.turnId}`;
         const nowMs = Date.now();
         const priorMs = recentRewindEvents.get(dedupeKey);
@@ -1237,7 +1248,7 @@ export function createConnectionActions(
         companionDevices,
       };
     });
-    if (!flushPendingLocale()) {
+    if (!flushPendingLocale(get())) {
       adoptDaemonLocale(client.mode, settings, (locale) => {
         void get().updateSettings({ locale });
       });

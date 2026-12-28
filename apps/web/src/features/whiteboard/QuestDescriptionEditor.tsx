@@ -7,6 +7,7 @@ import { AtSign, Hash, Loader2, Paperclip } from "lucide-react";
 import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement } from "react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
+import { useViewResource } from "../../ui/lib/RetainedView";
 import { useImeGuard, useRegisterFocusScope } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { MentionDirectoryEntry } from "../../services";
@@ -144,7 +145,7 @@ export function QuestDescriptionEditor({
   const onUploadingChangeRef = useRef(onUploadingChange);
   onUploadingChangeRef.current = onUploadingChange;
 
-  useEffect(() => {
+  useViewResource(() => {
     mountedRef.current = true;
     const urls = pendingUrlsRef.current;
     return () => {

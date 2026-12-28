@@ -193,12 +193,12 @@ export function resolveMarkdownRefs(
         if (entry) mentions.set(ref.key, seatRef(entry, ""));
         continue;
       }
-      const full = ref.fullHandle ? resolveMention(ref.fullHandle, scoped) : null;
+      const full = ref.fullHandle ? resolveMention(ref.fullHandle, scoped, projectId) : null;
       if (full && ref.fullHandle) {
         mentions.set(ref.key, seatRef(full, ref.fullHandle.slice(ref.handle.length)));
         continue;
       }
-      const bare = resolveMention(ref.handle, scoped) ?? scoped.find((candidate) => candidate.seat.seatId === ref.handle) ?? null;
+      const bare = resolveMention(ref.handle, scoped, projectId);
       if (bare) {
         // Only hide the continuation when it really is this seat's pod slug.
         const tail = ref.fullHandle ? ref.fullHandle.slice(ref.handle.length) : "";

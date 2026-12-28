@@ -6,7 +6,7 @@
 import type { ProjectId, ProjectPod } from "@acr/shared-types";
 import { Hammer, MessagesSquare, Pin, ScrollText, TriangleAlert, Users } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useEffect, useId, useMemo } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
@@ -16,7 +16,7 @@ import { CollaborationModeChip, GuildBadge, GuildButton, GuildPanel, GuildTabs, 
 import { CommsFeedPane } from "./CommsFeedPane";
 import { PinnedArtifactsPane } from "./PinnedArtifactsPane";
 import { QuestChecklistPane } from "./QuestChecklistPane";
-import { type WhiteboardPaneTab, useWhiteboardDraftStore } from "./whiteboardDrafts";
+import type { WhiteboardPaneTab } from "./whiteboardDrafts";
 
 type Pane = WhiteboardPaneTab;
 
@@ -73,11 +73,7 @@ export function WhiteboardView({ podId, layout, onSelectPod, onPlaceBoard }: Whi
   const boards = useGuildStore((state) => state.whiteboardsByProject);
   const refreshWhiteboard = useGuildStore((state) => state.refreshWhiteboard);
   const canBuild = useGuildStore((state) => state.capabilities.buildEdit);
-  const pane = useWhiteboardDraftStore((state) => (podId ? (state.paneByPod[podId] ?? "comms") : "comms"));
-  const setStoredPane = useWhiteboardDraftStore((state) => state.setPane);
-  const setPane = (next: Pane): void => {
-    if (podId) setStoredPane(podId, next);
-  };
+  const [pane, setPane] = useState<Pane>("comms");
   const pods = useMemo(() => (snapshot?.projects ?? []).filter((candidate) => candidate.orphanedAt === null), [snapshot]);
   const pod = pods.find((candidate) => candidate.id === podId) ?? null;
   const board = podId ? boards[podId] : undefined;
@@ -126,35 +122,27 @@ export function WhiteboardView({ podId, layout, onSelectPod, onPlaceBoard }: Whi
       ) : null}
       <div className={cx("min-h-0 flex-1", layout === "columns" ? "grid grid-cols-3 gap-3" : "flex flex-col")}>
         {paneItems.map((item) => {
-          const content = <PaneContent pane={item.id} pod={pod} board={board} />;
-          if (layout === "tabs") {
-            return (
-              <div
-                key={item.id}
-                role="tabpanel"
-                id={tabPanelDomId(idBase, item.id)}
-                aria-labelledby={tabDomId(idBase, item.id)}
-                hidden={item.id !== pane}
-                tabIndex={0}
-                className={cx("flex min-h-0 min-w-0 flex-1 flex-col", item.id !== pane && "hidden")}
-              >
-                {content}
-              </div>
-            );
-          }
+          const tabbed = layout === "tabs";
+          const hidden = tabbed && item.id !== pane;
           return (
             <GuildPanel
               key={item.id}
+              role={tabbed ? "tabpanel" : undefined}
+              id={tabbed ? tabPanelDomId(idBase, item.id) : undefined}
+              aria-labelledby={tabbed ? tabDomId(idBase, item.id) : undefined}
+              hidden={hidden}
+              tabIndex={tabbed ? 0 : undefined}
               variant="vellum"
-              padding="sm"
+              padding={tabbed ? "none" : "sm"}
               flourishes={false}
-              title={item.label}
+              title={tabbed ? undefined : item.label}
               headerIcon={PANE_ICON[item.id]}
               headingLevel={3}
-              className="min-h-0"
+              unstyled={tabbed}
+              className={cx("min-h-0 min-w-0", tabbed && (hidden ? "hidden" : "flex flex-1 flex-col"))}
               bodyClassName="flex min-h-0 flex-1 flex-col"
             >
-              {content}
+              <PaneContent pane={item.id} pod={pod} board={board} />
             </GuildPanel>
           );
         })}

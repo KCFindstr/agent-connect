@@ -8,7 +8,9 @@ import { DaemonClientError } from "../services/errors";
 import { tauriInvoke } from "../services/tauriBridge";
 import { getClient, reportError } from "./guild/support";
 import { useGuildStore } from "./guildStore";
-import type { GuildDataState } from "./guild/types";
+import { selectConfirmedRemotePolicy } from "./guild/remotePolicy";
+
+export { selectConfirmedRemotePolicy, selectConfirmedRequireStepUp } from "./guild/remotePolicy";
 
 /** Daemon-issued pairing challenge as displayed in Settings. */
 export interface PairingChallenge {
@@ -162,27 +164,6 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
     },
   };
 });
-
-/**
- * Single authoritative selector for the confirmed remote approval policy (P1 #2):
- * - On live Companion: ONLY `state.remoteApprovalPolicy` from an accepted `CompanionCampusSnapshot`
- *   (`null` while unconfirmed -> fail closed, never trusting `/settings` or local defaults).
- * - On desktop / demo: ONLY `state.confirmedSettings?.remoteApprovalPolicy` (never unconfirmed
- *   optimistic settings).
- */
-export function selectConfirmedRemotePolicy(state: GuildDataState): RemoteApprovalPolicy | null {
-  if (state.transportMode === "companion") return state.remoteApprovalPolicy;
-  return state.confirmedSettings?.remoteApprovalPolicy ?? state.remoteApprovalPolicy;
-}
-
-/**
- * Single authoritative selector for `requireStepUpForHighRisk` (P1 #3):
- * - On live Companion: ONLY `state.requireStepUpForHighRisk` from an accepted snapshot (`null` fails closed).
- * - On desktop / demo preview: returns `null`.
- */
-export function selectConfirmedRequireStepUp(state: GuildDataState): boolean | null {
-  return state.transportMode === "companion" ? state.requireStepUpForHighRisk : null;
-}
 
 /**
  * Effective remote approval policy for UI rendering:

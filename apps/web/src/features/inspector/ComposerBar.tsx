@@ -4,7 +4,7 @@
  * optional starter-template chips that prefill the draft.
  * The field auto-expands with its content: 2 rows up to ~6 in the drawers, 1 row up to ~4 when `compact`.
  * Below it: files, the agent's model and approval mode. Above it: the queue. With nothing typed, the send button stops
- * a running turn.
+ * this conversation's running turn. In a seat's own chat, an empty field can show a suggested next prompt.
  */
 import type { DispatchTarget, QuickPromptTemplate, SeatId } from "@acr/shared-types";
 import { ArchiveRestore, ListPlus, MessageCircleQuestion, Paperclip, SendHorizontal, Sparkles, Square, Type } from "lucide-react";
@@ -12,7 +12,7 @@ import type { DragEvent, ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore, useSeat, useUiStore } from "../../stores";
+import { useSeat, useUiStore } from "../../stores";
 import { GuildButton, cx } from "../../ui";
 import { ArtifactSuggestions } from "./composer/ArtifactSuggestions";
 import { DraftFiles } from "./composer/AttachmentStrip";
@@ -23,9 +23,11 @@ import { ComposerToolbar } from "./composer/ComposerToolbar";
 import { DraftHighlights } from "./composer/DraftHighlights";
 import { DraftContextStrip } from "./composer/DraftContextStrip";
 import { MentionSuggestions } from "./composer/MentionSuggestions";
+import { PromptPredictionLayer } from "./composer/PromptPredictionLayer";
 import { QueuedPrompts, useQueuedPrompts } from "./composer/QueuedPrompts";
 import { useAutosizeTextarea } from "./composer/useAutosizeTextarea";
 import { useComposer } from "./composer/useComposer";
+import { usePromptPrediction } from "./composer/usePromptPrediction";
 
 const STASH_PREVIEW_MAX_CHARS = 36;
 
@@ -73,11 +75,12 @@ export function ComposerBar({
   const seatId = target.kind === "seat" ? target.seatId : null;
   const seat = useSeat(seatId);
   const queued = useQueuedPrompts(seatId);
+  const prediction = usePromptPrediction(target, composer, queued.length === 0);
+  const predictionId = `${listId}-prediction`;
   const [dragging, setDragging] = useState(false);
   const { attachments } = composer;
-  const canStop = useGuildStore((state) => state.capabilities.interruptTurn);
-  const interruptSeat = useGuildStore((state) => state.interruptSeat);
-  const stopping = !compact && composer.running && composer.empty && canStop && seatId !== null;
+  const stop = !compact && composer.empty ? composer.stop : null;
+  const stopping = stop !== null;
   // `/btw` never waits in the queue: it runs at once beside the turn, so it never reads "Queue".
   const SendIcon = stopping ? Square : composer.wouldAskBtw ? MessageCircleQuestion : composer.running ? ListPlus : SendHorizontal;
   const sendLabel = stopping
@@ -220,17 +223,22 @@ export function ComposerBar({
           <textarea
             ref={composer.textareaRef}
             {...composer.inputProps}
+            onKeyDown={(event) => {
+              if (!prediction?.onKeyDown(event)) composer.inputProps.onKeyDown(event);
+            }}
             rows={compact ? 1 : 2}
             autoFocus={autoFocus}
             placeholder={placeholder}
             aria-label={t("composer.label")}
+            aria-describedby={prediction ? predictionId : undefined}
             aria-autocomplete="list"
             aria-expanded={open}
             aria-controls={open ? listId : undefined}
             aria-activedescendant={composer.suggestionCount > 0 ? `${listId}-${activeIndex}` : undefined}
             className={cx(
               "pcr-scroll block w-full resize-none rounded-2xl border-2 border-gold bg-parchment-elevated px-3 py-2 text-[14px] leading-normal text-ink shadow-xs outline-none",
-              "placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40",
+              prediction ? "placeholder:text-transparent" : "placeholder:text-ink-muted",
+              "focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40",
               compact ? "max-h-[6.5rem]" : "min-h-[3.75rem] max-h-[10.5rem]",
               dragging && "border-sky ring-[3px] ring-sky/40",
             )}
@@ -238,6 +246,15 @@ export function ComposerBar({
           {composer.highlights.length > 0 && (
             <DraftHighlights input={composer.textareaRef} text={composer.value} highlights={composer.highlights} />
           )}
+          {prediction ? (
+            <PromptPredictionLayer
+              key={prediction.text}
+              input={composer.textareaRef}
+              text={prediction.text}
+              describeId={predictionId}
+              onAccept={prediction.accept}
+            />
+          ) : null}
         </div>
         <GuildButton
           variant={stopping ? "rose" : "sky"}
@@ -247,7 +264,7 @@ export function ComposerBar({
           title={sendLabel}
           loading={composer.busy}
           disabled={!stopping && !composer.canSend}
-          onClick={stopping && seatId !== null ? () => void interruptSeat(seatId) : composer.submit}
+          onClick={stop ?? composer.submit}
         >
           <SendIcon fill={stopping ? "currentColor" : "none"} />
         </GuildButton>

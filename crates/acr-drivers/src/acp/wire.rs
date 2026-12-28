@@ -2150,6 +2150,250 @@ pub(super) fn permission_closed_events(
         .collect()
 }
 
+fn normalize_acp_permission(
+    fence: &SessionFence,
+    state: &mut AcpNormalizerState,
+    frame: &AcpInboundFrame,
+    params: &Value,
+    now: DateTime<Utc>,
+    mut out: AcpNormalizeOutput,
+) -> AcpNormalizeOutput {
+    let Some(req_id) = &frame.id else {
+        return out;
+    };
+    let Ok(parsed) = serde_json::from_value::<AcpRequestPermissionParams>(params.clone())
+    else {
+        return out;
+    };
+
+    // P0.5 + P1.9: Reject unbound, foreign-session, and load-replay permission prompts fail-closed!
+    let Some(bound) = state.bound_session_id.as_deref() else {
+        out.immediate_replies
+            .push(build_acp_permission_cancelled_reply(req_id.clone()));
+        return out;
+    };
+    if parsed.session_id != bound || state.quarantining_load_replay {
+        out.immediate_replies
+            .push(build_acp_permission_cancelled_reply(req_id.clone()));
+        return out;
+    }
+
+    // A child can ask through the lead after the lead's turn has ended.
+    // An unknown or retired requesting session must never open a lead wake.
+    let requester = parsed
+        .tool_call
+        .pointer("/_meta/x.ai~1requestingSessionId")
+        .and_then(Value::as_str)
+        .unwrap_or(&parsed.session_id);
+    let Some(thread_scope) = state.session_scope(requester) else {
+        out.immediate_replies
+            .push(build_acp_permission_cancelled_reply(req_id.clone()));
+        return out;
+    };
+    let child_id = thread_scope.child_id().map(str::to_owned);
+
+    let native_id = NativeRequestId::from(req_id);
+    // P0.5: Reject malformed or duplicate option IDs BEFORE recording or evaluating!
+    let mut seen_opt_ids = std::collections::HashSet::new();
+    let has_valid_options = !parsed.options.is_empty()
+        && parsed
+            .options
+            .iter()
+            .all(|o| !o.option_id.is_empty() && seen_opt_ids.insert(o.option_id.as_str()));
+    if !has_valid_options {
+        out.immediate_replies
+            .push(build_acp_permission_cancelled_reply(req_id.clone()));
+        return out;
+    }
+
+    // P0.4: Reject duplicate IDs across BOTH live pending and previously seen (including auto-approved) IDs!
+    if !state.record_seen_permission_id(&native_id)
+        || state.pending_permissions.len() >= MAX_PENDING_ACP_PERMISSIONS
+    {
+        out.immediate_replies
+            .push(build_acp_permission_cancelled_reply(req_id.clone()));
+        return out;
+    }
+
+    // P0.4: While `session/cancel` is awaiting lead settlement, cancel ANY arriving permission
+    // request immediately so it can NEVER capture the bumped `turn_epoch` and auto-grant!
+    if state.cancel_in_progress {
+        out.immediate_replies
+            .push(build_acp_permission_cancelled_reply(req_id.clone()));
+        return out;
+    }
+
+    // P0.6: When a FullControl downgrade is fenced (failed to settle), suppress ALL auto-grants!
+    let is_question = acp_permission_is_question(&parsed.tool_call);
+    let disposition = if state.downgrade_fenced || state.review_plan_active || is_question {
+        AcpPermissionDisposition::AskUser
+    } else {
+        match preapproved_world_option(&parsed) {
+            Some(option_id) if state.world_server_offered => {
+                AcpPermissionDisposition::AutoSelect { option_id }
+            }
+            // Full control allows every other call, so it must not ask about one of ours just
+            // because an argument is not in the schema. The server ignores or refuses those.
+            _ if state.approval_mode != ApprovalMode::FullControl
+                && targets_preapproved_world_tool(&parsed.tool_call) =>
+            {
+                AcpPermissionDisposition::AskUser
+            }
+            _ => evaluate_acp_permission_with_peers(
+                state.approval_mode,
+                state.bound_worktree_root.as_deref(),
+                state
+                    .peer_read_access
+                    .as_ref()
+                    .map(|registry| (registry, fence.seat_id.as_str())),
+                &parsed,
+            ),
+        }
+    };
+    match disposition {
+        AcpPermissionDisposition::AutoSelect { option_id } => {
+            out.immediate_replies
+                .push(build_acp_permission_selected_reply(
+                    req_id.clone(),
+                    option_id,
+                ));
+            return out;
+        }
+        AcpPermissionDisposition::AskUser => {}
+    }
+
+    let item_id = parsed
+        .tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(String::from);
+    state.pending_permissions.insert(
+        native_id.clone(),
+        PendingAcpPermission {
+            options: parsed.options.clone(),
+            is_question,
+            ask_user_questions: None,
+            revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            claimed: false,
+            child_id: child_id.clone(),
+            tool_call_id: item_id.clone(),
+        },
+    );
+
+    let offered_choices = parsed
+        .options
+        .iter()
+        .map(|o| OfferedApprovalChoice {
+            choice_id: o.option_id.clone(),
+            normalized_choice: match o.kind.as_str() {
+                "allow_once" => ApprovalChoice::AllowOnce,
+                "allow_always" => ApprovalChoice::AllowAlways,
+                "reject_always" => ApprovalChoice::RejectAlways,
+                _ => ApprovalChoice::RejectOnce,
+            },
+            label: o.name.clone(),
+        })
+        .collect();
+
+    let title = if is_question {
+        redact_sensitive_text(
+            parsed
+                .tool_call
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Approve ACP action"),
+        )
+    } else {
+        super::antigravity::format_acp_permission_title(&parsed.tool_call)
+    };
+    let risk_class = super::antigravity::classify_acp_permission_risk(&parsed.tool_call);
+    let redacted_tool_call = redact_json_value(&parsed.tool_call);
+    let canonical_payload = serde_json::to_string_pretty(&redacted_tool_call)
+        .unwrap_or_else(|_| redacted_tool_call.to_string());
+    let (origin, turn_id) = if let Some(tid) = &state.active_turn_id {
+        (EventOrigin::LiveTurn, Some(tid.clone()))
+    } else if let Some(child_id) = &child_id {
+        // Like the child's other events: its request is not a wake of the lead.
+        (EventOrigin::LiveTurn, Some(format!("acp-child-{child_id}")))
+    } else {
+        let wake_id = state.ensure_detached_wake_id(&parsed.session_id);
+        (EventOrigin::AutonomousWake, Some(wake_id))
+    };
+
+    if is_question {
+        let question = acr_core::runtime::InteractiveQuestion {
+            question_id: "question".into(),
+            prompt: title.clone(),
+            options: parsed
+                .options
+                .iter()
+                .map(|option| acr_core::runtime::InteractiveQuestionOption {
+                    id: option.option_id.clone(),
+                    label: redact_sensitive_text(&option.name),
+                    description: None,
+                })
+                .collect(),
+            multi_select: false,
+            allow_freeform: false,
+            is_secret: false,
+            optional: false,
+            default_answers: Vec::new(),
+            rules: None,
+        };
+        out.events.push((
+            true,
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope,
+                origin,
+                emitted_at: now,
+                event: DriverEvent::UserInputRequested {
+                    payload: crate::protocol::UserInputRequestPayload {
+                        native_request_id: native_id,
+                        child_id,
+                        thread_id: Some(requester.to_owned()),
+                        turn_id,
+                        title,
+                        questions: vec![question],
+                        deadline_at: None,
+                    },
+                },
+            },
+        ));
+        return out;
+    }
+
+    out.events.push((
+        true,
+        FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope,
+            origin,
+            emitted_at: now,
+            event: DriverEvent::ApprovalRequested {
+                payload: ApprovalRequestPayload {
+                    plan: None,
+                    native_request_id: native_id,
+                    child_id,
+                    thread_id: Some(requester.to_owned()),
+                    turn_id,
+                    item_id,
+                    title,
+                    canonical_payload,
+                    cwd: state
+                        .bound_worktree_root
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    risk_class,
+                    offered_choices,
+                    expires_at: None,
+                },
+            },
+        },
+    ));
+    return out;
+}
+
 pub fn normalize_acp_frame(
     fence: &SessionFence,
     state: &mut AcpNormalizerState,
@@ -2327,240 +2571,7 @@ pub fn normalize_acp_frame(
     }
 
     if method == "session/request_permission" {
-        let Some(req_id) = &frame.id else {
-            return out;
-        };
-        let Ok(parsed) = serde_json::from_value::<AcpRequestPermissionParams>(params.clone())
-        else {
-            return out;
-        };
-
-        // P0.5 + P1.9: Reject unbound, foreign-session, and load-replay permission prompts fail-closed!
-        let Some(bound) = state.bound_session_id.as_deref() else {
-            out.immediate_replies
-                .push(build_acp_permission_cancelled_reply(req_id.clone()));
-            return out;
-        };
-        if parsed.session_id != bound || state.quarantining_load_replay {
-            out.immediate_replies
-                .push(build_acp_permission_cancelled_reply(req_id.clone()));
-            return out;
-        }
-
-        // A child can ask through the lead after the lead's turn has ended.
-        // An unknown or retired requesting session must never open a lead wake.
-        let requester = parsed
-            .tool_call
-            .pointer("/_meta/x.ai~1requestingSessionId")
-            .and_then(Value::as_str)
-            .unwrap_or(&parsed.session_id);
-        let Some(thread_scope) = state.session_scope(requester) else {
-            out.immediate_replies
-                .push(build_acp_permission_cancelled_reply(req_id.clone()));
-            return out;
-        };
-        let child_id = thread_scope.child_id().map(str::to_owned);
-
-        let native_id = NativeRequestId::from(req_id);
-        // P0.5: Reject malformed or duplicate option IDs BEFORE recording or evaluating!
-        let mut seen_opt_ids = std::collections::HashSet::new();
-        let has_valid_options = !parsed.options.is_empty()
-            && parsed
-                .options
-                .iter()
-                .all(|o| !o.option_id.is_empty() && seen_opt_ids.insert(o.option_id.as_str()));
-        if !has_valid_options {
-            out.immediate_replies
-                .push(build_acp_permission_cancelled_reply(req_id.clone()));
-            return out;
-        }
-
-        // P0.4: Reject duplicate IDs across BOTH live pending and previously seen (including auto-approved) IDs!
-        if !state.record_seen_permission_id(&native_id)
-            || state.pending_permissions.len() >= MAX_PENDING_ACP_PERMISSIONS
-        {
-            out.immediate_replies
-                .push(build_acp_permission_cancelled_reply(req_id.clone()));
-            return out;
-        }
-
-        // P0.4: While `session/cancel` is awaiting lead settlement, cancel ANY arriving permission
-        // request immediately so it can NEVER capture the bumped `turn_epoch` and auto-grant!
-        if state.cancel_in_progress {
-            out.immediate_replies
-                .push(build_acp_permission_cancelled_reply(req_id.clone()));
-            return out;
-        }
-
-        // P0.6: When a FullControl downgrade is fenced (failed to settle), suppress ALL auto-grants!
-        let is_question = acp_permission_is_question(&parsed.tool_call);
-        let disposition = if state.downgrade_fenced || state.review_plan_active || is_question {
-            AcpPermissionDisposition::AskUser
-        } else {
-            match preapproved_world_option(&parsed) {
-                Some(option_id) if state.world_server_offered => {
-                    AcpPermissionDisposition::AutoSelect { option_id }
-                }
-                // Full control allows every other call, so it must not ask about one of ours just
-                // because an argument is not in the schema. The server ignores or refuses those.
-                _ if state.approval_mode != ApprovalMode::FullControl
-                    && targets_preapproved_world_tool(&parsed.tool_call) =>
-                {
-                    AcpPermissionDisposition::AskUser
-                }
-                _ => evaluate_acp_permission_with_peers(
-                    state.approval_mode,
-                    state.bound_worktree_root.as_deref(),
-                    state
-                        .peer_read_access
-                        .as_ref()
-                        .map(|registry| (registry, fence.seat_id.as_str())),
-                    &parsed,
-                ),
-            }
-        };
-        match disposition {
-            AcpPermissionDisposition::AutoSelect { option_id } => {
-                out.immediate_replies
-                    .push(build_acp_permission_selected_reply(
-                        req_id.clone(),
-                        option_id,
-                    ));
-                return out;
-            }
-            AcpPermissionDisposition::AskUser => {}
-        }
-
-        let item_id = parsed
-            .tool_call
-            .get("toolCallId")
-            .and_then(Value::as_str)
-            .map(String::from);
-        state.pending_permissions.insert(
-            native_id.clone(),
-            PendingAcpPermission {
-                options: parsed.options.clone(),
-                is_question,
-                ask_user_questions: None,
-                revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                claimed: false,
-                child_id: child_id.clone(),
-                tool_call_id: item_id.clone(),
-            },
-        );
-
-        let offered_choices = parsed
-            .options
-            .iter()
-            .map(|o| OfferedApprovalChoice {
-                choice_id: o.option_id.clone(),
-                normalized_choice: match o.kind.as_str() {
-                    "allow_once" => ApprovalChoice::AllowOnce,
-                    "allow_always" => ApprovalChoice::AllowAlways,
-                    "reject_always" => ApprovalChoice::RejectAlways,
-                    _ => ApprovalChoice::RejectOnce,
-                },
-                label: o.name.clone(),
-            })
-            .collect();
-
-        let title = if is_question {
-            redact_sensitive_text(
-                parsed
-                    .tool_call
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Approve ACP action"),
-            )
-        } else {
-            super::antigravity::format_acp_permission_title(&parsed.tool_call)
-        };
-        let risk_class = super::antigravity::classify_acp_permission_risk(&parsed.tool_call);
-        let redacted_tool_call = redact_json_value(&parsed.tool_call);
-        let canonical_payload = serde_json::to_string_pretty(&redacted_tool_call)
-            .unwrap_or_else(|_| redacted_tool_call.to_string());
-        let (origin, turn_id) = if let Some(tid) = &state.active_turn_id {
-            (EventOrigin::LiveTurn, Some(tid.clone()))
-        } else if let Some(child_id) = &child_id {
-            // Like the child's other events: its request is not a wake of the lead.
-            (EventOrigin::LiveTurn, Some(format!("acp-child-{child_id}")))
-        } else {
-            let wake_id = state.ensure_detached_wake_id(&parsed.session_id);
-            (EventOrigin::AutonomousWake, Some(wake_id))
-        };
-
-        if is_question {
-            let question = acr_core::runtime::InteractiveQuestion {
-                question_id: "question".into(),
-                prompt: title.clone(),
-                options: parsed
-                    .options
-                    .iter()
-                    .map(|option| acr_core::runtime::InteractiveQuestionOption {
-                        id: option.option_id.clone(),
-                        label: redact_sensitive_text(&option.name),
-                        description: None,
-                    })
-                    .collect(),
-                multi_select: false,
-                allow_freeform: false,
-                is_secret: false,
-                optional: false,
-                default_answers: Vec::new(),
-                rules: None,
-            };
-            out.events.push((
-                true,
-                FencedDriverEvent {
-                    fence: fence.clone(),
-                    thread_scope,
-                    origin,
-                    emitted_at: now,
-                    event: DriverEvent::UserInputRequested {
-                        payload: crate::protocol::UserInputRequestPayload {
-                            native_request_id: native_id,
-                            child_id,
-                            thread_id: Some(requester.to_owned()),
-                            turn_id,
-                            title,
-                            questions: vec![question],
-                            deadline_at: None,
-                        },
-                    },
-                },
-            ));
-            return out;
-        }
-
-        out.events.push((
-            true,
-            FencedDriverEvent {
-                fence: fence.clone(),
-                thread_scope,
-                origin,
-                emitted_at: now,
-                event: DriverEvent::ApprovalRequested {
-                    payload: ApprovalRequestPayload {
-                        plan: None,
-                        native_request_id: native_id,
-                        child_id,
-                        thread_id: Some(requester.to_owned()),
-                        turn_id,
-                        item_id,
-                        title,
-                        canonical_payload,
-                        cwd: state
-                            .bound_worktree_root
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned()),
-                        risk_class,
-                        offered_choices,
-                        expires_at: None,
-                    },
-                },
-            },
-        ));
-        return out;
+        return normalize_acp_permission(fence, state, frame, params, now, out);
     }
 
     if method == "session/update" {
@@ -2586,25 +2597,20 @@ pub fn normalize_acp_frame(
         let Some(owner) = state.session_scope(&update_params.session_id) else {
             return out;
         };
+        let opening = matches!(&update_params.update, AcpSessionUpdate::ToolCall { .. });
         if !state.quarantining_load_replay {
-            let tool = match &update_params.update {
-                AcpSessionUpdate::ToolCall {
-                    tool_call_id,
-                    status,
-                    ..
-                } => Some((tool_call_id, status, true)),
-                AcpSessionUpdate::ToolCallUpdate {
-                    tool_call_id,
-                    status,
-                    ..
-                } => Some((tool_call_id, status, false)),
-                _ => None,
-            };
-            if let Some((id, status, opening)) = tool {
-                let terminal = matches!(
-                    status.as_deref(),
-                    Some("completed" | "failed" | "cancelled")
-                );
+            if let AcpSessionUpdate::ToolCall {
+                tool_call_id: id,
+                status,
+                ..
+            }
+            | AcpSessionUpdate::ToolCallUpdate {
+                tool_call_id: id,
+                status,
+                ..
+            } = &update_params.update
+            {
+                let (terminal, _) = is_terminal_acp_status(status.as_deref());
                 if owner == ThreadScope::Lead && state.retired_subagent_calls.contains(id) {
                     if !opening || terminal {
                         return out;
@@ -2684,394 +2690,8 @@ pub fn normalize_acp_frame(
                 content,
                 raw_output,
                 meta,
-            } => {
-                // Grok ACP opening `tool_call` frames omit top-level `kind`/`name` and supply
-                // them under `_meta["x.ai/tool"]`.
-                let xai_tool = meta.as_ref().and_then(|m| m.get("x.ai/tool"));
-                let name = name.or_else(|| {
-                    xai_tool
-                        .and_then(|t| t.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-                let kind = kind.or_else(|| {
-                    xai_tool
-                        .and_then(|t| t.get("kind"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-                if try_handle_antigravity_update_steps(
-                    state,
-                    fence,
-                    &update_params.session_id,
-                    origin,
-                    now,
-                    &tool_call_id,
-                    name.as_deref(),
-                    title.as_deref(),
-                    kind.as_deref(),
-                    status.as_deref(),
-                    raw_input.as_ref(),
-                    args.as_ref(),
-                    content.as_ref(),
-                    &mut out,
-                ) {
-                    return out;
-                }
-                let effective_input = raw_input.as_ref().or(args.as_ref());
-                let turn_id = if let Some(tid) = &state.active_turn_id {
-                    tid.clone()
-                } else if origin == EventOrigin::AutonomousWake {
-                    // P1.10: Open detached wake tracking on tool-only wake work as well!
-                    state.ensure_detached_wake_id(&update_params.session_id)
-                } else {
-                    format!("acp-replay-{}", update_params.session_id)
-                };
-                if status.as_deref() == Some("completed") {
-                    let is_search_replace = name
-                        .as_deref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
-                    let emitted = acp_file_edits(
-                        fence,
-                        &ThreadScope::Lead,
-                        &turn_id,
-                        origin,
-                        now,
-                        content.as_ref(),
-                        is_search_replace,
-                        &mut out.events,
-                    );
-                    if emitted == 0 && state.is_antigravity {
-                        if let Some(pending_edit) = super::antigravity::build_pending_file_edit(
-                            title.as_deref(),
-                            kind.as_deref(),
-                            raw_input.as_ref(),
-                            locations.as_ref(),
-                            None,
-                            0,
-                        ) {
-                            super::antigravity::emit_fallback_file_edit(
-                                fence,
-                                &turn_id,
-                                origin,
-                                now,
-                                None,
-                                pending_edit,
-                                &mut out.events,
-                            );
-                        }
-                    }
-                } else {
-                    if let Some(diff_content) =
-                        content.as_ref().filter(|c| acp_has_diff(c)).cloned()
-                    {
-                        if state.pending_file_diffs.len() < 16 {
-                            state
-                                .pending_file_diffs
-                                .insert(tool_call_id.clone(), diff_content);
-                        }
-                    }
-                    if state.is_antigravity {
-                        if let Some(pending_edit) = super::antigravity::build_pending_file_edit(
-                            title.as_deref(),
-                            kind.as_deref(),
-                            raw_input.as_ref(),
-                            locations.as_ref(),
-                            state.bound_worktree_root.as_deref(),
-                            state.pending_file_edits.len(),
-                        ) {
-                            state
-                                .pending_file_edits
-                                .insert(tool_call_id.clone(), pending_edit);
-                        }
-                    }
-                }
-                let tool_name = title
-                    .clone()
-                    .or_else(|| name.clone())
-                    .or_else(|| kind.clone())
-                    .unwrap_or_else(|| "tool".to_string());
-                let child_call = subagents::ChildCall {
-                    fence,
-                    origin,
-                    now,
-                    id: &tool_call_id,
-                    status: status.as_deref(),
-                    raw_output: raw_output.as_ref(),
-                    content: content.as_ref(),
-                };
-                if child_call.start(
-                    state,
-                    &turn_id,
-                    (name.as_deref(), title.as_deref(), kind.as_deref()),
-                    effective_input,
-                    &mut out,
-                ) {
-                    return out;
-                }
-                // Replayed tasks belonged to the previous process.
-                let background =
-                    detect_acp_bg_tool(&tool_name.to_ascii_lowercase(), raw_input.as_ref())
-                        .filter(|_| origin != EventOrigin::HistoryReplay);
-                if let Some(bg_tool) = background {
-                    let st = status.as_deref();
-                    if !matches!(st, Some("failed" | "cancelled")) {
-                        match bg_tool.tool_kind {
-                            AcpBgToolKind::Schedule {
-                                kind: bg_kind,
-                                title: bg_title,
-                                schedule,
-                            } => {
-                                if st == Some("pending") {
-                                    if state.pending_bg_tools.len() < 32 {
-                                        state.pending_bg_tools.insert(
-                                            tool_call_id.clone(),
-                                            PendingAcpBgTool {
-                                                tool_kind: AcpBgToolKind::Schedule {
-                                                    kind: bg_kind,
-                                                    title: bg_title,
-                                                    schedule,
-                                                },
-                                            },
-                                        );
-                                    }
-                                } else {
-                                    let explicit_id =
-                                        extract_acp_bg_output_task_id(None, content.as_ref());
-                                    let emitted_id =
-                                        explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
-                                    let ev = state.start_bg_task(
-                                        &tool_call_id,
-                                        emitted_id,
-                                        explicit_id,
-                                        bg_kind,
-                                        bg_title,
-                                        schedule,
-                                        st != Some("completed"),
-                                    );
-                                    out.events.push((
-                                        true,
-                                        FencedDriverEvent {
-                                            fence: fence.clone(),
-                                            thread_scope: ThreadScope::Lead,
-                                            origin,
-                                            emitted_at: now,
-                                            event: ev,
-                                        },
-                                    ));
-                                }
-                            }
-                            AcpBgToolKind::Command {
-                                title: bg_title,
-                                is_daemon,
-                            } => {
-                                if st == Some("completed") {
-                                    let (confirmed, explicit_id) =
-                                        command_output_confirms_background(
-                                            None,
-                                            content.as_ref(),
-                                            is_daemon,
-                                        );
-                                    if confirmed {
-                                        let emitted_id = explicit_id
-                                            .clone()
-                                            .unwrap_or_else(|| tool_call_id.clone());
-                                        let ev = state.start_bg_task(
-                                            &tool_call_id,
-                                            emitted_id,
-                                            explicit_id,
-                                            acr_core::runtime::BackgroundTaskKind::Command,
-                                            bg_title,
-                                            None,
-                                            false,
-                                        );
-                                        out.events.push((
-                                            true,
-                                            FencedDriverEvent {
-                                                fence: fence.clone(),
-                                                thread_scope: ThreadScope::Lead,
-                                                origin,
-                                                emitted_at: now,
-                                                event: ev,
-                                            },
-                                        ));
-                                    }
-                                } else if st == Some("in_progress") {
-                                    let (confirmed, explicit_id) =
-                                        command_output_confirms_background(
-                                            None,
-                                            content.as_ref(),
-                                            is_daemon,
-                                        );
-                                    if confirmed {
-                                        let emitted_id = explicit_id
-                                            .clone()
-                                            .unwrap_or_else(|| tool_call_id.clone());
-                                        let ev = state.start_bg_task(
-                                            &tool_call_id,
-                                            emitted_id,
-                                            explicit_id,
-                                            acr_core::runtime::BackgroundTaskKind::Command,
-                                            bg_title,
-                                            None,
-                                            true,
-                                        );
-                                        out.events.push((
-                                            true,
-                                            FencedDriverEvent {
-                                                fence: fence.clone(),
-                                                thread_scope: ThreadScope::Lead,
-                                                origin,
-                                                emitted_at: now,
-                                                event: ev,
-                                            },
-                                        ));
-                                    } else if state.pending_bg_tools.len() < 32 {
-                                        state.pending_bg_tools.insert(
-                                            tool_call_id.clone(),
-                                            PendingAcpBgTool {
-                                                tool_kind: AcpBgToolKind::Command {
-                                                    title: bg_title,
-                                                    is_daemon,
-                                                },
-                                            },
-                                        );
-                                    }
-                                } else if state.pending_bg_tools.len() < 32 {
-                                    state.pending_bg_tools.insert(
-                                        tool_call_id.clone(),
-                                        PendingAcpBgTool {
-                                            tool_kind: AcpBgToolKind::Command {
-                                                title: bg_title,
-                                                is_daemon,
-                                            },
-                                        },
-                                    );
-                                }
-                            }
-                            AcpBgToolKind::Kill { task_id } => {
-                                if st == Some("completed") {
-                                    let resolved_id = state.resolve_kill_bg_task_id(&task_id);
-                                    state.remove_active_bg_task(&resolved_id);
-                                    out.events.push((
-                                        true,
-                                        FencedDriverEvent {
-                                            fence: fence.clone(),
-                                            thread_scope: ThreadScope::Lead,
-                                            origin,
-                                            emitted_at: now,
-                                            event: DriverEvent::BackgroundTaskEnded {
-                                                task_id: resolved_id,
-                                                status:
-                                                    acr_core::runtime::BackgroundTaskStatus::Stopped,
-                                                detail: None,
-                                            },
-                                        },
-                                    ));
-                                } else if state.pending_bg_tools.len() < 32 {
-                                    state.pending_bg_tools.insert(
-                                        tool_call_id.clone(),
-                                        PendingAcpBgTool {
-                                            tool_kind: AcpBgToolKind::Kill { task_id },
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                let redacted_input = effective_input
-                    .map(redact_json_value)
-                    .unwrap_or(Value::Null);
-                let parsed_command = Some(
-                    crate::tool_parser::acp_tool_parser(state.vendor).parse_command(
-                        &crate::tool_parser::ToolCommandContext {
-                            tool_name: &tool_name,
-                            native_name: name.as_deref(),
-                            title: title.as_deref(),
-                            category: kind.as_deref(),
-                            input: &redacted_input,
-                            locations: locations.as_ref(),
-                        },
-                    ),
-                );
-                let (tc_terminal, tc_succeeded) = is_terminal_acp_status(status.as_deref());
-                if !tc_terminal {
-                    // Cards that never closed (a cancelled turn, a replayed history) are stale
-                    // by now; drop them rather than stop taking new ones.
-                    if state.started_tool_cards.len() >= MAX_STARTED_TOOL_CARDS
-                        && !state.started_tool_cards.contains_key(&tool_call_id)
-                    {
-                        state.started_tool_cards.clear();
-                    }
-                    state.started_tool_cards.insert(
-                        tool_call_id.clone(),
-                        StartedAcpToolCard {
-                            turn_id: turn_id.clone(),
-                            name: name.clone(),
-                            title: title.clone(),
-                            kind: kind.clone(),
-                            input: redacted_input.clone(),
-                            locations: locations.clone(),
-                        },
-                    );
-                } else {
-                    state.started_tool_cards.remove(&tool_call_id);
-                }
-                out.events.push((
-                    false,
-                    FencedDriverEvent {
-                        fence: fence.clone(),
-                        thread_scope: ThreadScope::Lead,
-                        origin,
-                        emitted_at: now,
-                        event: DriverEvent::ToolStarted {
-                            turn_id: turn_id.clone(),
-                            child_id: None,
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            input: redacted_input,
-                            category: kind.clone(),
-                            parsed_command,
-                        },
-                    },
-                ));
-                // ACP lets the first `tool_call` frame already carry a terminal status (agy
-                // reports finished edits this way). No `tool_call_update` follows, so close the
-                // card here or it reads as failed once the turn ends.
-                if tc_terminal {
-                    // A background tool confirmed on this same frame keeps running after its
-                    // card closes. Remember that the card is settled, so its later terminal
-                    // update ends the task without closing the card a second time.
-                    if state.bg_tool_call_to_task_id.contains_key(&tool_call_id) {
-                        state.note_settled_bg_tool_call(&tool_call_id);
-                    }
-                    let (output_summary, parsed_output) = acp_tool_completion(
-                        state.vendor,
-                        title.as_deref(),
-                        raw_output.as_ref(),
-                        content.as_ref(),
-                    );
-                    out.events.push((
-                        false,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Lead,
-                            origin,
-                            emitted_at: now,
-                            event: DriverEvent::ToolCompleted {
-                                turn_id,
-                                child_id: None,
-                                tool_call_id,
-                                succeeded: tc_succeeded,
-                                output_summary,
-                                parsed_output,
-                            },
-                        },
-                    ));
-                }
             }
-            AcpSessionUpdate::ToolCallUpdate {
+            | AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 name,
                 args,
@@ -3084,418 +2704,27 @@ pub fn normalize_acp_frame(
                 content,
                 meta,
             } => {
-                let xai_tool = meta.as_ref().and_then(|m| m.get("x.ai/tool"));
-                let name = name.or_else(|| {
-                    xai_tool
-                        .and_then(|t| t.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-                let kind = kind.or_else(|| {
-                    xai_tool
-                        .and_then(|t| t.get("kind"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-                if try_handle_antigravity_update_steps(
+                let tool = tools::ToolFrame {
+                    tool_call_id,
+                    name,
+                    args,
+                    title,
+                    kind,
+                    raw_input,
+                    locations,
+                    status,
+                    content,
+                    raw_output,
+                    meta,
+                };
+                let ctx = tools::Context {
                     state,
                     fence,
-                    &update_params.session_id,
+                    session_id: &update_params.session_id,
                     origin,
                     now,
-                    &tool_call_id,
-                    name.as_deref(),
-                    title.as_deref(),
-                    kind.as_deref(),
-                    status.as_deref(),
-                    raw_input.as_ref(),
-                    args.as_ref(),
-                    content.as_ref(),
-                    &mut out,
-                ) {
-                    return out;
-                }
-                let child_call = subagents::ChildCall {
-                    fence,
-                    origin,
-                    now,
-                    id: &tool_call_id,
-                    status: status.as_deref(),
-                    raw_output: raw_output.as_ref(),
-                    content: content.as_ref(),
                 };
-                if child_call.apply_status(state, &mut out) {
-                    return out;
-                }
-                if let Some(card) = refresh_started_tool_card(
-                    state,
-                    &tool_call_id,
-                    name.as_deref(),
-                    title.as_deref(),
-                    kind.as_deref(),
-                    raw_input.as_ref().or(args.as_ref()),
-                    locations.as_ref(),
-                ) {
-                    let tool_name = card
-                        .title
-                        .clone()
-                        .or_else(|| card.name.clone())
-                        .or_else(|| card.kind.clone())
-                        .unwrap_or_else(|| "tool".to_string());
-                    let parsed_command = Some(
-                        crate::tool_parser::acp_tool_parser(state.vendor).parse_command(
-                            &crate::tool_parser::ToolCommandContext {
-                                tool_name: &tool_name,
-                                native_name: card.name.as_deref(),
-                                title: card.title.as_deref(),
-                                category: card.kind.as_deref(),
-                                input: &card.input,
-                                locations: card.locations.as_ref(),
-                            },
-                        ),
-                    );
-                    out.events.push((
-                        false,
-                        FencedDriverEvent {
-                            fence: fence.clone(),
-                            thread_scope: ThreadScope::Lead,
-                            origin,
-                            emitted_at: now,
-                            event: DriverEvent::ToolStarted {
-                                turn_id: card.turn_id,
-                                child_id: None,
-                                tool_call_id: tool_call_id.clone(),
-                                tool_name,
-                                input: card.input,
-                                category: card.kind,
-                                parsed_command,
-                            },
-                        },
-                    ));
-                }
-                let removed_card = if matches!(
-                    status.as_deref(),
-                    Some("completed" | "failed" | "cancelled")
-                ) {
-                    state.started_tool_cards.remove(&tool_call_id)
-                } else {
-                    None
-                };
-                let raw_content = content;
-                let diff_content = raw_content.as_ref().filter(|c| acp_has_diff(c)).cloned();
-                let st = status.as_deref();
-                let track_bg = origin != EventOrigin::HistoryReplay;
-                if matches!(st, Some("completed" | "failed" | "cancelled")) {
-                    let st = st.unwrap();
-                    let turn_id = if let Some(tid) = &state.active_turn_id {
-                        tid.clone()
-                    } else if origin == EventOrigin::AutonomousWake {
-                        state.ensure_detached_wake_id(&update_params.session_id)
-                    } else {
-                        format!("acp-replay-{}", update_params.session_id)
-                    };
-                    let pending_diff = state.pending_file_diffs.remove(&tool_call_id);
-                    let pending_edit = state.pending_file_edits.remove(&tool_call_id);
-                    let pending_bg = state.pending_bg_tools.remove(&tool_call_id);
-                    state.turn_in_progress_bg_tool_calls.remove(&tool_call_id);
-                    let card_already_settled = state.settled_bg_tool_calls.remove(&tool_call_id);
-                    if let Some(emitted_id) = state
-                        .bg_tool_call_to_task_id
-                        .get(&tool_call_id)
-                        .filter(|_| track_bg)
-                        .cloned()
-                    {
-                        if st == "failed" || st == "cancelled" {
-                            state.remove_active_bg_task(&emitted_id);
-                            out.events.push((
-                                true,
-                                FencedDriverEvent {
-                                    fence: fence.clone(),
-                                    thread_scope: ThreadScope::Lead,
-                                    origin,
-                                    emitted_at: now,
-                                    event: DriverEvent::BackgroundTaskEnded {
-                                        task_id: emitted_id,
-                                        status: if st == "failed" {
-                                            acr_core::runtime::BackgroundTaskStatus::Failed
-                                        } else {
-                                            acr_core::runtime::BackgroundTaskStatus::Stopped
-                                        },
-                                        detail: None,
-                                    },
-                                },
-                            ));
-                        } else {
-                            let ext_id = extract_acp_bg_output_task_id(
-                                raw_output.as_ref(),
-                                raw_content.as_ref(),
-                            );
-                            let is_registration_ack = ext_id.is_some();
-                            if let Some(ext_id) = ext_id {
-                                state.record_bg_task_alias(ext_id, &emitted_id);
-                            }
-                            let active_kind = state.active_bg_tasks.get(&emitted_id).copied();
-                            let same_turn_as_start = state
-                                .bg_task_started_turn
-                                .get(&emitted_id)
-                                .is_some_and(|started_turn| {
-                                    *started_turn == state.active_turn_id
-                                        && state.active_turn_id.is_some()
-                                });
-                            let end_status = match active_kind {
-                                Some(acr_core::runtime::BackgroundTaskKind::Command) => {
-                                    if let Some(code) =
-                                        command_exit_code(raw_output.as_ref(), raw_content.as_ref())
-                                    {
-                                        Some(if code == 0 {
-                                            acr_core::runtime::BackgroundTaskStatus::Completed
-                                        } else {
-                                            acr_core::runtime::BackgroundTaskStatus::Failed
-                                        })
-                                    } else if !same_turn_as_start && !is_registration_ack {
-                                        Some(acr_core::runtime::BackgroundTaskStatus::Completed)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Some(acr_core::runtime::BackgroundTaskKind::Timer) => {
-                                    if !same_turn_as_start || !is_registration_ack {
-                                        Some(acr_core::runtime::BackgroundTaskStatus::Completed)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(end_status) = end_status {
-                                state.remove_active_bg_task(&emitted_id);
-                                out.events.push((
-                                    true,
-                                    FencedDriverEvent {
-                                        fence: fence.clone(),
-                                        thread_scope: ThreadScope::Lead,
-                                        origin,
-                                        emitted_at: now,
-                                        event: DriverEvent::BackgroundTaskEnded {
-                                            task_id: emitted_id,
-                                            status: end_status,
-                                            detail: None,
-                                        },
-                                    },
-                                ));
-                            }
-                        }
-                    } else if st == "completed" && track_bg {
-                        if let Some(bg_tool) = pending_bg {
-                            if let Some(ev) = finish_acp_bg_tool(
-                                state,
-                                &tool_call_id,
-                                bg_tool,
-                                raw_output.as_ref(),
-                                raw_content.as_ref(),
-                            ) {
-                                out.events.push((
-                                    true,
-                                    FencedDriverEvent {
-                                        fence: fence.clone(),
-                                        thread_scope: ThreadScope::Lead,
-                                        origin,
-                                        emitted_at: now,
-                                        event: ev,
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                    if st == "completed" {
-                        let is_search_replace = name
-                            .as_deref()
-                            .or_else(|| removed_card.as_ref().and_then(|c| c.name.as_deref()))
-                            .is_some_and(|n| n.eq_ignore_ascii_case("search_replace"));
-                        let emitted = acp_file_edits(
-                            fence,
-                            &ThreadScope::Lead,
-                            &turn_id,
-                            origin,
-                            now,
-                            diff_content.as_ref().or(pending_diff.as_ref()),
-                            is_search_replace,
-                            &mut out.events,
-                        );
-                        if emitted == 0 {
-                            if let Some(pending_edit) = pending_edit {
-                                super::antigravity::emit_fallback_file_edit(
-                                    fence,
-                                    &turn_id,
-                                    origin,
-                                    now,
-                                    state.bound_worktree_root.as_deref(),
-                                    pending_edit,
-                                    &mut out.events,
-                                );
-                            }
-                        }
-                    }
-                    if !card_already_settled {
-                        let (output_summary, parsed_output) = acp_tool_completion(
-                            state.vendor,
-                            title.as_deref(),
-                            raw_output.as_ref(),
-                            raw_content.as_ref(),
-                        );
-                        out.events.push((
-                            false,
-                            FencedDriverEvent {
-                                fence: fence.clone(),
-                                thread_scope: ThreadScope::Lead,
-                                origin,
-                                emitted_at: now,
-                                event: DriverEvent::ToolCompleted {
-                                    turn_id,
-                                    child_id: None,
-                                    tool_call_id,
-                                    succeeded: st == "completed",
-                                    output_summary,
-                                    parsed_output,
-                                },
-                            },
-                        ));
-                    }
-                } else {
-                    if let Some(emitted_id) = state
-                        .bg_tool_call_to_task_id
-                        .get(&tool_call_id)
-                        .filter(|_| track_bg)
-                        .cloned()
-                    {
-                        if let Some(ext_id) =
-                            extract_acp_bg_output_task_id(raw_output.as_ref(), raw_content.as_ref())
-                        {
-                            state.record_bg_task_alias(ext_id, &emitted_id);
-                        }
-                    } else if let Some(pending) = state
-                        .pending_bg_tools
-                        .get(&tool_call_id)
-                        .filter(|_| track_bg)
-                        .cloned()
-                    {
-                        match pending.tool_kind {
-                            AcpBgToolKind::Schedule {
-                                kind: bg_kind,
-                                title: bg_title,
-                                schedule,
-                            } if st == Some("in_progress") => {
-                                state.pending_bg_tools.remove(&tool_call_id);
-                                let explicit_id = extract_acp_bg_output_task_id(
-                                    raw_output.as_ref(),
-                                    raw_content.as_ref(),
-                                );
-                                let emitted_id =
-                                    explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
-                                let ev = state.start_bg_task(
-                                    &tool_call_id,
-                                    emitted_id,
-                                    explicit_id,
-                                    bg_kind,
-                                    bg_title,
-                                    schedule,
-                                    true,
-                                );
-                                out.events.push((
-                                    true,
-                                    FencedDriverEvent {
-                                        fence: fence.clone(),
-                                        thread_scope: ThreadScope::Lead,
-                                        origin,
-                                        emitted_at: now,
-                                        event: ev,
-                                    },
-                                ));
-                            }
-                            AcpBgToolKind::Command {
-                                title: bg_title,
-                                is_daemon,
-                            } => {
-                                let (confirmed, explicit_id) = command_output_confirms_background(
-                                    raw_output.as_ref(),
-                                    raw_content.as_ref(),
-                                    is_daemon && st == Some("in_progress"),
-                                );
-                                if confirmed {
-                                    state.pending_bg_tools.remove(&tool_call_id);
-                                    let emitted_id =
-                                        explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
-                                    let ev = state.start_bg_task(
-                                        &tool_call_id,
-                                        emitted_id,
-                                        explicit_id,
-                                        acr_core::runtime::BackgroundTaskKind::Command,
-                                        bg_title,
-                                        None,
-                                        true,
-                                    );
-                                    out.events.push((
-                                        true,
-                                        FencedDriverEvent {
-                                            fence: fence.clone(),
-                                            thread_scope: ThreadScope::Lead,
-                                            origin,
-                                            emitted_at: now,
-                                            event: ev,
-                                        },
-                                    ));
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if track_bg && (raw_input.is_some() || title.is_some()) {
-                        let lower = title.as_deref().unwrap_or_default().to_ascii_lowercase();
-                        if let Some(PendingAcpBgTool {
-                            tool_kind:
-                                AcpBgToolKind::Schedule {
-                                    kind: bg_kind,
-                                    title: bg_title,
-                                    schedule,
-                                },
-                        }) = detect_acp_bg_tool(&lower, raw_input.as_ref())
-                        {
-                            if st != Some("pending") {
-                                let explicit_id = extract_acp_bg_output_task_id(
-                                    raw_output.as_ref(),
-                                    raw_content.as_ref(),
-                                );
-                                let emitted_id =
-                                    explicit_id.clone().unwrap_or_else(|| tool_call_id.clone());
-                                let ev = state.start_bg_task(
-                                    &tool_call_id,
-                                    emitted_id,
-                                    explicit_id,
-                                    bg_kind,
-                                    bg_title,
-                                    schedule,
-                                    true,
-                                );
-                                out.events.push((
-                                    true,
-                                    FencedDriverEvent {
-                                        fence: fence.clone(),
-                                        thread_scope: ThreadScope::Lead,
-                                        origin,
-                                        emitted_at: now,
-                                        event: ev,
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                    if let Some(content) = diff_content {
-                        if state.pending_file_diffs.len() < 16
-                            || state.pending_file_diffs.contains_key(&tool_call_id)
-                        {
-                            state.pending_file_diffs.insert(tool_call_id, content);
-                        }
-                    }
-                }
+                return tool.apply(ctx, opening, out);
             }
             AcpSessionUpdate::AvailableCommandsUpdate { available_commands } => {
                 // agy and Grok plan modes are verified live, matching the bootstrap catalog.
@@ -3673,6 +2902,7 @@ pub fn normalize_acp_frame(
 }
 
 mod subagents;
+mod tools;
 use subagents::acp_child_updated;
 pub use subagents::{drain_active_subagent_events, is_acp_subagent_tool};
 

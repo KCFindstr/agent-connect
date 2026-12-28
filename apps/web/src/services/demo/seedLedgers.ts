@@ -79,6 +79,9 @@ export function seedLedgers(): FourLedgersSnapshot {
       { seatId: SEAT_GEMINI, harnessSessionId: `sess-${SEAT_GEMINI}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 412_000, contextWindowLimit: 1_000_000, fillRatio: 0.412, updatedAt: isoAgo(MINUTE_MS) },
       { seatId: SEAT_CLAUDE, harnessSessionId: `sess-${SEAT_CLAUDE}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 171_000, contextWindowLimit: 200_000, fillRatio: 0.855, updatedAt: isoAgo(MINUTE_MS) },
       { seatId: SEAT_GPT, harnessSessionId: `sess-${SEAT_GPT}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 96_000, contextWindowLimit: 272_000, fillRatio: 0.353, updatedAt: isoAgo(2 * MINUTE_MS) },
+      { seatId: SEAT_GPT, harnessSessionId: `sess-${SEAT_GPT}::child::thr-test-runner`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 63_000, contextWindowLimit: 272_000, fillRatio: 0.232, updatedAt: isoAgo(3 * MINUTE_MS) },
+      { seatId: SEAT_CLAUDE, harnessSessionId: "3f1c8a52-earlier-claude", daemonEpoch: DEMO_EPOCH - 1, connGen: 1, contextTokensUsed: 184_000, contextWindowLimit: 200_000, fillRatio: 0.92, updatedAt: isoAgo(DAY_MS) },
+      { seatId: SEAT_GPT, harnessSessionId: "0190c7e4-earlier-gpt::child::0190c7f1-review", daemonEpoch: DEMO_EPOCH - 1, connGen: 2, contextTokensUsed: 41_000, contextWindowLimit: 272_000, fillRatio: 0.151, updatedAt: isoAgo(2 * DAY_MS) },
     ],
   };
 }

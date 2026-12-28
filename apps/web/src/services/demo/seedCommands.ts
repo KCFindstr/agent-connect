@@ -16,6 +16,7 @@ import { DEMO_REPO_PATH, MINUTE_MS, SEAT_ARCHIVIST, SEAT_CLAUDE, SEAT_GEMINI, SE
 interface CommandOptions {
   description?: string;
   argHint?: string;
+  choices?: readonly string[];
   unverified?: boolean;
   shellPreExec?: boolean;
 }
@@ -38,7 +39,9 @@ function cmd(
     execClass,
     availability,
     argHint: options.argHint ?? null,
-    argSchema: options.argHint ? { kind: "freeform", hint: options.argHint } : { kind: "none" },
+    argSchema: options.choices
+      ? { kind: "structured", jsonSchema: { type: "string", enum: options.choices } }
+      : options.argHint ? { kind: "freeform", hint: options.argHint } : { kind: "none" },
     hasShellPreExec: options.shellPreExec ?? false,
     unverified: options.unverified ?? false,
     schedulingPolicy:
@@ -85,6 +88,7 @@ function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntr
       cmd("codex.model", "/model", "codex", "mapped_rpc", "available", {
         description: t("demo.cmd.codex.model.desc"),
         argHint: t("demo.cmd.codex.model.hint"),
+        choices: ["gpt-5.5-codex", "gpt-5.5-codex-mini", "o5-pro"],
       }),
       cmd("codex.approvals", "/approvals", "codex", "mapped_rpc", "available", { description: t("demo.cmd.codex.approvals.desc") }),
     ],
@@ -92,6 +96,7 @@ function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntr
       cmd("acp.memory", "/memory", "acp", "passthrough", "available", {
         description: t("demo.cmd.acp.memory.desc"),
         argHint: "show | refresh",
+        choices: ["show", "refresh"],
       }),
       cmd("acp.tools", "/tools", "acp", "passthrough", "available", { description: t("demo.cmd.acp.tools.desc") }),
       cmd("acp.chat", "/chat", "acp", "passthrough", "available", {

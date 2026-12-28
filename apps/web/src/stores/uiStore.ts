@@ -33,7 +33,6 @@ import {
 } from "../features/workbench/workbenchReducer";
 import { isWorkbenchVisible } from "../features/workbench/workbenchChrome";
 import { activeWorkbenchTab, closeSeatTabs } from "../features/workbench/workbenchSelectors";
-import { pruneWorkbenchScrollSnapshots, workbenchScrollTabKey } from "../features/workbench/workbenchScroll";
 import {
   isEphemeralWorkbenchTabKind,
   isWorkbenchMode,
@@ -1140,15 +1139,6 @@ useUiStore.subscribe((state, previous) => {
   }
   if (state.graphicsQuality !== previous.graphicsQuality) {
     applyGraphicsQuality(state.graphicsQuality);
-  }
-  if (state.workbench.groups !== previous.workbench.groups) {
-    const liveKeys = new Set<string>();
-    for (const group of state.workbench.groups) {
-      for (const tab of group.tabs) {
-        liveKeys.add(workbenchScrollTabKey(tab.id, tab.kind));
-      }
-    }
-    pruneWorkbenchScrollSnapshots(liveKeys);
   }
   if (
     state.workbench.mode !== previous.workbench.mode ||

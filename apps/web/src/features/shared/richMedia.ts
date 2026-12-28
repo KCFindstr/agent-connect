@@ -5,6 +5,7 @@
 import type { RefCallback } from "react";
 import { useCallback, useEffect, useState } from "react";
 
+import { useViewResource } from "../../ui/lib/RetainedView";
 /** Margin around the viewport inside which embeds and images start loading. */
 export const RICH_VIEWPORT_MARGIN = "200px";
 
@@ -64,7 +65,7 @@ export function base64ToBytes(base64: string): Uint8Array | null {
  */
 export function useBase64ObjectUrl(base64: string | null, mimeType: string): string | null {
   const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
+  useViewResource(() => {
     if (base64 === null) {
       setUrl(null);
       return undefined;
@@ -87,7 +88,7 @@ export function useBase64ObjectUrl(base64: string | null, mimeType: string): str
  */
 export function useTextObjectUrl(text: string | null, mimeType: string): string | null {
   const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
+  useViewResource(() => {
     if (text === null) {
       setUrl(null);
       return undefined;

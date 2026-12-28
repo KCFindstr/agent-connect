@@ -1,106 +1,130 @@
-/**
- * One column of the Guild Workbench: its tab strip plus the active tab's pane. Only the active tab is
- * mounted. Acting inside a preview tab pins it, and the active column shows a focus ring when several
- * columns are open.
- */
-import type { ReactElement, ReactNode } from "react";
-import { useId, useRef } from "react";
+import type { ReactElement } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
 
+import { usePauseMedia } from "../../hooks/usePauseMedia";
 import { useUiStore } from "../../stores";
 import { cx } from "../../ui";
+import { RetainedView } from "../../ui/lib/RetainedView";
 import { WHITEBOARD_COLUMNS_MIN_PX, WorkbenchPane } from "./WorkbenchPane";
-import { useWorkbenchScrollPreservation, workbenchScrollTabKey } from "./workbenchScroll";
+import { reconcilePanes, type OpenPane } from "./workbenchPanes";
+import { clearWorkbenchScrollSnapshots, pruneWorkbenchScrollSnapshots, useWorkbenchScrollPreservation } from "./workbenchScroll";
 import type { TabContextRequest } from "./WorkbenchTabBar";
 import { WorkbenchTabBar, dropWorkbenchTabDragOnGroup, hasWorkbenchTabDrag, tabDomIdOf } from "./WorkbenchTabBar";
 import type { WorkbenchGroup } from "./workbenchTypes";
 
 const INTERACTIVE_SELECTOR = "button, a[href], input, textarea, select, summary, [contenteditable], [role='button'], [role='tab']";
 
-export interface WorkbenchColumnGroupProps {
-  group: WorkbenchGroup;
-  hidden?: boolean;
-  active: boolean;
-  /** More than one column is open: the active column is outlined. */
-  multi: boolean;
-  /** Measured pixel width of the column (0 before the first measurement). */
-  widthPx: number;
-  /** The only visible column: it fills the container instead of holding a fixed width. */
-  fill: boolean;
-  /** A divider is being dragged: panes ignore the pointer so iframes never steal the drag. */
-  resizing: boolean;
-  onContextMenu: (request: TabContextRequest) => void;
+function activateGroup(id: string): void {
+  const ui = useUiStore.getState();
+  if (ui.workbench.activeGroupId !== id) ui.setActiveWorkbenchGroup(id);
 }
 
-function WorkbenchTabScrollHost({
-  tabKey,
-  focusNonce,
-  children,
-}: {
-  tabKey: string | null;
-  focusNonce: number | undefined;
-  children: ReactNode;
+interface ColumnProps {
+  group: WorkbenchGroup;
+  idBase: string;
+  index: number;
+}
+
+/** Tab strips occupy the first row. Panels share a single parent so splitting never reparents a view. */
+export function WorkbenchColumnGroup({ group, idBase, index, active, multi, shown, onContextMenu }: ColumnProps & {
+  active: boolean;
+  multi: boolean;
+  shown: boolean;
+  onContextMenu: (request: TabContextRequest) => void;
 }): ReactElement {
-  const hostRef = useRef<HTMLDivElement>(null);
-  useWorkbenchScrollPreservation(hostRef, tabKey, focusNonce);
+  const gridColumn = 2 * index + 1;
   return (
-    <div ref={hostRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {children}
-    </div>
+    <>
+      <div
+        data-workbench-group={group.id}
+        data-active={active ? "true" : undefined}
+        style={{ gridColumn, gridRow: 1 }}
+        className="min-w-0"
+        onPointerDownCapture={() => activateGroup(group.id)}
+        onFocusCapture={() => activateGroup(group.id)}
+      >
+        <WorkbenchTabBar shown={shown} group={group} groupActive={active} idBase={idBase} onContextMenu={onContextMenu} />
+      </div>
+      {multi && active ? (
+        <span aria-hidden="true" style={{ gridColumn, gridRow: "1 / -1" }} className="pointer-events-none z-10 ring-2 ring-inset ring-gold-deep/70" />
+      ) : null}
+    </>
   );
 }
 
-export function WorkbenchColumnGroup({ group, hidden = false, active, multi, widthPx, fill, resizing, onContextMenu }: WorkbenchColumnGroupProps): ReactElement {
-  const idBase = useId();
-  const activeTab = group.tabs.find((tab) => tab.id === group.activeTabId) ?? group.tabs[0] ?? null;
-  const paneKey = activeTab ? workbenchScrollTabKey(activeTab.id, activeTab.kind) : null;
-  const scrollTabKey = !hidden ? paneKey : null;
+const TabPanel = memo(function TabPanel({ pane, idBase, wide, resizing }: {
+  idBase: string;
+  pane: OpenPane;
+  wide: boolean;
+  resizing: boolean;
+}): ReactElement {
+  const ref = useRef<HTMLDivElement>(null);
+  const { tab, key, groupId, column: index } = pane;
+  useWorkbenchScrollPreservation(ref, key, tab.focusNonce);
+  usePauseMedia(ref);
   const pinIfPreview = (): void => {
-    if (activeTab?.preview) useUiStore.getState().pinWorkbenchTab(group.id, activeTab.id);
+    if (tab.preview) useUiStore.getState().pinWorkbenchTab(groupId, tab.id);
   };
-  const activateGroup = (): void => {
-    const ui = useUiStore.getState();
-    if (ui.workbench.activeGroupId !== group.id) ui.setActiveWorkbenchGroup(group.id);
-  };
+  return (
+    <div
+      ref={ref}
+      role="tabpanel"
+      id={index >= 0 ? `${idBase}-panel-${groupId}` : undefined}
+      aria-labelledby={tabDomIdOf(idBase, tab.id)}
+      style={{ gridColumn: Math.max(1, 2 * index + 1), gridRow: 2 }}
+      onFocusCapture={() => activateGroup(groupId)}
+      onPointerDownCapture={(event) => {
+        activateGroup(groupId);
+        if (event.target instanceof Element && event.target.closest(INTERACTIVE_SELECTOR)) pinIfPreview();
+      }}
+      onKeyDownCapture={pinIfPreview}
+      onDragOver={(event) => {
+        if (!hasWorkbenchTabDrag()) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+      }}
+      onDrop={(event) => {
+        if (!hasWorkbenchTabDrag()) return;
+        event.preventDefault();
+        dropWorkbenchTabDragOnGroup(groupId);
+      }}
+      className={cx("flex min-h-0 min-w-0 flex-col", resizing && "pointer-events-none select-none")}
+    >
+      <WorkbenchPane groupId={groupId} tab={tab} wide={wide} />
+    </div>
+  );
+});
+
+export function WorkbenchPanels({ groups, visible, widths, idBase, resizing }: {
+  groups: readonly WorkbenchGroup[];
+  visible: readonly WorkbenchGroup[];
+  widths: readonly number[];
+  idBase: string;
+  resizing: boolean;
+}): ReactElement {
+  const [previous, setPrevious] = useState<readonly OpenPane[]>([]);
+  const panes = reconcilePanes(previous, groups, visible, widths.map((width) => width >= WHITEBOARD_COLUMNS_MIN_PX));
+  if (panes !== previous) setPrevious(panes);
+
+  // A seat tab can own both a hidden conversation and its profile. Prune by open view,
+  // after layout cleanup has captured the last scroll position, not by the current tab kind.
+  useLayoutEffect(() => {
+    pruneWorkbenchScrollSnapshots(new Set(panes.map((pane) => pane.key)));
+  }, [panes]);
+  useLayoutEffect(() => clearWorkbenchScrollSnapshots, []);
 
   return (
-    <section
-      hidden={hidden}
-      data-workbench-group={group.id}
-      data-active={active ? "true" : undefined}
-      style={fill || widthPx <= 0 ? undefined : { width: widthPx }}
-      onPointerDownCapture={activateGroup}
-      onFocusCapture={activateGroup}
-      className={cx("relative min-h-0 min-w-0 flex-col", hidden ? "hidden" : "flex", fill || widthPx <= 0 ? "flex-1" : "flex-none")}
-    >
-      <WorkbenchTabBar group={group} groupActive={active} idBase={idBase} onContextMenu={onContextMenu} />
-      <div
-        role="tabpanel"
-        id={`${idBase}-panel-${group.id}`}
-        aria-labelledby={activeTab ? tabDomIdOf(idBase, activeTab.id) : undefined}
-        // Acting inside a preview tab (typing, pressing a control) keeps it open as a pinned tab.
-        onPointerDownCapture={(event) => {
-          if (event.target instanceof Element && event.target.closest(INTERACTIVE_SELECTOR)) pinIfPreview();
-        }}
-        onKeyDownCapture={pinIfPreview}
-        onDragOver={(event) => {
-          if (!hasWorkbenchTabDrag()) return;
-          event.preventDefault();
-          event.dataTransfer.dropEffect = "move";
-        }}
-        onDrop={(event) => {
-          if (!hasWorkbenchTabDrag()) return;
-          event.preventDefault();
-          dropWorkbenchTabDragOnGroup(group);
-        }}
-        className={cx("flex min-h-0 min-w-0 flex-1 flex-col", resizing && "pointer-events-none select-none")}
-      >
-        {activeTab && paneKey ? (
-          <WorkbenchTabScrollHost key={paneKey} tabKey={scrollTabKey} focusNonce={activeTab.focusNonce}>
-            <WorkbenchPane groupId={group.id} tab={activeTab} wide={widthPx >= WHITEBOARD_COLUMNS_MIN_PX} />
-          </WorkbenchTabScrollHost>
-        ) : null}
-      </div>
-      {multi && active ? <span aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 ring-2 ring-inset ring-gold-deep/70" /> : null}
-    </section>
+    <>
+      {panes.map((pane) => (
+        <RetainedView key={pane.key} visible={pane.column >= 0}>
+          <TabPanel
+            pane={pane}
+            idBase={idBase}
+            wide={pane.wide}
+            resizing={pane.column >= 0 && resizing}
+          />
+        </RetainedView>
+      ))}
+    </>
   );
 }

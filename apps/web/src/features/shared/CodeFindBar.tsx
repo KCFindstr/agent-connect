@@ -6,8 +6,9 @@
  */
 import { CaseSensitive, ChevronDown, ChevronUp, X } from "lucide-react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement, RefObject } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
+import { useViewAction } from "../../hooks/useViewAction";
 import { useI18n } from "../../i18n";
 import { cx } from "../../ui";
 import { ViewerToolButton } from "./ViewerChrome";
@@ -55,12 +56,12 @@ export function useCodeFind(rows: () => readonly FindRow[], scrollRef: RefObject
   const active = matches.length === 0 ? -1 : Math.min(activeChoice, matches.length - 1);
   const ranges = useMemo(() => (matches.length === 0 ? EMPTY_RANGES : groupFindMatches(matches, active)), [matches, active]);
 
-  useEffect(() => {
+  useViewAction(() => {
     if (active < 0) return;
     const hit = scrollRef.current?.querySelector(".rc-find-active");
     if (hit && typeof hit.scrollIntoView === "function") hit.scrollIntoView({ block: "center", inline: "nearest" });
     else if (!hit) reveal?.(matches[active]!.row);
-  }, [active, scrollNonce, matches, scrollRef, reveal]);
+  }, [active, scrollNonce, query, caseSensitive, matches[active]?.row, matches[active]?.start]);
 
   const show = useCallback(() => {
     setOpen(true);
@@ -105,7 +106,7 @@ export function useCodeFind(rows: () => readonly FindRow[], scrollRef: RefObject
 export function CodeFindBar({ find, returnFocusRef, className }: { find: CodeFind; returnFocusRef?: RefObject<HTMLElement | null>; className?: string }): ReactElement | null {
   const { t } = useI18n();
   const inputRef = useRef<HTMLInputElement | null>(null);
-  useEffect(() => {
+  useViewAction(() => {
     if (!find.open) return;
     inputRef.current?.focus({ preventScroll: true });
     inputRef.current?.select();

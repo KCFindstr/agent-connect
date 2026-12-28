@@ -3,11 +3,13 @@ import type { ReactElement, ReactNode, RefObject } from "react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { usePauseMedia } from "../../hooks/usePauseMedia";
 import { useReducedMotion, useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { cx } from "../lib/cx";
 import type { JewelTone } from "../lib/tones";
 import { useOverlay } from "../lib/useOverlay";
+import { RetainedView } from "../lib/RetainedView";
 import { usePresence } from "../lib/usePresence";
 import { CornerFlourishes } from "./CornerFlourish";
 import { GuildButton } from "./GuildButton";
@@ -31,6 +33,8 @@ const EXIT_MS = 180;
 
 export interface GuildModalProps {
   open: boolean;
+  /** Keep a revisitable view after the exit animation, with its effects disconnected. */
+  retainOnClose?: boolean;
   onClose: () => void;
   /** Rendered in a ribbon banner header (also the dialog's accessible name). */
   title?: ReactNode;
@@ -63,6 +67,7 @@ export interface GuildModalProps {
 /** Spring-popped PCR dialog with sunlit blurred backdrop and focus-scope ownership. */
 export function GuildModal({
   open,
+  retainOnClose = false,
   onClose,
   title,
   subtitle,
@@ -99,6 +104,7 @@ export function GuildModal({
   const [hasMoreBelow, setHasMoreBelow] = useState(false);
   const reducedMotion = useReducedMotion();
   const { mounted, state } = usePresence(open, reducedMotion ? 0 : EXIT_MS);
+  usePauseMedia(dialogRef, mounted);
   useOverlay({
     scope: "modal",
     open,
@@ -135,7 +141,7 @@ export function GuildModal({
     return () => observer.disconnect();
   }, [mounted, fixedHeight, syncOverflow, children]);
 
-  if (!mounted) return null;
+  if (!mounted && !retainOnClose) return null;
 
   const closeButton = hideCloseButton ? null : canMaximize ? (
     <span className="inline-flex items-center gap-2">
@@ -157,7 +163,7 @@ export function GuildModal({
   const hasRibbon = header === undefined && title !== undefined;
   const bodyAtTop = header === undefined && !hasRibbon && subHeader === undefined;
 
-  return createPortal(
+  const portal = createPortal(
     <div
       className={cx(
         "fixed inset-0 z-50 grid place-items-center p-3",
@@ -251,4 +257,5 @@ export function GuildModal({
     </div>,
     document.body,
   );
+  return retainOnClose ? <RetainedView visible={mounted}>{portal}</RetainedView> : portal;
 }

@@ -116,8 +116,10 @@ export type {
   ParsedChatThreadKey,
 } from "./chatUnreadStore";
 
-export { MAX_BTW_TOOL_ACTIVITIES, askBtw, isBtwActive, reduceBtwEvent, useBtwStore } from "./btwStore";
+export { askBtw, isBtwActive, reduceBtwEvent, useBtwStore } from "./btwStore";
 export type { BtwActions, BtwEntry, BtwEntryPhase, BtwState, BtwStore, BtwUpdatedEvent } from "./btwStore";
+export { isPredictionEnabled, usePromptPredictionStore, withPredictionChoice } from "./promptPredictionStore";
+export type { PromptPrediction, PromptPredictionState } from "./promptPredictionStore";
 export { installBtwTabSync, openBtwWorkbenchTab } from "./btwTabSync";
 
 export * from "./selectors";

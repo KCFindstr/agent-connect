@@ -1,11 +1,11 @@
-/** `/btw` store: early events, streaming, tool pills, stale ids, stop, dismiss, reset, and the tab that owns it. */
-import type { BtwStartResult, CampusSnapshot } from "@acr/shared-types";
+/** `/btw` store: early events, streaming, chat entries, stale ids, stop, dismiss, reset, and the tab that owns it. */
+import type { BtwStartResult, CampusSnapshot, ChatWireEntry } from "@acr/shared-types";
 
 import { createInitialWorkbenchState } from "../features/workbench/workbenchReducer";
 import type { DaemonClient } from "../services";
 import { DaemonClientError } from "../services";
 import type { BtwUpdatedEvent } from "./btwStore";
-import { MAX_BTW_TOOL_ACTIVITIES, useBtwStore } from "./btwStore";
+import { useBtwStore } from "./btwStore";
 import { installBtwTabSync } from "./btwTabSync";
 import { getClient, installClient } from "./guild/support";
 import { useUiStore } from "./uiStore";
@@ -55,6 +55,12 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
   installClient(client as unknown as DaemonClient, () => undefined);
   const btw = useBtwStore.getState;
   const entry = () => btw().bySeat[SEAT];
+  const messages = (author: "human" | "agent" | "system"): string[] =>
+    (entry()?.entries ?? []).flatMap((item) => (item.kind === "message" && item.author === author ? [item.text] : []));
+  const question = (): string => messages("human").join();
+  const text = (): string => messages("agent").join("|");
+  const error = (): string | null => messages("system")[0] ?? null;
+  const kinds = (): string => (entry()?.entries ?? []).map((item) => (item.kind === "tool_call" ? `${item.toolName}:${item.status}` : item.kind === "message" ? item.author : item.kind)).join("|");
   const reset = (): void => {
     btw().resetAll();
     starts.length = 0;
@@ -69,44 +75,63 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     assert(entry()?.phase === "idle" && entry()?.open === true && starts.length === 0, "a blank /btw opens an idle card without a call");
     void btw().startBtw(SEAT, "  where is the retry limit?  ");
     assert(starts.length === 1 && starts[0]!.prompt === "where is the retry limit?", "the question is trimmed and sent once");
-    assert(entry()?.phase === "starting" && entry()?.question === "where is the retry limit?" && entry()?.btwId === null, "the card shows starting before the call resolves");
+    assert(entry()?.phase === "starting" && question() === "where is the retry limit?" && entry()?.btwId === null, "the card shows starting before the call resolves");
     passed += 1;
 
     // Early events: buffered until the call resolves, then replayed in order.
     btw().applyBtwEvent(event("b1", "starting"));
     btw().applyBtwEvent(event("b1", "streaming", { toolActivity: "Read src/config.ts" }));
     btw().applyBtwEvent(event("b1", "streaming", { deltaText: "Retries: " }));
-    assert(entry()?.text === "" && entry()?.btwId === null, "early events wait for the id");
+    assert(text() === "" && entry()?.btwId === null, "early events wait for the id");
     starts[0]!.resolve({ btwId: "b1", seatId: SEAT, forkedFromSession: true });
     await tick();
     assert(entry()?.btwId === "b1" && entry()?.phase === "streaming", "the id lands and the buffered phase applies");
-    assert(entry()?.text === "Retries: " && entry()?.toolActivities.join("|") === "Read src/config.ts", "no early delta or tool is dropped");
+    assert(kinds() === "human|Read src/config.ts:succeeded|agent" && text() === "Retries: ", "no early delta or tool is dropped, and they keep their order");
     assert(entry()?.forkedFromSession === true, "fork context comes from the start result");
     passed += 1;
 
     // Streaming deltas, then finalText reconciles the answer.
     btw().applyBtwEvent(event("b1", "streaming", { deltaText: "3" }));
-    assert(entry()?.text === "Retries: 3", "deltas append");
+    assert(text() === "Retries: 3", "deltas append");
     btw().applyBtwEvent(event("b1", "completed", { finalText: "Retries: **3** (1500ms)." }));
-    assert(entry()?.phase === "completed" && entry()?.text === "Retries: **3** (1500ms).", "finalText replaces the streamed text");
+    assert(entry()?.phase === "completed" && text() === "Retries: **3** (1500ms).", "finalText replaces the streamed text");
     btw().applyBtwEvent(event("b1", "streaming", { deltaText: "late" }));
-    assert(entry()?.phase === "completed" && !entry()!.text.includes("late"), "a settled answer ignores late events");
+    assert(entry()?.phase === "completed" && !text().includes("late"), "a settled answer ignores late events");
     passed += 1;
 
-    // Tool activity: deduplicated and capped.
+    // An older daemon's tool names become tool calls in the order they ran, and the last one runs until something follows.
     reset();
     void btw().startBtw(SEAT, "tools");
     starts[0]!.resolve({ btwId: "b2", seatId: SEAT, forkedFromSession: false });
     await tick();
-    btw().applyBtwEvent(event("b2", "streaming", { toolActivity: "Read a.ts", forkedFromSession: false }));
-    btw().applyBtwEvent(event("b2", "streaming", { toolActivity: "Read a.ts", forkedFromSession: false }));
-    for (let index = 0; index < MAX_BTW_TOOL_ACTIVITIES + 3; index += 1) {
-      btw().applyBtwEvent(event("b2", "streaming", { toolActivity: `Grep ${index}`, forkedFromSession: false }));
+    for (const toolActivity of ["Read a.ts", "Read a.ts", "Grep retry"]) {
+      btw().applyBtwEvent(event("b2", "streaming", { toolActivity, forkedFromSession: false }));
     }
-    const tools = entry()!.toolActivities;
-    assert(tools.length === MAX_BTW_TOOL_ACTIVITIES && new Set(tools).size === tools.length, "tool pills are unique and capped");
-    assert(tools[tools.length - 1] === `Grep ${MAX_BTW_TOOL_ACTIVITIES + 2}` && !tools.includes("Read a.ts"), "the oldest pills drop off first");
+    assert(kinds() === "human|Read a.ts:succeeded|Grep retry:running", "tool calls line up without repeats");
+    btw().applyBtwEvent(event("b2", "streaming", { deltaText: "Found it.", forkedFromSession: false }));
+    btw().applyBtwEvent(event("b2", "streaming", { toolActivity: "Read b.ts", forkedFromSession: false }));
+    btw().applyBtwEvent(event("b2", "streaming", { deltaText: "Done.", forkedFromSession: false }));
+    btw().applyBtwEvent(event("b2", "completed", { finalText: "Found it.Done.", forkedFromSession: false }));
+    assert(kinds() === "human|Read a.ts:succeeded|Grep retry:succeeded|agent|Read b.ts:succeeded|agent" && text() === "Found it.|Done.", "replies stay where they were said");
+    assert(entry()!.entries.every((item) => item.turnStatus === "completed"), "the settled answer is a settled turn");
     assert(entry()?.forkedFromSession === false, "a fresh read-only session is reported as such");
+    passed += 1;
+
+    // Ready-made entries: updated in place by id, and they replace what plain text already laid out.
+    const wire = (id: string, patch: Partial<ChatWireEntry> & Pick<ChatWireEntry, "kind">): ChatWireEntry =>
+      ({ id, seq: 0, seatId: SEAT, projectId: "pod", threadKey: SEAT, turnId: "b2b", createdAt: "2026-12-27T00:00:00Z", updatedAt: "2026-12-27T00:00:00Z", turnStatus: "streaming", truncated: false, ...patch }) as ChatWireEntry;
+    const call = (succeeded: boolean | null): ChatWireEntry => wire("t1", { kind: "tool_call", toolName: "Read", input: "{}", output: null, succeeded } as Partial<ChatWireEntry> & { kind: "tool_call" });
+    reset();
+    void btw().startBtw(SEAT, "ready made");
+    btw().applyBtwEvent(event("b2b", "streaming", { deltaText: "plain" }));
+    btw().applyBtwEvent(event("b2b", "streaming", { entries: [wire("q", { kind: "user", text: "ready made", clientRequestId: null }), call(null)] }));
+    btw().applyBtwEvent(event("b2b", "streaming", { entries: [call(true), wire("a1", { kind: "assistant", text: "Three", authorLabel: "Grok" })] }));
+    starts[0]!.resolve({ btwId: "b2b", seatId: SEAT, forkedFromSession: true });
+    await tick();
+    assert(kinds() === "human|Read:succeeded|agent" && text() === "Three", "ready-made entries land once, in order, beside the one question");
+    btw().applyBtwEvent(event("b2b", "streaming", { deltaText: " ignored", toolActivity: "Ignored" }));
+    btw().applyBtwEvent(event("b2b", "completed", { finalText: "ignored", entries: [wire("a1", { kind: "assistant", text: "Three times.", authorLabel: "Grok", turnStatus: "completed" })] }));
+    assert(kinds() === "human|Read:succeeded|agent" && text() === "Three times." && entry()?.phase === "completed", "plain text never doubles a ready-made answer");
     passed += 1;
 
     // Stale ids: another btwId, or a superseded call, never touches the current card.
@@ -117,13 +142,13 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     btw().applyBtwEvent(event("new", "streaming", { deltaText: "from the second" }));
     starts[0]!.resolve({ btwId: "old", seatId: SEAT, forkedFromSession: true });
     await tick();
-    assert(cancels.includes("old") && entry()?.question === "second" && entry()?.btwId === null, "a superseded call is cancelled and not adopted");
+    assert(cancels.includes("old") && question() === "second" && entry()?.btwId === null, "a superseded call is cancelled and not adopted");
     starts[1]!.resolve({ btwId: "new", seatId: SEAT, forkedFromSession: true });
     await tick();
-    assert(entry()?.btwId === "new" && entry()?.text === "from the second", "only the current id's early events replay");
+    assert(entry()?.btwId === "new" && text() === "from the second", "only the current id's early events replay");
     btw().applyBtwEvent(event("old", "streaming", { deltaText: "!!" }));
     btw().applyBtwEvent(event("other", "completed", { finalText: "nope" }));
-    assert(entry()?.text === "from the second" && entry()?.phase === "streaming", "events for other ids are ignored");
+    assert(text() === "from the second" && entry()?.phase === "streaming", "events for other ids are ignored");
     passed += 1;
 
     // Stop: cancels the fork and marks the card; failures stay readable.
@@ -131,7 +156,8 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     await btw().cancelBtw(SEAT);
     assert(cancels.join() === "new" && entry()?.phase === "cancelled", "Stop cancels the running side question");
     btw().applyBtwEvent(event("new", "streaming", { deltaText: "more" }));
-    assert(entry()?.phase === "cancelled" && entry()?.text === "from the second", "a stopped answer stays stopped");
+    assert(entry()?.phase === "cancelled" && text() === "from the second", "a stopped answer stays stopped");
+    assert(entry()!.entries.every((item) => item.turnStatus === "interrupted"), "a stopped answer is an interrupted turn");
     reset();
     void btw().startBtw(SEAT, "stop early");
     await btw().cancelBtw(SEAT);
@@ -143,7 +169,7 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     void btw().startBtw(SEAT, "rejected");
     starts[0]!.reject(new DaemonClientError("INVALID_INPUT", "Side questions are off for this seat"));
     await tick();
-    assert(entry()?.phase === "failed" && entry()?.error === "Side questions are off for this seat", "a rejected start fails with a readable error");
+    assert(entry()?.phase === "failed" && error() === "Side questions are off for this seat", "a rejected start fails with a readable error");
     passed += 1;
 
     // Dismiss: stops an active fork, removes the card, and never brings it back.
@@ -185,7 +211,7 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     btw().applyBtwEvent(event("b7", "completed", { finalText: "done-deltas" }));
     starts[0]!.resolve({ btwId: "b7", seatId: SEAT, forkedFromSession: true });
     await tick();
-    assert(entry()?.phase === "completed" && entry()?.text === "done-deltas", "terminal event preserved past 512 early deltas");
+    assert(entry()?.phase === "completed" && text() === "done-deltas", "terminal event preserved past 512 early deltas");
 
     reset();
     void btw().startBtw(SEAT, "many tools");
@@ -195,7 +221,7 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     btw().applyBtwEvent(event("b8", "failed", { error: "tool boom" }));
     starts[0]!.resolve({ btwId: "b8", seatId: SEAT, forkedFromSession: true });
     await tick();
-    assert(entry()?.phase === "failed" && entry()?.error === "tool boom", "terminal failed event preserved even when 550 tool frames fill the buffer");
+    assert(entry()?.phase === "failed" && error() === "tool boom", "terminal failed event preserved even when 550 tool frames fill the buffer");
     passed += 1;
 
     // Transient disconnect settles active cards (keeping partial text), and `{ cancelled: false }` from Stop settles a stranded card.
@@ -206,11 +232,11 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
     btw().applyBtwEvent(event("b9", "streaming", { deltaText: "partial answer" }));
     btw().interruptActive();
     assert(
-      entry()?.phase === "failed" && entry()?.text === "partial answer" && Boolean(entry()?.error),
+      entry()?.phase === "failed" && text() === "partial answer" && Boolean(error()),
       "interruptActive settles streaming cards to failed while retaining partial text",
     );
     btw().applyBtwEvent(event("b9", "streaming", { deltaText: " ignored" }));
-    assert(entry()?.text === "partial answer", "interrupted card ignores subsequent late deltas");
+    assert(text() === "partial answer", "interrupted card ignores subsequent late deltas");
 
     reset();
     void btw().startBtw(SEAT, "stop already finished");
