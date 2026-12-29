@@ -119,7 +119,7 @@ export const zhCNCampus = {
   "build.remove": "移除",
   "build.undo": "撤销",
   "build.quickActions": "家具操作",
-  "build.idleHint": "在下方选择家具，点击家具或地毯来移动，拖动地毯边缘调整大小 · 指向家具按 R 旋转",
+  "build.idleHint": "在下方选择家具；点击已有家具显示操作按钮，拖动家具或地毯来移动，拖动地毯边缘调整大小 · 按 R 旋转",
   "build.hint": "点击放置 · R 旋转 · Esc 取消",
   "build.invalidPlacement": "这里已经被占用了，换一格试试。",
   "build.assignPod": "分配给小队",

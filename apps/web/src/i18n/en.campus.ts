@@ -117,7 +117,7 @@ export const enCampus = {
   "build.remove": "Remove",
   "build.undo": "Undo",
   "build.quickActions": "Furniture actions",
-  "build.idleHint": "Pick a piece below, click furniture or carpets to move, drag carpet edges to resize · R turns hovered furniture",
+  "build.idleHint": "Pick a piece below; click furniture for its actions, drag furniture or carpets to move them, drag carpet edges to resize · R to rotate",
   "build.hint": "Click to place · R to rotate · Esc to cancel",
   "build.invalidPlacement": "That spot is taken. Try another tile.",
   "build.assignPod": "Assign to pod",

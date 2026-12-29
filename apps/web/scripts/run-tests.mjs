@@ -197,6 +197,7 @@ try {
     ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],
     ["/src/features/build-mode/wallsAndFurniture.test.ts", "runWallsAndFurnitureTests"],
     ["/src/campus/coinEconomy.test.ts", "runCoinEconomyTests"],
+    ["/src/campus/buildModeInput.test.ts", "runBuildModeInputTests"],
   ]) {
     const test = await server.ssrLoadModule(path);
     console.log(`PASS ${path.split("/").at(-1)} (${(await test[suite]()).passed} groups)`);

@@ -400,6 +400,10 @@ export class CampusEngine {
   /** Build Mode: the furniture whose quick actions are showing, and whether the pointer is on them. */
   private buildActionsObjectId: ObjectId | null = null;
   private buildActionsHovered = false;
+  /** A click or tap keeps the quick actions open with no pointer over them (touch has no hover). */
+  private buildActionsPinned = false;
+  /** Keeps the bar where it is after a turn moved the piece's top, as an offset from the projected world origin. */
+  private buildActionsHold: { dx: number; dy: number } | null = null;
   private buildActionsAnchor: { x: number; y: number } | null = null;
   private lastBuildObjectHoverScreen: { x: number; y: number } | null = null;
   private buildActionsTimer: ReturnType<typeof setTimeout> | null = null;
@@ -898,10 +902,10 @@ export class CampusEngine {
     this.setHoveredTip(null);
     this.layers?.furniture.setHover(null);
     this.clearPodHover();
-    if (!this.buildActionsHovered) this.setBuildRugHighlight(null);
+    if (!this.buildActionsHovered && !this.buildActionsPinned) this.setBuildRugHighlight(null);
     this.clearSeatHover();
-    // The quick actions go too: a pan, blur or press elsewhere would leave them pinned with no pointer-leave.
-    this.dismissBuildActions();
+    // Hovered quick actions go too: a pan, blur or press elsewhere would leave them open with no pointer-leave.
+    if (!this.buildActionsPinned) this.dismissBuildActions();
     const canvas = this.renderer?.domElement;
     if (canvas && !(this.build.enabled && this.activeDraft())) canvas.style.cursor = "grab";
     if (hadHover) this.callbacks.onHoverChange?.(null);
@@ -1292,7 +1296,7 @@ export class CampusEngine {
    * Canvas-local CSS px hit test: nearest character → opaque furniture sprite pixel → furniture
    * footprint → Project Carpet → floor tile.
    */
-  hitTestScreen(sx: number, sy: number): CampusHitResult | null {
+  hitTestScreen(sx: number, sy: number, touch = false): CampusHitResult | null {
     const layers = this.layers;
     if (!layers) return null;
     const hit = this.foregroundHit(sx, sy);
@@ -1301,7 +1305,7 @@ export class CampusEngine {
     const footprint = layers.furniture.hitTestFootprint(ground);
     if (footprint) return footprint;
     if (this.build.enabled && !this.activeDraft()) {
-      const rugHandle = this.rugResizeHitAt(ground);
+      const rugHandle = this.rugResizeHitAt(ground, touch);
       if (rugHandle) return rugHandle;
     }
     const podRug = layers.tileMap.hitTestPodRug(ground);
@@ -2435,6 +2439,22 @@ export class CampusEngine {
     this.overlayStamp.set(key, this.frameStamp);
   }
 
+  /** True while the screen box around a placed object's floor tiles and its visual top overlaps the view. */
+  private isObjectInView(obj: TownObject, top: Vec2): boolean {
+    const bounds = obj.kind === "rug_pod" || !this.pack ? rugBounds(obj) : boundsOfCells(placementCells(this.pack.furniture, obj));
+    let [minX, maxX, minY, maxY] = [top.x, top.x, top.y, top.y];
+    for (const gx of bounds ? [bounds.minGx, bounds.maxGx] : []) {
+      for (const gz of bounds ? [bounds.minGz, bounds.maxGz] : []) {
+        const p = this.camera.project(gx, 0, gz);
+        minX = Math.min(minX, p.x);
+        maxX = Math.max(maxX, p.x);
+        minY = Math.min(minY, p.y);
+        maxY = Math.max(maxY, p.y);
+      }
+    }
+    return maxX >= 0 && maxY >= 0 && minX <= this.camera.viewportWidth - this.rightInsetPx && minY <= this.camera.viewportHeight;
+  }
+
   private pushOverlayFrame(): void {
     const layers = this.layers;
     if (!layers || this.occluded) return;
@@ -2486,20 +2506,23 @@ export class CampusEngine {
           const medallion = toScreen({ x: b.maxGx - 0.6, y: 0, z: b.maxGz - 0.6 });
           const center = toScreen({ x: (b.minGx + b.maxGx) / 2, y: 0, z: (b.minGz + b.maxGz) / 2 });
           const pick = medallion && isPointInViewport(medallion, viewport, 24) ? medallion : center;
-          if (pick) {
-            top = {
-              x: Math.round(clamp(pick.x, 108, Math.max(108, viewport.width - 108))),
-              y: Math.round(clamp(pick.y - 12, 56, Math.max(56, viewport.height - 96))),
-            };
-          }
+          if (pick) top = { x: pick.x, y: pick.y - 12 };
         } else {
           top = layers.furniture.getObjectScreenTop(item.objectId, (x, y, z) => this.camera.project(x, y, z));
         }
         // OverlayBuildActions includes a bottom hover bridge (`pb-2`), so `dy = 2` keeps the
         // visible toolbar 6px above the furniture's visual top while removing any dead hover gap.
-        const x = top ? top.x : 0;
-        const y = top ? top.y + 2 : 0;
-        const visible = top !== null && isPointInViewport({ x, y }, viewport, 48);
+        let x = top ? top.x : 0;
+        let y = top ? top.y + 2 : 0;
+        const visible = top !== null && actionsObj !== undefined && this.isObjectInView(actionsObj, top);
+        if (this.buildActionsHold) {
+          const origin = this.camera.project(0, 0, 0);
+          x = origin.x + this.buildActionsHold.dx;
+          y = origin.y + this.buildActionsHold.dy;
+        }
+        // The whole bar stays on screen while any part of the piece does.
+        x = Math.round(clamp(x, 108, Math.max(108, viewport.width - this.rightInsetPx - 108)));
+        y = Math.round(clamp(y, 58, Math.max(58, viewport.height - 94)));
         this.buildActionsAnchor = visible ? { x, y } : null;
         this.writeAnchor(item.key, visible ? x : HIDDEN_ANCHOR.x, visible ? y : HIDDEN_ANCHOR.y, visible, 0);
         continue;
@@ -2764,7 +2787,7 @@ export class CampusEngine {
   private inputHandlers(): ConstructorParameters<typeof InputRouter>[2] {
     return {
       isInteractive: () => this.status === "ready",
-      hitTest: (sx, sy) => this.hitTestScreen(sx, sy),
+      hitTest: (sx, sy, touch) => this.hitTestScreen(sx, sy, touch),
       onSeatContextMenu: (seatId, clientX, clientY) => {
         this.clearHoverState();
         this.callbacks.onSeatContextMenu?.(seatId, clientX, clientY);
@@ -2936,12 +2959,8 @@ export class CampusEngine {
       this.setBuildActionsTarget(null, true);
       return;
     }
-    const hitObjectId =
-      hit?.kind === "object"
-        ? hit.objectId
-        : hit?.kind === "pod_rug"
-          ? (hit.rugResize?.objectId ?? this.carpetObjectAt(hit.projectId, sx, sy))
-          : null;
+    if (this.buildActionsPinned) return;
+    const hitObjectId = this.buildObjectAt(hit, sx, sy);
     if (hitObjectId !== null && hitObjectId === this.buildActionsObjectId) {
       if (sx >= 0) this.lastBuildObjectHoverScreen = { x: sx, y: sy };
       this.clearBuildActionsSwitchTimer();
@@ -3002,6 +3021,8 @@ export class CampusEngine {
       if (immediate) {
         this.clearBuildActionsSwitchTimer();
         this.buildActionsHovered = false;
+        this.buildActionsPinned = false;
+        this.buildActionsHold = null;
         this.buildActionsAnchor = null;
         this.lastBuildObjectHoverScreen = null;
       }
@@ -3017,7 +3038,7 @@ export class CampusEngine {
       this.refreshOverlayItems();
       return;
     }
-    if (this.buildActionsObjectId === null || this.buildActionsHovered || this.buildActionsTimer !== null) return;
+    if (this.buildActionsObjectId === null || this.buildActionsHovered || this.buildActionsPinned || this.buildActionsTimer !== null) return;
     this.buildActionsTimer = setTimeout(() => {
       this.buildActionsTimer = null;
       if (!this.buildActionsHovered) this.setBuildActionsTarget(null, true);
@@ -3034,7 +3055,36 @@ export class CampusEngine {
         this.buildActionsTimer = null;
       }
     }
-    if (!hovered) this.setBuildActionsTarget(null);
+    if (!hovered) {
+      if (this.buildActionsHold) {
+        this.buildActionsHold = null;
+        this.markRenderDirty(false);
+      }
+      this.setBuildActionsTarget(null);
+    }
+  }
+
+  /** Select a piece of furniture or a carpet: its quick actions stay until a click elsewhere, a drag or Escape. */
+  private pinBuildActions(objectId: ObjectId): void {
+    if (objectId !== this.buildActionsObjectId) this.setBuildActionsTarget(objectId, true);
+    this.clearBuildActionsSwitchTimer();
+    if (this.buildActionsTimer !== null) clearTimeout(this.buildActionsTimer);
+    this.buildActionsTimer = null;
+    this.buildActionsHold = null;
+    this.buildActionsPinned = true;
+    this.syncBuildRugHighlightFromActiveTarget();
+    this.markRenderDirty(false);
+  }
+
+  /** A turn from the quick actions: the bar stays open and in place, so the same button can be pressed again. */
+  turnFromBuildActions(objectId: ObjectId, quarterTurns: 1 | 2): boolean {
+    const anchor = this.buildActionsObjectId === objectId ? this.buildActionsAnchor : null;
+    this.pinBuildActions(objectId);
+    if (anchor) {
+      const origin = this.camera.project(0, 0, 0);
+      this.buildActionsHold = { dx: anchor.x - origin.x, dy: anchor.y - origin.y };
+    }
+    return this.turnObject(objectId, quarterTurns);
   }
 
   /** Hide the quick actions at once (an action was taken). */
@@ -3074,21 +3124,9 @@ export class CampusEngine {
     const cb = this.callbacks;
     if (this.build.enabled) {
       if (this.isTileBrushDraft()) return;
-      const pickUp =
-        hit?.kind === "object"
-          ? hit.objectId
-          : hit?.kind === "pod_rug"
-            ? (hit.rugResize?.objectId ?? this.carpetObjectAt(hit.projectId, sx, sy))
-            : null;
-      if (pickUp) {
-        this.lastPointer = { x: sx, y: sy };
-        const obj = this.index.objectsById.get(pickUp);
-        const grabOffset =
-          obj && this.pack
-            ? grabOffsetForObject(this.pack.furniture, obj, this.camera.screenToGround(sx, sy))
-            : undefined;
-        cb.onBuildPickUp?.(pickUp, grabOffset);
-      }
+      const objectId = this.buildObjectAt(hit, sx, sy);
+      if (objectId) this.pinBuildActions(objectId);
+      else this.dismissBuildActions();
       return;
     }
     switch (hit?.kind) {
@@ -3127,7 +3165,14 @@ export class CampusEngine {
     }
   }
 
-  /** The pod's own Project Carpet object under a screen point (Build Mode pick-up), if it has one. */
+  /** The furniture or Project Carpet a Build Mode hit at a screen point stands for. */
+  private buildObjectAt(hit: CampusHitResult | null, sx: number, sy: number): ObjectId | null {
+    if (hit?.kind === "object") return hit.objectId;
+    if (hit?.kind !== "pod_rug") return null;
+    return hit.rugResize?.objectId ?? this.carpetObjectAt(hit.projectId, sx, sy);
+  }
+
+  /** The pod's own Project Carpet object under a screen point, if it has one. */
   private carpetObjectAt(projectId: ProjectId, sx: number, sy: number): ObjectId | null {
     const pack = this.pack;
     if (!pack) return null;
@@ -3165,9 +3210,9 @@ export class CampusEngine {
         this.updateRugResizePreview(sx, sy);
         return true;
       }
-      if (hit.kind !== "object") return false;
-      const obj = this.index.objectsById.get(hit.objectId);
+      const obj = this.index.objectsById.get(this.buildObjectAt(hit, start.x, start.y) ?? "");
       if (!obj || !this.pack) return false;
+      this.dismissBuildActions();
       this.clearHoverState();
       this.objectDragId = obj.id;
       const grabOffset = grabOffsetForObject(this.pack.furniture, obj, this.camera.screenToGround(start.x, start.y));
@@ -3278,6 +3323,8 @@ export class CampusEngine {
         else if (this.build.enabled && this.activeDraft()) {
           this.localDraft = null;
           this.callbacks.onBuildCancel?.();
+        } else if (this.buildActionsPinned) {
+          this.dismissBuildActions();
         } else if (this.hoveredSeatId !== null || this.hoveredPodId !== null || this.seatHover.hasWork || this.podHover.hasWork) {
           this.clearHoverState();
         }
@@ -3873,8 +3920,13 @@ export class CampusEngine {
     this.setBuildPreview(preview);
   }
 
-  /** Build mode with nothing in hand: R turns the furniture under the pointer where it stands. */
+  /** Build mode with nothing in hand: R turns the selected furniture where it stands, else the piece under the pointer. */
   private rotateHoveredObject(): void {
+    const selected = this.buildActionsPinned && this.buildActionsObjectId ? this.index.objectsById.get(this.buildActionsObjectId) : undefined;
+    if (selected && selected.kind !== "rug_pod") {
+      this.turnObject(selected.id, 1);
+      return;
+    }
     const hit = this.lastPointer ? this.hitTestScreen(this.lastPointer.x, this.lastPointer.y) : null;
     const objectId = hit?.kind === "object" ? hit.objectId : this.buildActionsObjectId;
     if (objectId) this.turnObject(objectId, 1);
@@ -3926,7 +3978,7 @@ export class CampusEngine {
     return this.index.objects.find((o) => o.kind === "rug_pod" && o.projectId === projectId) ?? null;
   }
 
-  private rugResizeHitAt(ground: GridPoint): CampusHitResult | null {
+  private rugResizeHitAt(ground: GridPoint, touch: boolean): CampusHitResult | null {
     const candidates: Array<{ bounds: GridBounds; data: { projectId: ProjectId; objectId: ObjectId } }> = [];
     for (const pod of this.podLayouts) {
       const carpet = this.primaryCarpetForProject(pod.projectId);
@@ -3936,7 +3988,7 @@ export class CampusEngine {
         data: { projectId: pod.projectId, objectId: carpet.id },
       });
     }
-    const best = pickBestRugResizeHit(candidates, ground);
+    const best = pickBestRugResizeHit(candidates, ground, touch);
     if (!best) return null;
     return {
       kind: "pod_rug",

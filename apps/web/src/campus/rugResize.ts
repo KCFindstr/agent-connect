@@ -39,6 +39,9 @@ export const RUG_HANDLE_MARGIN_OUT = 0.32;
 const RUG_HANDLE_MARGIN_IN = 0.36;
 /** Grab radius (grid tiles) around each corner grip. */
 const RUG_CORNER_RADIUS = 0.42;
+/** A finger's grab zones: wider, but the middle of an outer tile still moves the carpet. */
+const RUG_TOUCH_MARGIN = 0.45;
+const RUG_TOUCH_CORNER_RADIUS = 0.6;
 
 /** Four corner grips and four edge-midpoint grips around a Project Carpet footprint. */
 export function rugResizeHandles(bounds: GridBounds): RugResizeHandlePoint[] {
@@ -61,22 +64,24 @@ export function rugResizeHandles(bounds: GridBounds): RugResizeHandlePoint[] {
  * Corners win over edges when both are in range. On 1x1 or 2x2 carpets, the inward zone shrinks
  * proportionally so the center remains clickable for pick-up/move.
  */
-export function hitTestRugResizeHandle(bounds: GridBounds, point: GridPoint): RugResizeHandlePoint | null {
+export function hitTestRugResizeHandle(bounds: GridBounds, point: GridPoint, touch = false): RugResizeHandlePoint | null {
   const spanX = bounds.maxGx - bounds.minGx;
   const spanZ = bounds.maxGz - bounds.minGz;
   if (spanX <= 0 || spanZ <= 0) return null;
 
+  const out = touch ? RUG_TOUCH_MARGIN : RUG_HANDLE_MARGIN_OUT;
+  const inward = touch ? RUG_TOUCH_MARGIN : RUG_HANDLE_MARGIN_IN;
   if (
-    point.gx < bounds.minGx - RUG_HANDLE_MARGIN_OUT ||
-    point.gx > bounds.maxGx + RUG_HANDLE_MARGIN_OUT ||
-    point.gz < bounds.minGz - RUG_HANDLE_MARGIN_OUT ||
-    point.gz > bounds.maxGz + RUG_HANDLE_MARGIN_OUT
+    point.gx < bounds.minGx - out ||
+    point.gx > bounds.maxGx + out ||
+    point.gz < bounds.minGz - out ||
+    point.gz > bounds.maxGz + out
   ) {
     return null;
   }
 
   const handles = rugResizeHandles(bounds);
-  const cornerRadius = Math.min(RUG_CORNER_RADIUS, Math.min(spanX, spanZ) * 0.38 + 0.08);
+  const cornerRadius = Math.min(touch ? RUG_TOUCH_CORNER_RADIUS : RUG_CORNER_RADIUS, Math.min(spanX, spanZ) * 0.38 + 0.08);
   let bestCorner: RugResizeHandlePoint | null = null;
   let bestCornerDist = cornerRadius;
   for (const h of handles) {
@@ -89,12 +94,12 @@ export function hitTestRugResizeHandle(bounds: GridBounds, point: GridPoint): Ru
   }
   if (bestCorner) return bestCorner;
 
-  const inX = Math.min(RUG_HANDLE_MARGIN_IN, spanX * 0.28);
-  const inZ = Math.min(RUG_HANDLE_MARGIN_IN, spanZ * 0.28);
-  const nearMinX = point.gx >= bounds.minGx - RUG_HANDLE_MARGIN_OUT && point.gx <= bounds.minGx + inX;
-  const nearMaxX = point.gx >= bounds.maxGx - inX && point.gx <= bounds.maxGx + RUG_HANDLE_MARGIN_OUT;
-  const nearMinZ = point.gz >= bounds.minGz - RUG_HANDLE_MARGIN_OUT && point.gz <= bounds.minGz + inZ;
-  const nearMaxZ = point.gz >= bounds.maxGz - inZ && point.gz <= bounds.maxGz + RUG_HANDLE_MARGIN_OUT;
+  const inX = Math.min(inward, spanX * 0.28);
+  const inZ = Math.min(inward, spanZ * 0.28);
+  const nearMinX = point.gx >= bounds.minGx - out && point.gx <= bounds.minGx + inX;
+  const nearMaxX = point.gx >= bounds.maxGx - inX && point.gx <= bounds.maxGx + out;
+  const nearMinZ = point.gz >= bounds.minGz - out && point.gz <= bounds.minGz + inZ;
+  const nearMaxZ = point.gz >= bounds.maxGz - inZ && point.gz <= bounds.maxGz + out;
 
   const dMinX = nearMinX ? Math.abs(point.gx - bounds.minGx) : Infinity;
   const dMaxX = nearMaxX ? Math.abs(point.gx - bounds.maxGx) : Infinity;
@@ -156,6 +161,7 @@ function distanceToBounds(bounds: GridBounds, point: GridPoint): number {
 export function pickBestRugResizeHit<T>(
   candidates: readonly RugResizeCandidate<T>[],
   point: GridPoint,
+  touch = false,
 ): RugResizeHit<T> | null {
   const EPS = 1e-6;
   let best: {
@@ -170,7 +176,7 @@ export function pickBestRugResizeHit<T>(
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
     if (!candidate) continue;
-    const handle = hitTestRugResizeHandle(candidate.bounds, point);
+    const handle = hitTestRugResizeHandle(candidate.bounds, point, touch);
     if (!handle) continue;
     const inside = boundsContainTile(candidate.bounds, point.gx, point.gz);
     const handleDist = distanceToHandle(candidate.bounds, handle, point);

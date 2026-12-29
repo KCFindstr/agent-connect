@@ -6,7 +6,7 @@ import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { PersonaStrength } from "../../persona";
-import { PERSONA_STRENGTHS, assignmentFor, effectiveStrength, pickText, resolvePersona, usePersonaStore } from "../../persona";
+import { PERSONA_STRENGTHS, assignmentFor, effectiveStrength, pickText, resolvePersona, usePersonaStore, withResolvedUserTitle } from "../../persona";
 import { useGuildStore } from "../../stores";
 import { GuildButton, GuildSelect, seatVisualFamily } from "../../ui";
 import { PersonaStudioModal } from "./PersonaStudioModal";
@@ -19,6 +19,7 @@ export function PersonaSection({ seat }: { seat: SeatInstance }): ReactElement {
   const seats = usePersonaStore((state) => state.seats);
   const assign = usePersonaStore((state) => state.assign);
   const canChange = useGuildStore((state) => state.capabilities.seatPersona);
+  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName ?? "");
   const data = { customs, seats };
   const persona = resolvePersona(data, seat.seatId, seatVisualFamily(seat));
   const { strength } = assignmentFor(data, seat.seatId);
@@ -39,7 +40,7 @@ export function PersonaSection({ seat }: { seat: SeatInstance }): ReactElement {
               <p className="text-[12.5px] leading-snug text-ink-soft">{pickText(persona.archetype, locale)}</p>
             </div>
             {effective === "off" ? null : (
-              <p className="rounded-xl bg-parchment-elevated px-2.5 py-1.5 text-[12.5px] leading-snug text-ink">{pickText(persona.lines.done, locale)}</p>
+              <p className="rounded-xl bg-parchment-elevated px-2.5 py-1.5 text-[12.5px] leading-snug text-ink">{pickText(withResolvedUserTitle(persona, preferredUserName).lines.done, locale)}</p>
             )}
             {canChange ? (
               <GuildButton size="xs" variant="gold" leadingIcon={<Sparkles />} className="self-start" onClick={() => setStudioOpen(true)}>

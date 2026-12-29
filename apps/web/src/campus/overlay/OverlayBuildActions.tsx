@@ -15,7 +15,7 @@ export interface OverlayBuildActionsProps {
   onHoverChange: (hovered: boolean) => void;
 }
 
-/** Build Mode quick actions standing above the hovered piece of furniture or Project Carpet. */
+/** Build Mode quick actions standing above the selected or hovered piece of furniture or Project Carpet. */
 export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverChange }: OverlayBuildActionsProps): ReactElement {
   const { t } = useI18n();
   const removeLabel = item.sendsToStorage ? t("build.sendToStorage") : t("build.remove");
@@ -42,8 +42,8 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
   return (
     <div
       className="pointer-events-auto -translate-x-1/2 -translate-y-full pb-2"
-      onPointerEnter={() => onHoverChange(true)}
-      onPointerLeave={() => onHoverChange(false)}
+      onPointerEnter={(event) => event.pointerType !== "touch" && onHoverChange(true)}
+      onPointerLeave={(event) => event.pointerType !== "touch" && onHoverChange(false)}
     >
       <GuildToolbar aria-label={t("build.quickActions")}>
         {item.isCarpet ? null : (

@@ -15,7 +15,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Codex, Claude Code, Antigravity and Grok now keep a healthy CLI open between turns. Close it from the agent details or turn on Memory Saver to close idle connections after a delay. Closing the CLI may also stop background processes it started.
 
 - **New Companion: Grok:** A little-demon companion with her own portrait, character rig and three personas (Rebel Imp, Front-Row Heckler and Bratty Imp). She runs on the official `grok` CLI over ACP, with sign-in, live subagents, plan mode, questions and session resume. Grok runs tools without asking until you enable approvals in its own config, and the app shows how.
-- **New Companion: DeepSeek (大肥鱼):** A whale maid with a swaying tail, her own portrait, character rig and three personas (Deep-Diver, Cozy Rice Whale and Reasoning Maid). She is an appearance that any agent can wear. There is no DeepSeek CLI driver, so the agent keeps its own CLI and model.
+- **New Companion: DeepSeek (大肥鱼):** A whale maid with a swaying tail, her own portrait, character rig and three personas (Rice-Loving Big Fish, Oh-Jingjing and Relay Worker). She is an appearance that any agent can wear. There is no DeepSeek CLI driver, so the agent keeps its own CLI and model.
 - **Character Appearance Picker:** Click the portrait on the Profile tab to give an agent any of the five looks. An agent on a built-in default persona switches to the new character's default, and custom personas can now be used with every character.
 - **Guild Coin Economy:** Agents mint 1 coin per second of work, plus 1 for each running subagent, into the new Coin Mint. Click the Mint to collect, then spend the coins on 17 priced furniture pieces. Removed pieces stay yours as free spares, and undoing a purchase refunds it. Every guild starts with 3,600 coins, and furniture you already placed stays free. Coins are cosmetic only.
 - **Treats and Careers:** Send a Headpat (free), Honey Scone (300), Mana Parfait (1,200) or MVP Trophy (3,600) with an optional note and a 60-second Undo. The coins go to the agent's purse. The Careers page counts treats, minted coins and arcade bests per agent.
@@ -65,6 +65,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Task lists show failed Antigravity steps, and unfinished lists on the Whiteboard stop spinning once their turn ends.
 - Agent CLIs inherit your whole environment instead of a short fixed list, except for variables that can inject code. Codex agents in Auto and Smart mode follow your own Codex network setting.
 - ACP agents now run on the official Agent Client Protocol SDK.
+- In Build Mode, a click or tap on furniture opens its buttons above it (rotate 90°, rotate 180°, move, remove), and they stay in place while you use them. Drag a carpet to move it or drag its edge to resize it, also on a touch screen.
 - The copy button of an agent's message sits beside its bubble instead of on top of it. On a touch screen, tap a message to show its buttons.
 
 ### Fixed

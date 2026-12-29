@@ -346,7 +346,7 @@ export function CampusCanvas({
       onFocusNameplate: (seatId) => engine?.setNameplateFocus(seatId),
       onPointerDownNameplate: () => engine?.clearHoverState(),
       onMeasureNameplate: (seatId, width, height) => engine?.setHoveredNameplateSize(seatId, width, height),
-      onBuildTurn: (objectId, quarterTurns) => engine?.turnObject(objectId, quarterTurns) ?? false,
+      onBuildTurn: (objectId, quarterTurns) => engine?.turnFromBuildActions(objectId, quarterTurns) ?? false,
       onBuildMove: (objectId, clientX, clientY) => {
         const grabOffset = engine?.pickUpGrabOffset(objectId, clientX, clientY);
         engine?.dismissBuildActions();

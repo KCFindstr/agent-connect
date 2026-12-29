@@ -166,7 +166,7 @@ Both inline `html-artifact` chat embeds and artifacts pinned to the **Guild Whit
 Press **`Ctrl/Cmd+Shift+B`** or click the **Build** orb to customize your Guildhouse:
 
 - **Catalog:** Browse **Stations** (Coding Desks, Browser Bays, Drawing Corners, Research Nooks, Guild Whiteboards, Quest Bells), **Lounge & Decor** (sofas, coffee/snack bars, arcade cabinets, dividers, plants, lanterns, and more), **Project Carpets**, and **Floor Tiles** (Wood, Stone, Accent).
-- **Place, Move & Rotate:** Click placed furniture to pick it up; press **`R`** to rotate/flip across all 4 axial orientations (`SE`, `SW`, `NW`, `NE`).
+- **Place, Move & Rotate:** Click or tap placed furniture to open its actions above it: rotate 90°, rotate 180°, move or remove. Press **`R`** to rotate it too, across all 4 axial orientations (`SE`, `SW`, `NW`, `NE`). Drag furniture or a carpet to move it, and drag a carpet's edge to resize it.
 - **Room Size, Presets & JSON Layouts:** Expand or shrink the floor up to `4,096` tiles (occupied edges are protected), apply built-in **Room Presets**, or **Export / Import JSON** layouts (preserving all projects, seats, and stations).
 - **Prices & Spares:** Desks, whiteboards, quest bells, carpets, plants, floors, walls and room size are free; other pieces cost coins per copy. A removed piece stays yours as a spare and is free to place again, undoing a purchase refunds it, and presets use your spares first, then show one total. The Coin Mint can be moved but not removed.
 - **Creative Mode & Undo/Redo:** Enable **Creative Mode** to place every piece for free (marked "Creative"), park unused stations in **Project Storage**, and reverse any edit with `Ctrl/Cmd+Z` / `Ctrl/Cmd+Y` (`Ctrl/Cmd+Shift+Z`).

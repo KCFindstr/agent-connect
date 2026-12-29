@@ -2,7 +2,7 @@
  * Pointer gesture state machine for the 2.5D campus canvas (fixed isometric camera, no orbit).
  *
  * - middle drag, right drag, Space + drag, or a drag that starts on empty floor → camera pan (+ fling)
- * - primary press on a character (or an object in Build Mode) past the threshold → entity drag
+ * - primary press on a character (furniture or a carpet in Build Mode) past the threshold → entity drag
  * - primary click → select / build commit
  * - two touch pointers → pinch zoom; wheel → quantized zoom at the cursor, Shift + wheel → sideways pan
  */
@@ -16,7 +16,8 @@ import type { CampusHitResult, Vec2 } from "./types";
 export interface InputRouterHandlers {
   /** False while the renderer is booting, context-lost, restoring, or failed (suspends all input). */
   isInteractive?(): boolean;
-  hitTest(sx: number, sy: number): CampusHitResult | null;
+  /** `touch`: a finger is pressing, so thin targets such as carpet edges reach further. */
+  hitTest(sx: number, sy: number, touch?: boolean): CampusHitResult | null;
   onSeatContextMenu?(seatId: SeatId, clientX: number, clientY: number): void;
   /** Return false when no menu opens here (Build Mode moves carpets instead). */
   onProjectContextMenu?(projectId: ProjectId, clientX: number, clientY: number): boolean | void;
@@ -197,7 +198,7 @@ export class InputRouter {
       this.gesture = { kind: "tile_brush", pointerId: e.pointerId };
       return;
     }
-    this.gesture = { kind: "pressing", pointerId: e.pointerId, start: p, hit: this.handlers.hitTest(p.x, p.y) };
+    this.gesture = { kind: "pressing", pointerId: e.pointerId, start: p, hit: this.handlers.hitTest(p.x, p.y, e.pointerType === "touch") };
   }
 
   private onPointerMove(e: PointerEvent): void {
