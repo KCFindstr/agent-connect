@@ -29,7 +29,7 @@ pnpm preview    # serves dist/ at http://localhost:5181
 | Licence page | `LICENCES` in `src/site/content.ts`, `public/licenses.txt` for the full texts |
 | Share image | `public/og.jpg` (1200x630) |
 
-**PV:** set `pv` in `src/config.ts`. Use `{ kind: "video", src: "/pv.mp4" }` for a file you host (put it on the server or a CDN, not in this repo), or `{ kind: "embed", src: "https://..." }` for a player page. An embed loads only after a click. `{ kind: "none" }` shows the "in production" poster.
+**PV:** set `pv` in `src/config.ts`. Use `{ kind: "video", src: "/pv.mp4" }` for a file you host (put it on the server or a CDN, not in this repo), or `{ kind: "embed", src: "https://..." }` for a player page. An embed loads only after a click. `{ kind: "none" }` hides the theatre and its navigation link. The gallery uses screenshots of the app running with demo data. Keep the screenshots free of private project information.
 
 **After changing copy**, run `pnpm fonts`. The fonts are cut down to the characters in use, and the build warns when one is missing. The first run downloads the font sources (about 45 MB) into `.cache/`, which git ignores.
 

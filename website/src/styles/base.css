@@ -68,7 +68,7 @@ code { font-family: var(--mono); }
 .nav.is-stuck { background: var(--paper); box-shadow: 0 3px 0 var(--gold), 0 8px 20px rgb(35 20 60 / 0.2); }
 .nav-crest { display: flex; align-items: center; gap: 10px; font: 400 1.1rem/1 var(--latin); color: var(--navy); text-decoration: none; opacity: 0; pointer-events: none; transition: opacity 0.25s; }
 .nav-crest img { width: 34px; }
-.is-stuck .nav-crest, .is-open .nav-crest { opacity: 1; pointer-events: auto; }
+.is-stuck .nav-crest, .is-open .nav-crest, .nav-crest:focus-visible { opacity: 1; pointer-events: auto; }
 .nav-list { margin-left: auto; display: flex; align-items: center; gap: 4px; padding: 5px; border-radius: 999px; background: var(--paper); box-shadow: 0 0 0 3px var(--gold); font-weight: 900; }
 .is-stuck .nav-list { box-shadow: none; }
 .nav-list a { padding: 7px 16px; border-radius: 999px; text-decoration: none; line-height: 1.5; transition: background 0.15s, color 0.15s; }
@@ -79,15 +79,19 @@ code { font-family: var(--mono); }
 .nav-list .nav-join:hover { background: #c02a66; }
 .nav-toggle { display: none; }
 
-@media (max-width: 860px) {
+@media (max-width: 1000px) {
   .nav { padding: 8px 14px; }
   .nav-toggle { display: block; margin-left: auto; min-height: 44px; padding: 6px 20px; border-radius: 999px; background: var(--paper); box-shadow: 0 0 0 3px var(--gold); font-weight: 900; }
   html:not(.js) .nav { position: static; background: var(--paper); flex-wrap: wrap; }
   html:not(.js) .nav-toggle { display: none; }
   html:not(.js) .nav-list { flex-wrap: wrap; box-shadow: none; }
-  .js .nav-list { display: none; position: absolute; top: 100%; left: 12px; right: 12px; flex-direction: column; align-items: stretch; padding: 14px; border-radius: 22px; text-align: center; font-size: 1.2rem; box-shadow: 0 0 0 3px var(--gold), 0 18px 40px rgb(35 20 60 / 0.35); }
+  .js .nav-list { display: none; position: absolute; top: 100%; left: 12px; right: 12px; max-height: calc(100dvh - 78px); overflow-y: auto; overscroll-behavior: contain; flex-direction: column; align-items: stretch; padding: 14px; border-radius: 22px; text-align: center; font-size: 1.2rem; box-shadow: 0 0 0 3px var(--gold), 0 18px 40px rgb(35 20 60 / 0.35); }
   .js .is-open .nav-list { display: flex; }
   .nav-list a { padding: 11px; }
+}
+@media (max-width: 370px) {
+  .nav-crest { gap: 6px; font-size: 0.93rem; }
+  .nav-toggle { padding-inline: 14px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

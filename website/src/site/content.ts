@@ -8,8 +8,8 @@ const t = (zh: string, en: string): Text => ({ zh, en });
 export const UI = {
   title: t("Agent Connect! Re: Code 官方网站", "Agent Connect! Re: Code | Official Site"),
   description: t(
-    "推开橡木门，和 AI 编程伙伴们住进同一间公会小屋。Claude Code、Codex、Antigravity 与 Grok 并肩开工，Windows 与 Linux 桌面应用，开源 Alpha 版本。",
-    "Push open the oak doors and share one cozy guildhouse with your AI coding companions. Claude Code, Codex, Antigravity and Grok side by side in an open-source alpha for Windows and Linux.",
+    "在一间 3D 公会小屋里用 Claude Code、Codex、Antigravity 和 Grok 协作编程。白板分工、并排审阅代码、手机接手审批。适用于 Windows 和 Linux 的开源桌面应用。",
+    "Bring Claude Code, Codex, Antigravity and Grok into one 3D guildhouse. Assign tasks, review diffs side by side and approve tools on your phone. Open source for Windows and Linux.",
   ),
   skip: t("跳到正文", "Skip to content"),
   menu: t("菜单", "Menu"),
@@ -20,18 +20,49 @@ export const UI = {
     { id: "news", label: t("公告", "News") },
     { id: "cast", label: t("伙伴", "Companions") },
     { id: "world", label: t("小屋", "Guildhouse") },
+    { id: "gallery", label: t("实机", "Gallery") },
     { id: "facilities", label: t("设施", "Facilities") },
-    { id: "pv", label: t("PV", "PV") },
+    ...(SITE.pv.kind === "none" ? [] : [{ id: "pv", label: t("PV", "PV") }]),
   ],
-  join: t("立即入驻", "Move in"),
-  watchPv: t("看 PV", "Watch PV"),
-  tagline: t("推开橡木门，伙伴们已经各就各位啦！", "Push open the oak doors. Everyone is already at their desks!"),
+  join: t("加入公会", "Join us"),
+  seeGallery: t("实机画面", "Gallery"),
+  tagline: t("会长大人，欢迎回家！", "Welcome home, Guild Master!"),
   subline: t(
-    "把电脑里的 AI 编程伙伴，全部接进同一间公会小屋。",
-    "Bring every AI coding companion on your computer under one guildhouse roof.",
+    "茶还热着，今天的代码委托要交给谁呀？",
+    "Tea’s still hot. Who’s taking today’s coding quest?",
   ),
-  badge: t("新伙伴登场", "New companions"),
+  badge: t("新伙伴登场", "New arrivals"),
   external: t("（在新窗口打开）", " (opens in a new window)"),
+} as const;
+
+/* ── Gallery ──────────────────────────────────────────────────── */
+
+export const GALLERY = {
+  heading: t("公会相册", "Guild album"),
+  caption: t("应用实机画面 · 演示数据", "In-app screenshots with demo data"),
+  hint: t(" · 点图查看原图", " · Click to open at full size"),
+  pictures: [
+    {
+      id: "campus", tab: t("日常", "Life"),
+      alt: t("奇幻小屋里，伙伴和子代理正在各自的项目地毯上工作", "Agents and subagents working on their project carpets in the fantasy guildhouse"),
+      body: t("书桌旁多了几个小家伙？那是伙伴叫来帮忙的子代理。", "Tiny visitors by the desks? Those are subagents your companions called in to help."),
+    },
+    {
+      id: "workbench-review", tab: t("审阅", "Review"),
+      alt: t("工作台左边是伙伴对话与任务清单，右边是代码差异和行内批注", "Chat and a task list beside a code diff with an inline comment"),
+      body: t("左手翻任务清单，右手给代码留批注。切个标签回来，草稿还在。", "Check the task list on the left and comment on code on the right. Your draft stays put when you switch tabs."),
+    },
+    {
+      id: "approval", tab: t("审批", "Tools"),
+      alt: t("GPT 对话里显示测试执行员请求运行的命令、工作目录和审批选项", "A tool approval in GPT’s chat with the test runner’s command, working directory and options"),
+      body: t("小队在等你点头。先读读命令、看看工作目录，再决定要不要放行。", "Your party is waiting. Check the command and working directory before you give the go-ahead."),
+    },
+    {
+      id: "btw", tab: t("侧聊", "/btw"),
+      alt: t("GPT 的只读 /btw 标签页里，伙伴查阅了配置文件并回答重试次数", "GPT answers a question about retries in a read-only /btw tab after checking a config file"),
+      body: t("想插一句？用 /btw 在旁边开个只读对话，带上文件接着问，主对话照常继续。", "A quick question? Open a read-only /btw tab, attach files and ask follow-ups while the main conversation continues."),
+    },
+  ],
 } as const;
 
 /* ── News ─────────────────────────────────────────────────────── */
@@ -39,20 +70,16 @@ export const UI = {
 export const NEWS = {
   heading: t("公会公告板", "Guild notice board"),
   lead: {
-    title: t("新伙伴登场：Grok 与大肥鱼", "New companions: Grok and DeepSeek"),
+    title: t("小恶魔与鲸娘，今日报到！", "An imp and a whale maid arrive!"),
     body: t(
-      "毒舌小恶魔和深潜鲸娘推门而入。大家还学会了赚金币、去休息、自己排值班。",
-      "A sharp-tongued imp and a deep-diving whale maid walk in. Everyone also learned to earn coins, take breaks and keep their own hours.",
+      "Grok 抱着王冠来踢馆，大肥鱼只想问今晚管不管饭。小恶魔带来了自己的 CLI，鲸娘的女仆装则向全员开放！",
+      "Grok came to challenge the guild. DeepSeek came for dinner. Our imp brings her own CLI, and anyone can wear the whale maid outfit!",
     ),
     items: [
-      t("Grok 入队，由官方 grok CLI 驱动，带三套人设", "Grok joins, powered by the official grok CLI, with three personas"),
-      t("大肥鱼（DeepSeek）登场，任何代理都能换上她的外观", "DeepSeek arrives as a look that any agent can wear"),
-      t("公会金币：边干活边铸币，拿去买家具、送犒劳", "Guild coins: minted while agents work, spent on furniture and treats"),
-      t("休息时间：喝咖啡、请队友吃点心、打一局街机", "Break time: coffee, snacks for teammates, a round at the arcade"),
-      t("自动唤醒改为每位代理单独排班", "Auto-wake is now a schedule for each agent"),
-      t("/btw 悄悄话：不打断正在干的活，随口问一句", "/btw side questions that leave the running turn alone"),
-      t("全新的差异与代码查看器、Git 历史", "A new diff and code viewer, plus Git history"),
-      t("换墙面、摆服务器机柜和远程传送门", "Restyled walls, a server rack and a remote portal"),
+      t("开工铸金币，收工摆家具。请队友吃块司康，再去街机角争个第一！", "Mint coins on the job. Buy a sofa, treat a friend to a scone, then race for the arcade high score!"),
+      t("伙伴们有了各自的值班表。排好时间，明早就有人起来巡查项目。", "Set a watch for each companion. Someone can be up at dawn to check on your project."),
+      t("猜猜会长的下一句！输入框出现灰字时，按 Tab 或右滑就能填上，发不发由你。", "A hint of your next line appears in gray. Press Tab or swipe right to fill it in. You choose when to send."),
+      t("Claude Code 和 Codex 用完额度也记得手上的活。报错卡上打开自动继续，额度恢复就接着做。", "Out of Claude Code or Codex usage? Turn on auto-continue on the error card and the quest resumes when the limit resets."),
     ],
   },
   more: t("查看完整更新日志", "Read the full changelog"),
@@ -66,11 +93,11 @@ export const NEWS = {
       ),
     },
     {
-      date: t("2026-12-15", "2026-12-15"),
-      title: t("0.1.1：公会小屋首次公开", "0.1.1: the guildhouse opens its doors"),
+      date: t("额度与用量", "Usage and limits"),
+      title: t("开启预测前，先看看用量", "Check the cost of suggestions"),
       body: t(
-        "首个公开 Alpha。3D 小屋与建造模式、多伙伴工作台、公会白板、人设工坊、远程随行，都是从这一天开始的。",
-        "The first public alpha: the 3D guildhouse and Build Mode, the multi-column workbench, the whiteboard, the Persona Studio and remote access all start here.",
+        "Antigravity 每次预测约需 1.6 万输入 Token，默认关闭。Codex 账号如果有可用的额度重置次数，也能查看到期日，确认后再使用。",
+        "Antigravity suggestions cost about 16k input tokens each and start off disabled. If you have banked Codex resets, check their expiry dates before you confirm using one.",
       ),
     },
   ],
@@ -218,7 +245,7 @@ export const WORLD = {
   timeLabel: t("切换时间", "Time of day"),
   day: t("白天", "Day"),
   night: t("夜晚", "Night"),
-  caption: t("应用内实景", "Captured in the app"),
+  caption: t("小屋场景实拍 · 演示数据，已隐藏界面", "In-app scenes with demo data and the interface hidden"),
   themes: [
     { id: "fantasy", name: t("暖阳奇幻", "Sunlit Fantasy"), line: t("午后阳光、橡木书架和竖琴声。", "Afternoon sun, oak shelves and harp music.") },
     { id: "modern", name: t("现代工作室", "Modern Studio"), line: t("落地窗、手冲咖啡，还有一只睡着的三花猫。", "Tall windows, pour-over coffee and a sleeping calico.") },
@@ -229,12 +256,11 @@ export const WORLD = {
 /* ── Facilities ───────────────────────────────────────────────── */
 
 export type Visual =
-  | { kind: "shot"; name: "artifact-preview" | "workbench-review" | "build-mode"; alt: Text }
+  | { kind: "shot"; name: "artifact-preview" | "workbench-review" | "build-mode" | "btw"; alt: Text }
   | { kind: "phones"; alt: Text }
   | { kind: "sprites"; items: readonly { src: string; label: Text }[] }
   | { kind: "treats"; items: readonly { icon: string; label: Text; price: string }[] }
-  | { kind: "wakes"; items: readonly { code: string; label: Text }[] }
-  | { kind: "whisper"; ask: Text; reply: Text };
+  | { kind: "wakes"; items: readonly { code: string; label: Text }[] };
 
 export interface Facility {
   id: string;
@@ -246,6 +272,7 @@ export interface Facility {
   isNew: boolean;
   name: Text;
   body: Text;
+  mapLabel?: Text;
   facts: readonly Text[];
   visual: Visual;
 }
@@ -260,15 +287,17 @@ export const FACILITIES: readonly Facility[] = [
   {
     id: "board", sprite: "whiteboard", tile: "wood", x: 11, y: 30, isNew: false,
     name: t("公会白板", "Guild Whiteboard"),
-    body: t("钉上委托，伙伴们自己来揭榜。通讯、任务、置顶产物三栏排开，谁在忙什么一眼看清。", "Pin a quest and the party picks it up. Chat, tasks and pinned artifacts sit side by side, so you always know who is on what."),
-    facts: [t("五种任务状态", "Five quest states"), t("HTML 产物沙盒预览", "Sandboxed HTML previews")],
+    mapLabel: t("白板", "Board"),
+    body: t("钉上委托，让伙伴来揭榜。对照各自的任务清单看进度，再从同一张白板打开交付的产物。", "Post a quest for your companions. Follow their task lists as work progresses and open the finished artifacts from the same board."),
+    facts: [t("按收件人查看送达状态", "Delivery status for each recipient"), t("输入 # 找回产物，预览 HTML 或翻看旧版", "Type # to find artifacts, preview HTML or revisit an earlier version")],
     visual: { kind: "shot", name: "artifact-preview", alt: t("公会白板：通讯频道、任务清单与置顶产物三栏", "Guild Whiteboard with comms, quests and pinned artifacts") },
   },
   {
     id: "desk", sprite: "desk", tile: "stone", x: 31, y: 19, isNew: false,
     name: t("公会工作台", "Guild Workbench"),
+    mapLabel: t("工作台", "Desk"),
     body: t("最多四列席位并排开工。翻差异、逐行批注，再喊隔壁桌的伙伴过来复核。", "Up to four desks side by side. Read the diff, comment line by line, then wave a teammate over for a second look."),
-    facts: [t("并排或统一差异视图", "Split or unified diffs"), t("一键请求伙伴审阅", "One-click peer review")],
+    facts: [t("切换标签保留滚动位置和批注草稿", "Tabs keep your scroll position and draft comments"), t("查 Git 历史，对照差异，放大图片标注", "Browse Git history, compare diffs and zoom in to annotate images")],
     visual: { kind: "shot", name: "workbench-review", alt: t("公会工作台：对话与带批注的代码差异并排", "Workbench with a chat beside an annotated diff") },
   },
   {
@@ -322,22 +351,23 @@ export const FACILITIES: readonly Facility[] = [
   {
     id: "portal", sprite: "portal", tile: "accent", x: 48, y: 72, isNew: false,
     name: t("远行传送门", "Remote Portal"),
-    body: t("出门在外也能照看小屋。扫一次性二维码配对手机，批个审批、聊两句、喊人起床。", "Look after the guild from anywhere. Pair your phone with a one-time QR code, approve a step, chat, or wake someone up."),
+    mapLabel: t("传送门", "Portal"),
+    body: t("扫一次性二维码配对手机。看看小队还剩多少额度，翻翻历史对话，外出时也能审批工具调用、切换模型或停止当前回合。", "Pair your phone with a one-time QR code. Check remaining usage, search chat history, approve a tool call, switch models or stop a turn on the go."),
     facts: [t("默认关闭", "Off by default"), t("局域网或自建 HTTPS 代理", "LAN or your own HTTPS proxy")],
     visual: { kind: "phones", alt: t("手机上的口袋随行：小队列表与审批卡片", "Pocket Companion on a phone: squad list and approval card") },
   },
   {
     id: "btw", sprite: "cafe", tile: "stone", x: 29, y: 83, isNew: true,
     name: t("茶桌悄悄话", "Tea Table"),
-    body: t("输入 /btw 随口问一句。答案开在单独的标签页，只读，不进聊天记录，也不打断手上的活。", "Type /btw to ask something on the side. The read-only answer opens in its own tab, stays out of the chat and never interrupts the work."),
-    facts: [t("支持 Claude Code、Codex、Antigravity / ACP", "Claude Code, Codex and Antigravity / ACP")],
-    visual: { kind: "whisper", ask: t("/btw 这个项目的测试怎么跑？", "/btw how do I run the tests here?"), reply: t("在单独的标签页里悄悄回答，正在跑的那一轮照常继续。", "Answered quietly in its own tab while the current turn keeps going.") },
+    body: t("在主对话输入 /btw，单独开一页只读侧聊。带上文件继续追问，内容不进主对话历史，手上的活也照常进行。", "Type /btw in the main chat to open a read-only side tab. Attach a file and keep asking questions. The main task keeps running and its chat history stays separate."),
+    facts: [t("支持 Claude Code、Codex、Antigravity 和 Grok", "Works with Claude Code, Codex, Antigravity and Grok")],
+    visual: { kind: "shot", name: "btw", alt: GALLERY.pictures[3].alt },
   },
   {
     id: "ward", sprite: "server", tile: "wood", x: 10, y: 74, isNew: false,
     name: t("守护结界", "Wards"),
-    body: t("代码、聊天和登录凭据都留在你自己的电脑上，不走第三方云端中转。陌生仓库默认不受信任，能放手到哪一步由你来定。", "Code, chats and sign-ins stay on your own machine, with no third-party cloud relay. New repos start untrusted, and you decide how much freedom each agent gets."),
-    facts: [t("四档审批模式", "Four approval modes"), t("Git Worktree 平行工位", "Parallel Git worktrees")],
+    body: t("小屋在本机运行，直接连接你配置的 CLI。模型请求由各自的服务商处理。新仓库默认不受信任，工具权限由你决定。", "The guildhouse runs locally and connects to your installed CLIs. Their providers handle model requests. New repos start untrusted and you choose the tool permissions."),
+    facts: [t("四档审批模式，Git Worktree 平行工位", "Four approval modes and parallel Git worktrees"), t("每个 CLI 单独配置，开发者日志可搜索和导出", "Per-CLI settings and a searchable developer log with export")],
     visual: { kind: "treats", items: [
       { icon: "quest", label: t("手动审批", "Manual"), price: "" },
       { icon: "build", label: t("工作区自动", "Auto Workspace"), price: "" },
@@ -351,10 +381,8 @@ export const FACILITIES: readonly Facility[] = [
 
 export const PV = {
   heading: t("公会放映厅", "Guild theatre"),
-  pending: t("0.2.0 PV 制作中", "0.2.0 PV in production"),
-  pendingBody: t("两位主角正在补妆，马上开演。", "Our two leads are still in make-up. Curtain up soon!"),
   play: t("播放 PV", "Play the PV"),
-  frameTitle: t("Agent Connect! Re: Code 0.2.0 PV", "Agent Connect! Re: Code 0.2.0 PV"),
+  frameTitle: t("Agent Connect! Re: Code 宣传片", "Agent Connect! Re: Code trailer"),
 } as const;
 
 /* ── Join ─────────────────────────────────────────────────────── */

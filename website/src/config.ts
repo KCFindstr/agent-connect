@@ -1,7 +1,7 @@
 /** The one place to change version, links and the PV. Everything else reads from here. */
 
 export type PvSource =
-  /** Nothing to play yet: the site shows the poster with an "in production" ticket. */
+  /** Hide the theatre and its navigation link until a video is ready. */
   | { kind: "none" }
   /** A video file you host yourself. `src` is a site path such as "/pv.mp4" or a full URL. */
   | { kind: "video"; src: string }

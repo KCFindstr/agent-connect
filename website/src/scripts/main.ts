@@ -76,7 +76,13 @@ function navigation(): void {
   };
   toggle.addEventListener("click", () => set(!nav.classList.contains("is-open")));
   nav.addEventListener("click", (e) => {
-    if (e.target instanceof HTMLAnchorElement) set(false);
+    if (e.target instanceof Element && e.target.closest("a")) set(false);
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (nav.classList.contains("is-open") && e.target instanceof Node && !nav.contains(e.target)) set(false);
+  });
+  nav.addEventListener("focusout", (e) => {
+    if (e.relatedTarget instanceof Node && !nav.contains(e.relatedTarget)) set(false);
   });
   addEventListener("keydown", (e) => {
     if (e.key === "Escape" && nav.classList.contains("is-open")) {
@@ -85,20 +91,22 @@ function navigation(): void {
     }
   });
   const links = all<HTMLAnchorElement>('.nav-list a[href^="#"]');
-  const spy = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        nav.classList.toggle("is-stuck", entry.target.id !== "top");
-        for (const a of links) {
-          if (a.hash === `#${entry.target.id}`) a.setAttribute("aria-current", "true");
-          else a.removeAttribute("aria-current");
-        }
-      }
-    },
-    { rootMargin: "-20% 0px -75% 0px" },
-  );
-  for (const s of all("main > section")) spy.observe(s);
+  const sections = all("main > section");
+  let active = "";
+  const highlight = (): void => {
+    const line = Math.max(80, innerHeight * 0.25);
+    const id = sections.find((s) => s.getBoundingClientRect().bottom > line)?.id;
+    if (!id || active === id) return;
+    active = id;
+    nav.classList.toggle("is-stuck", id !== "top");
+    for (const a of links) {
+      if (a.hash === `#${id}`) a.setAttribute("aria-current", "location");
+      else a.removeAttribute("aria-current");
+    }
+  };
+  addEventListener("scroll", highlight, { passive: true });
+  addEventListener("resize", highlight);
+  highlight();
 }
 
 /* ── Tab lists: arrow keys, Home and End ───────────────────────── */
@@ -131,6 +139,18 @@ function tabs(list: Element, pick: (tab: HTMLElement) => void): void {
 
 function show(panels: HTMLElement[], active: (panel: HTMLElement) => boolean): void {
   for (const p of panels) p.toggleAttribute("data-active", active(p));
+}
+
+function gallery(): void {
+  // Use the image URL Vite emitted, including its production content hash.
+  for (const link of all<HTMLAnchorElement>("a.full-shot")) {
+    const image = one<HTMLImageElement>("img", link);
+    if (image) link.href = image.src;
+  }
+  const list = one(".gallery-tabs");
+  if (!list) return;
+  const panels = all(".picture");
+  tabs(list, (tab) => show(panels, (panel) => panel.id === tab.getAttribute("aria-controls")));
 }
 
 /* ── Companions ────────────────────────────────────────────────── */
@@ -247,6 +267,7 @@ function copyButtons(): void {
 openDoors();
 parallax();
 navigation();
+gallery();
 companions();
 world();
 facilities();

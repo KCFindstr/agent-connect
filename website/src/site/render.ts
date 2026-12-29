@@ -1,7 +1,7 @@
 /** Turns the copy into static HTML at build time, once per language. No client framework. */
 import { SITE } from "../config.ts";
 import {
-  CAST, CAST_UI, FACILITIES, FACILITIES_UI, FOOTER, JOIN, LICENCES, NEWS, NOT_FOUND, PV, UI, WORLD,
+  CAST, CAST_UI, GALLERY, FACILITIES, FACILITIES_UI, FOOTER, JOIN, LICENCES, NEWS, NOT_FOUND, PV, UI, WORLD,
   type Character, type Facility, type Lang, type Text, type Visual,
 } from "./content.ts";
 
@@ -66,8 +66,27 @@ export function renderPage(lang: Lang, logoSvg: string): string {
     <p><strong>${x(UI.tagline)}</strong><span>${x(UI.subline)}</span></p>
     <div class="dock-actions">
       <a class="btn btn-rose" href="#join">${x(UI.join)}</a>
-      <a class="btn btn-sky" href="#pv">${x(UI.watchPv)}</a>
+      <a class="btn btn-sky" href="#gallery">${x(UI.seeGallery)}</a>
     </div>
+  </div>
+</section>`;
+
+  const shot = (name: string, alt: Text): string => {
+    const path = `shots/${name}-${lang}.webp`;
+    return `<a class="full-shot" target="_blank" rel="noopener">${img(path, { alt: alt[lang], w: 1200, h: 750 })}<span class="sr">${x(UI.external)}</span></a>`;
+  };
+  const gallery = `
+<section class="gallery" id="gallery" aria-labelledby="gallery-title">
+  <div class="wrap">
+    ${heading("gallery", GALLERY.heading)}
+    <p class="lede">${x(GALLERY.caption)}<span class="gallery-hint">${x(GALLERY.hint)}</span></p>
+    <div class="gallery-tabs" role="tablist" aria-labelledby="gallery-title">
+      ${GALLERY.pictures.map((pic, i) => `<button type="button" role="tab" id="photo-${pic.id}" aria-controls="picture-${pic.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${x(pic.tab)}</button>`).join("")}
+    </div>
+    ${GALLERY.pictures.map((pic, i) => `<figure id="picture-${pic.id}" class="picture" role="tabpanel" aria-labelledby="photo-${pic.id}"${i === 0 ? ' data-active=""' : ""}>
+      ${shot(pic.id, pic.alt)}
+      <figcaption>${x(pic.body)}</figcaption>
+    </figure>`).join("")}
   </div>
 </section>`;
 
@@ -139,7 +158,7 @@ export function renderPage(lang: Lang, logoSvg: string): string {
   const visual = (v: Visual): string => {
     switch (v.kind) {
       case "shot":
-        return `<figure class="v-shot">${img(`shots/${v.name}-${lang}.webp`, { alt: v.alt[lang], w: 1200, h: 750 })}</figure>`;
+        return `<figure class="v-shot">${shot(v.name, v.alt)}</figure>`;
       case "phones":
         return `<figure class="v-phones">${img(`shots/phone-${lang}.webp`, { alt: v.alt[lang], w: 520, h: 1040 })}${img(`shots/phone2-${lang}.webp`, { alt: "", w: 520, h: 1040 })}</figure>`;
       case "sprites":
@@ -148,12 +167,11 @@ export function renderPage(lang: Lang, logoSvg: string): string {
         return `<ul class="v-treats">${v.items.map((s) => `<li>${img(`icons/${s.icon}.webp`, { alt: "", w: 160, h: 170 })}<span>${x(s.label)}</span>${s.price ? `<b>${img("icons/coin.webp", { alt: lang === "zh" ? "金币" : "coins", w: 160, h: 166 })}${s.price}</b>` : ""}</li>`).join("")}</ul>`;
       case "wakes":
         return `<ul class="v-wakes">${v.items.map((s) => `<li><code>${esc(s.code)}</code><span>${x(s.label)}</span></li>`).join("")}</ul>`;
-      case "whisper":
-        return `<div class="v-whisper"><p>${x(v.ask)}</p><p>${x(v.reply)}</p></div>`;
+
     }
   };
   const node = (f: Facility, i: number): string =>
-    `<button type="button" role="tab" class="node" id="node-${f.id}" data-facility="${f.id}" aria-controls="fac-${f.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}" style="--x:${f.x}%;--y:${f.y}%"><span class="node-iso">${img(`sprites/tile-${f.tile}.webp`, { alt: "", w: 360, h: 190, cls: "node-tile" })}${img(`sprites/${f.sprite}.webp`, { alt: "", w: 360, h: 460, cls: "node-sprite" })}</span><span class="node-name">${x(f.name)}${f.isNew ? `<em>${x(FACILITIES_UI.isNew)}</em>` : ""}</span></button>`;
+    `<button type="button" role="tab" class="node" id="node-${f.id}" data-facility="${f.id}" aria-controls="fac-${f.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}" style="--x:${f.x}%;--y:${f.y}%"><span class="node-iso">${img(`sprites/tile-${f.tile}.webp`, { alt: "", w: 360, h: 190, cls: "node-tile" })}${img(`sprites/${f.sprite}.webp`, { alt: "", w: 360, h: 460, cls: "node-sprite" })}</span><span class="node-name">${x(f.mapLabel ?? f.name)}${f.isNew ? `<em>${x(FACILITIES_UI.isNew)}</em>` : ""}</span></button>`;
   const route = `M${FACILITIES.map((f) => `${f.x * 10} ${(f.y * 5.6).toFixed(0)}`).join(" L")}`;
   const facilities = `
 <section class="facilities" id="facilities" aria-labelledby="facilities-title">
@@ -177,14 +195,14 @@ export function renderPage(lang: Lang, logoSvg: string): string {
   const pvBody = (): string => {
     switch (SITE.pv.kind) {
       case "none":
-        return poster(`<div class="pv-ticket"><strong>${x(PV.pending)}</strong><span>${x(PV.pendingBody)}</span></div>`);
+        return "";
       case "video":
         return poster(`<button type="button" class="pv-play" data-pv-video="${esc(SITE.pv.src)}">${x(PV.play)}</button>`);
       case "embed":
         return poster(`<button type="button" class="pv-play" data-pv-embed="${esc(SITE.pv.src)}" data-title="${x(PV.frameTitle)}">${x(PV.play)}</button>`);
     }
   };
-  const pv = `
+  const pv = SITE.pv.kind === "none" ? "" : `
 <section class="pv" id="pv" aria-labelledby="pv-title">
   <div class="wrap">
     ${heading("pv", PV.heading)}
@@ -200,7 +218,7 @@ export function renderPage(lang: Lang, logoSvg: string): string {
       <div class="form-main">
         <ol class="steps">${JOIN.steps.map((s) => `<li><h3>${x(s.title)}</h3><p>${x(s.body)}</p></li>`).join("")}</ol>
         <div class="seal">
-          ${ext(SITE.links.releases, `${x(JOIN.download)}<small>Ver ${SITE.version}</small>`, "btn btn-rose btn-big")}
+          ${ext(SITE.links.releases, x(JOIN.download), "btn btn-rose btn-big")}
           <p>${x(JOIN.platforms)}</p>
         </div>
         <p class="alpha">${x(JOIN.alpha)}</p>
@@ -224,7 +242,7 @@ export function renderPage(lang: Lang, logoSvg: string): string {
   </div>
 </footer>`;
 
-  return `${nav}\n<main id="main">${hero}${news}${companions}${world}${facilities}${pv}${join}\n</main>${footer}`;
+  return `${nav}\n<main id="main">${hero}${news}${companions}${world}${gallery}${facilities}${pv}${join}\n</main>${footer}`;
 }
 
 export function renderLicences(lang: Lang): string {

@@ -37,20 +37,37 @@
 /* Short, wide windows: keep the tag clear of the characters. */
 @container (min-aspect-ratio: 2/1) { .party-claude { --x: 20%; } .party-gemini { --x: 80%; } .party-grok { --x: 35%; } .party-deepseek { --x: 65%; } }
 
-@media (max-aspect-ratio: 1/1) {
-  .hero { --dock: 212px; min-height: 640px; }
-  .logo { top: 78px; width: min(90cqw, 48cqh); }
-  .logo-tag { top: auto; bottom: calc(var(--dock) - 12px); left: 50%; translate: -50% 0; z-index: 2; padding: 6px 18px 24px; border-top-width: 4px; font-size: 0.9rem; }
+@media (min-width: 1001px) {
+  .logo { top: max(72px, 7cqh); width: min(66cqh, 50cqw, 81cqh - 170px); }
+}
+/* Let the translated copy size the dock. The party occupies the space left above it. */
+@media (max-aspect-ratio: 1/1), (max-width: 660px) {
+  .hero { display: grid; grid-template-rows: auto minmax(260px, 1fr) auto; padding: 64px 0 max(18px, env(safe-area-inset-bottom)); min-height: max(640px, 100svh); height: auto; container-type: inline-size; }
+  .logo { position: relative; top: auto; width: min(90cqw, 48svh); }
+  .party, .logo-tag { grid-area: 2 / 1; }
+  .party { position: relative; container-type: size; }
+  .logo-tag { position: relative; inset: auto; place-self: end center; z-index: 2; padding: 6px 14px 22px; border-top-width: 4px; font-size: 0.9rem; }
   .logo-tag b { font-size: 1rem; }
-  .party-gpt { --x: 50%; --b: calc(var(--dock) + 11cqh); --h: min(29cqh, 69cqw); }
-  .party-claude { --x: 17%; --b: calc(var(--dock) + 11cqh); --h: min(28cqh, 66cqw); }
-  .party-gemini { --x: 83%; --b: calc(var(--dock) + 12cqh); --h: min(28cqh, 66cqw); }
-  .party-grok { --x: 27%; --b: calc(var(--dock) - 14px); --h: min(35cqh, 82cqw); }
-  .party-deepseek { --x: 73%; --b: calc(var(--dock) - 14px); --h: min(35cqh, 82cqw); }
-  .dock { flex-direction: column; gap: 14px; width: calc(100% - 32px); padding: 14px 16px 22px; text-align: center; }
+  .party-gpt { --x: 50%; --b: 31%; --h: min(66cqh, 69cqw); }
+  .party-claude { --x: 17%; --b: 31%; --h: min(63cqh, 66cqw); }
+  .party-gemini { --x: 83%; --b: 32%; --h: min(63cqh, 66cqw); }
+  .party-grok { --x: 27%; --b: 0%; --h: min(76cqh, 82cqw); }
+  .party-deepseek { --x: 73%; --b: 0%; --h: min(76cqh, 82cqw); }
+  .dock { position: relative; inset: auto; translate: none; justify-self: center; flex-direction: column; gap: 14px; width: calc(100% - 32px); padding: 14px 16px 22px; text-align: center; }
   .dock-actions { gap: 16px; }
 }
-@media (max-width: 420px) { .btn { padding-inline: 24px; } .dock p { font-size: 0.92rem; } .dock strong { font-size: 1.06rem; } }
+@media (max-width: 420px) {
+  .dock .btn { padding-inline: clamp(12px, 5vw, 21px); font-size: 1.05rem; min-height: 48px; }
+  .dock p { font-size: 0.92rem; }
+  .dock strong { font-size: 1.06rem; }
+  .logo-tag { padding: 4px 12px 16px; font-size: 0.78rem; }
+  .logo-tag b { font-size: 0.9rem; }
+}
+@media (max-width: 420px) and (max-height: 680px) {
+  .hero { min-height: max(560px, 100svh); grid-template-rows: auto minmax(232px, 1fr) auto; }
+  .dock { gap: 10px; padding-block: 10px 16px; }
+  .dock p span { display: none; }
+}
 
 /* ── Entrance ── */
 .js:not(.entered) .logo svg, .js:not(.entered) .party img, .js:not(.entered) .dock, .js:not(.entered) .logo-tag { opacity: 0; }
