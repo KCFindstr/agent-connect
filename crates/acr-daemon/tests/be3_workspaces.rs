@@ -105,6 +105,7 @@ impl Fixture {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -947,6 +948,7 @@ async fn a_cut_off_turn_frees_its_seat_only_with_proof() {
         },
         expected_turn_id: None,
         mentions: Vec::new(),
+        btw_mentions: Vec::new(),
         artifact_mentions: Vec::new(),
     };
     // An earlier run: a turn was sent, then the app was cut off.
@@ -1065,6 +1067,7 @@ async fn a_queued_prompt_survives_a_restart() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )

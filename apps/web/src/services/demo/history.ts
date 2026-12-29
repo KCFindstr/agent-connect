@@ -283,7 +283,7 @@ export function createDemoHistory(world: DemoWorld) {
               { name: "world_message_agent", description: "Send a peer message (ask, answer, handoff, notify) to another agent.", needsApproval: seat.approvalMode === "manual" },
               { name: "world_speak", description: "Display a concise speech bubble above this character on the Guild Campus.", needsApproval: false },
               { name: "board_read", description: "Read recent posts and tasks on this project's shared Whiteboard.", needsApproval: false },
-              { name: "world_read_mailbox", description: "Read your mailbox of non-essential notices (treats, headpats, gifts, arcade records). They never interrupt your work: read them after your task.", needsApproval: false },
+              { name: "world_read_mailbox", description: "Read your mailbox: messages that wait for your turn to end, quests assigned to you, and non-essential notices (treats, headpats, gifts, arcade records).", needsApproval: false },
               { name: "world_give_gift", description: "Give a teammate in this project a gift from your own coins: a headpat, coffee, snack, Honey Scone, Mana Parfait, or MVP Trophy.", needsApproval: false },
             ],
       workingFolder: pod?.repoPath ?? null, executableDisplayPath: executable,

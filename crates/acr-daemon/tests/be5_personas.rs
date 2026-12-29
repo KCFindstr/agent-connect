@@ -294,6 +294,7 @@ async fn submit(daemon: &DaemonHandle, id: &str) -> String {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -1092,6 +1093,7 @@ async fn submit_to(daemon: &DaemonHandle, seat_id: &str, id: &str) {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )

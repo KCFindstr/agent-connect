@@ -322,7 +322,7 @@ export interface CompanionHealthResponse {
 }
 
 /** Live daemon event union emitted on Tauri `acr://event` and Companion `/api/v1/ws` (P1-02). */
-/** `ended`: the side chat was closed or idle for too long, so it takes no more questions. */
+/** `ended`: the user closed the side chat (or its agent left), so it is gone everywhere. */
 export type BtwPhase = "starting" | "streaming" | "completed" | "cancelled" | "failed" | "ended";
 
 export interface BtwStartResult {
@@ -333,10 +333,36 @@ export interface BtwStartResult {
   turn?: number;
 }
 
-/** Starts a side chat, or asks a follow-up in the one named by `btwId`. */
+/** An open side chat. It stays until the user closes it, also after a restart; an agent can have several. */
+export interface BtwSummary {
+  btwId: string;
+  seatId: SeatId;
+  /** The first question, shortened; empty when it had only attachments. */
+  title: string;
+  /** Of the newest question. */
+  phase: Exclude<BtwPhase, "ended">;
+  /** How many questions were asked, which is also the number of the newest one. */
+  turn: number;
+  forkedFromSession: boolean;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+
+/** A side chat with every question (`kind: "user"`) and answer, oldest first. */
+export interface BtwChat extends BtwSummary {
+  entries: ChatWireEntry[];
+  /** Why the newest question failed. */
+  error?: string;
+}
+
+/** Starts a side chat (`create`, or no `btwId`), or asks a follow-up in the one named by `btwId`. */
 export interface BtwStartRequest extends PromptExtras {
   prompt: string;
+  /** With `create`, the id the new side chat gets: `btw-` and a UUID. */
   btwId?: string;
+  create?: boolean;
+  /** Follow-ups only: this question takes the place of the newest one, which failed or was stopped. */
+  replaceNewest?: boolean;
   expectedDaemonEpoch?: DaemonEpoch;
 }
 
@@ -379,10 +405,10 @@ export type DaemonEvent =
       seatId: SeatId;
       phase: BtwPhase;
       turn?: number;
+      /** New and changed entries. The first update of a question carries the question itself. */
       entries?: ChatWireEntry[];
-      deltaText?: string;
-      finalText?: string;
-      toolActivity?: string;
+      /** Entries of the question that this one replaced. */
+      removedEntryIds?: string[];
       error?: string;
       forkedFromSession: boolean;
     }
@@ -995,9 +1021,10 @@ export interface TauriIpcContract {
     args: { btwId: string; turn?: number };
     result: BtwCancelResult;
   };
-  /** The newest question of an open side chat, for a client that missed its events. */
-  read_btw: { args: { btwId: string }; result: BtwUpdatedEvent };
-  /** Ends the side chat and removes its fork. */
+  /** Every open side chat the caller may see, oldest first. */
+  list_btws: { args: Record<string, never>; result: BtwSummary[] };
+  read_btw: { args: { btwId: string }; result: BtwChat };
+  /** Ends the side chat, removes its fork and forgets what was said. */
   close_btw: { args: { btwId: string }; result: void };
   list_setting_specs: { args: Record<string, never>; result: SettingSpec[] };
   patch_settings: { args: { request: PatchSettingsRequest }; result: GuildSettings };
@@ -1115,7 +1142,8 @@ export interface CompanionHttpContract {
     request: { turn?: number };
     response: BtwCancelResult;
   };
-  "GET /api/v1/btw/:btwId": { response: BtwUpdatedEvent };
+  "GET /api/v1/btw": { response: BtwSummary[] };
+  "GET /api/v1/btw/:btwId": { response: BtwChat };
   "POST /api/v1/btw/:btwId/close": { response: void };
   "GET /api/v1/prompt-predictions": { response: PromptPredictionCapability[] };
   "POST /api/v1/seats/:seatId/prompt-prediction": {

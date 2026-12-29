@@ -1408,8 +1408,8 @@ mod tests {
         assert_eq!(page.items[1].metadata["senderSeatId"], gpt);
         assert_eq!(page.items[1].metadata["note"], "thanks");
         let gpt_seat: SeatId = gpt.into();
-        let gpt_unread = daemon.store().mailbox_unread_count(&gpt_seat).await;
-        assert_eq!(gpt_unread.unwrap(), 2);
+        let gpt_unread = daemon.store().mailbox_unread(&gpt_seat).await;
+        assert_eq!(gpt_unread.unwrap().total(), 2);
 
         let mut whiteboard_updates = 0;
         while let Ok(event) = events.try_recv() {

@@ -121,6 +121,7 @@ function summarizeFullDraftForPreview(draft: Draft): string {
   if (draft.text.trim().length > 0) return draft.text;
   if (draft.files.length > 0) return draft.files.map((file) => file.name).join(", ");
   if (draft.artifactMentions.length > 0) return draft.artifactMentions.map((ref) => ref.title).join(", ");
+  if (draft.btwMentions.length > 0) return draft.btwMentions.map((ref) => ref.title).join(", ");
   if (draft.lineComments.length > 0) return draft.lineComments.map((comment) => comment.title).join(", ");
   if (draft.imageAnnotations.length > 0) return draft.imageAnnotations.map((annotation) => annotation.title).join(", ");
   if (draft.mentions.length > 0) return draft.mentions.join(" ");
@@ -136,6 +137,7 @@ export function stashFullDraft(threadKey: string, draft: Draft): void {
     files: [...draft.files],
     mentions: [...draft.mentions],
     artifactMentions: [...draft.artifactMentions],
+    btwMentions: [...draft.btwMentions],
     lineComments: [...draft.lineComments],
     imageAnnotations: [...draft.imageAnnotations],
   });

@@ -246,6 +246,6 @@ export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }:
     case "dev_log":
       return <DevLogPane />;
     case "btw":
-      return <BtwTabPane key={tab.seatId ?? tab.id} groupId={groupId} tab={tab} />;
+      return <BtwTabPane key={tab.btwId ?? tab.id} tab={tab} />;
   }
 });

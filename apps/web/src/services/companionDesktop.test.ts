@@ -3,7 +3,7 @@ import type { CampusSnapshot, CompanionCampusSnapshot } from "@acr/shared-types"
 import { getBreakpoint } from "../hooks/useViewport";
 import { adaptCompanionSnapshot } from "./companionSnapshot";
 import { fencedEventEpoch } from "./daemonEvents";
-import { isBtwCancelResult, isBtwStartResult, isDaemonEvent } from "./wireGuards";
+import { isBtwCancelResult, isBtwChat, isBtwStartResult, isBtwSummaryList, isDaemonEvent } from "./wireGuards";
 
 function assertEqual<T>(actual: T, expected: T, label: string): void {
   if (actual !== expected) {
@@ -116,12 +116,13 @@ export function runCompanionDesktopTests(): { passed: number } {
       btwId: "btw-1",
       seatId: "seat-1",
       phase: "streaming",
-      deltaText: "hello",
-      toolActivity: "Read src/config.ts",
+      entries: [],
+      removedEntryIds: ["btw-1-1"],
       forkedFromSession: true,
     };
     assertEqual(isDaemonEvent(validBtwEvent), true, "valid btw_updated accepted");
     assertEqual(isDaemonEvent({ ...validBtwEvent, phase: "bogus" }), false, "invalid btw phase rejected");
+    assertEqual(isDaemonEvent({ ...validBtwEvent, removedEntryIds: [1] }), false, "malformed removed ids rejected");
     assertEqual(isDaemonEvent({ ...validBtwEvent, forkedFromSession: "yes" }), false, "non-boolean forkedFromSession rejected");
     assertEqual(
       isDaemonEvent(validBtwEvent) ? fencedEventEpoch(validBtwEvent) : null,
@@ -134,6 +135,11 @@ export function runCompanionDesktopTests(): { passed: number } {
       "valid BtwStartResult",
     );
     assertEqual(isBtwStartResult({ btwId: "", seatId: "seat-1", forkedFromSession: true }), false, "empty btwId rejected");
+    const summary = { btwId: "btw-1", seatId: "seat-1", title: "", phase: "completed", turn: 1, forkedFromSession: true, createdAt: "2026-12-27T00:00:00Z", updatedAt: "2026-12-27T00:00:00Z" };
+    assertEqual(isBtwSummaryList([summary]), true, "valid side chat list");
+    assertEqual(isBtwSummaryList([{ ...summary, phase: "ended" }]), false, "a closed side chat is not in the list");
+    assertEqual(isBtwChat({ ...summary, entries: [], error: "why" }), true, "valid side chat");
+    assertEqual(isBtwChat(summary), false, "a side chat without entries rejected");
     assertEqual(isBtwCancelResult({ cancelled: true }), true, "valid BtwCancelResult");
     assertEqual(isBtwCancelResult({ cancelled: "true" }), false, "non-boolean cancelled rejected");
     passed += 1;

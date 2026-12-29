@@ -1,16 +1,16 @@
 /**
- * Chips kept with a composer draft, above its textarea: pinned artifacts mentioned with `#` / `@`, and the
- * line comments and image regions attached from a viewer. Every chip removes itself; a chip that names an
+ * Chips kept with a composer draft, above its textarea: pinned artifacts mentioned with `#` / `@`, side chats
+ * mentioned with `@`, and the line comments and image regions attached from a viewer. Every chip removes itself; a chip that names an
  * artifact or file opens it as a Guild Workbench tab. A comment or region chip also expands an inline panel
  * where each queued item can be edited or deleted before sending.
  */
 import type { ArtifactId, ProjectId, SeatId } from "@acr/shared-types";
-import { ChevronDown, FileCode2, FileImage, MessageSquareText } from "lucide-react";
+import { AtSign, ChevronDown, FileCode2, FileImage, MessageSquareText } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
 
 import { useI18n } from "../../../i18n";
-import { useUiStore } from "../../../stores";
+import { openBtw, useUiStore } from "../../../stores";
 import { GuildBadge, cx } from "../../../ui";
 import { ReviewItemList } from "../../review/ReviewItemList";
 import { COMPOSER_CHIP_ACTION_CLASS, ComposerChip } from "./ComposerChip";
@@ -19,13 +19,15 @@ import {
   addDraftImageAnnotations,
   addDraftLineComments,
   removeDraftArtifactMention,
+  removeDraftBtwMention,
   removeDraftImageAnnotation,
   removeDraftLineComment,
 } from "./drafts";
 
-type DraftContext = Pick<Draft, "artifactMentions" | "lineComments" | "imageAnnotations">;
+type DraftContext = Pick<Draft, "artifactMentions" | "btwMentions" | "lineComments" | "imageAnnotations">;
 
 interface ChipOpen {
+  btwId?: string;
   artifactId?: ArtifactId;
   relPath?: string;
   seatId?: SeatId;
@@ -46,13 +48,16 @@ interface ChipProps {
 function Chip({ name, icon, badge, open, projectId, onRemove, expanded, onToggle }: ChipProps): ReactElement {
   const { t } = useI18n();
   const hosted = useUiStore((state) => state.workbenchHosted);
-  const openable = hosted && open !== null;
+  // The phone has a side chat view too.
+  const openable = open !== null && (hosted || open.btwId !== undefined);
 
   const openInWorkbench = (): void => {
     if (open === null) return;
     const base = projectId === null ? {} : { projectId };
     const ui = useUiStore.getState();
-    if (open.artifactId !== undefined) {
+    if (open.btwId !== undefined) {
+      openBtw(open.btwId);
+    } else if (open.artifactId !== undefined) {
       ui.openWorkbenchTab({ kind: "artifact", artifactId: open.artifactId, title: name, ...base }, { preview: false });
     } else if (open.relPath !== undefined) {
       ui.openWorkbenchTab({ kind: "file", relPath: open.relPath, ...(open.seatId ? { seatId: open.seatId } : {}), title: name, ...base }, { preview: false });
@@ -164,7 +169,7 @@ export interface DraftContextStripProps {
 
 export function DraftContextStrip({ draftKey, context, projectId }: DraftContextStripProps): ReactElement | null {
   const { t } = useI18n();
-  const { artifactMentions, lineComments, imageAnnotations } = context;
+  const { artifactMentions, btwMentions, lineComments, imageAnnotations } = context;
   const commentGroups = useMemo(() => groupLineComments(lineComments), [lineComments]);
   const regionGroups = useMemo(() => groupImageAnnotations(imageAnnotations), [imageAnnotations]);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -204,7 +209,7 @@ export function DraftContextStrip({ draftKey, context, projectId }: DraftContext
       );
   };
 
-  if (artifactMentions.length === 0 && commentGroups.length === 0 && regionGroups.length === 0) return null;
+  if (artifactMentions.length === 0 && btwMentions.length === 0 && commentGroups.length === 0 && regionGroups.length === 0) return null;
   const toggle = (id: string) => (): void => setExpandedKey((current) => (current === id ? null : id));
 
   return (
@@ -219,6 +224,9 @@ export function DraftContextStrip({ draftKey, context, projectId }: DraftContext
             projectId={ref.projectId ?? projectId}
             onRemove={() => removeDraftArtifactMention(draftKey, ref.artifactId)}
           />
+        ))}
+        {btwMentions.map(({ btwId, title }) => (
+          <Chip key={`btw:${btwId}`} name={title} icon={<AtSign size={13} />} open={{ btwId }} projectId={projectId} onRemove={() => removeDraftBtwMention(draftKey, btwId)} />
         ))}
         {commentGroups.map((group) => (
           <Chip

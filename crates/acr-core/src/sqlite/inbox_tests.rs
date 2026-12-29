@@ -491,6 +491,7 @@ async fn human_turn(store: &SqliteStore, seat: &str, key: &str) -> String {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -806,6 +807,7 @@ async fn stopped_seat_holds_waiting_agent_message_until_a_human_prompt() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -845,6 +847,7 @@ async fn stale_steer_returns_to_the_front_without_a_dispatch_race() {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -910,6 +913,7 @@ async fn claim_prompt_steer_requeues_instead_of_sending_when_externally_held() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -1126,6 +1130,7 @@ async fn queued_dispatch_and_steer_reposition_user_messages_to_delivery_point() 
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -1248,6 +1253,7 @@ async fn steer_rejection_reports_failed_while_timeout_reports_unconfirmed() {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -1326,6 +1332,7 @@ async fn queued_slash_command_reports_is_command_and_rejects_live_steer() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -1388,6 +1395,7 @@ async fn harness_slash_commands_are_recorded_with_their_native_spelling() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -2656,6 +2664,53 @@ async fn origin_chain_matches_list_live_and_stop_all_for_steered_in_next_turn_an
         0,
         "stop_all must agree with active_only list and return 0 when bridge only has next_turn pending"
     );
+}
+
+#[tokio::test]
+async fn a_busy_agent_reads_waiting_messages_in_its_mailbox() {
+    use crate::mailbox::{MailboxKind, MailboxQuery, MailboxUnread};
+
+    let store = store().await;
+    let target = B.to_owned();
+    let op = human_turn(&store, B, "human-b").await;
+    message(&store, Some(A), &[B], "question", InboxKind::Ask, "question", 0).await;
+    message(&store, Some(A), &[B], "news", InboxKind::Notify, "news", 1).await;
+    let unread = |messages| MailboxUnread { messages, ..Default::default() };
+    assert_eq!(store.mailbox_unread(&target).await.unwrap(), unread(2));
+
+    // Peeking or asking for one kind of notice leaves it waiting.
+    let now = clock(1000, 0).now;
+    let peek = MailboxQuery { mark_read: false, ..Default::default() };
+    let page = store.read_mailbox(&target, &peek, now).await.unwrap();
+    assert_eq!(page.messages.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["question", "news"]);
+    assert_eq!(page.unread_count, 2);
+    let headpats = MailboxQuery { kind: Some(MailboxKind::HeadpatReceived), ..Default::default() };
+    let page = store.read_mailbox(&target, &headpats, now).await.unwrap();
+    assert_eq!((page.messages.len(), page.unread_count), (0, 2));
+
+    let page = store.read_mailbox(&target, &MailboxQuery::default(), now).await.unwrap();
+    assert!(page.messages.iter().all(|item| item.state == InboxState::ReadOnBoard));
+    assert_eq!((page.messages.len(), page.unread_count), (2, 0));
+    assert_eq!(store.mailbox_unread(&target).await.unwrap(), unread(0));
+
+    // They do not arrive again with the next turn.
+    sqlx::query("UPDATE operations SET state = 'completed' WHERE op_id = ?")
+        .bind(op)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let next = human_turn(&store, B, "next-b").await;
+    let items = store.claim_inbox_turn(B, &next, false, clock(2000, 0).now).await.unwrap();
+    assert!(items.is_empty());
+
+    // Nothing from a conversation the user stopped.
+    message(&store, Some(A), &[B], "late", InboxKind::Notify, "late", 3000).await;
+    assert_eq!(store.mailbox_unread(&target).await.unwrap(), unread(1));
+    store
+        .stop_causal_chain(&Principal::Desktop, ROOT, clock(4000, 0).now)
+        .await
+        .unwrap();
+    assert_eq!(store.mailbox_unread(&target).await.unwrap(), unread(0));
 }
 
 #[tokio::test]

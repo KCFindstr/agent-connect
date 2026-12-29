@@ -313,7 +313,7 @@ impl ChatCapture {
                             }
                         }
                         Err(error) => {
-                            tracing::warn!(%error, operation_id = %op_id_for_writer, "chat batch persistence failed")
+                            tracing::warn!(%error, op_id = %op_id_for_writer, "chat batch persistence failed")
                         }
                     }
                 }
@@ -728,7 +728,7 @@ impl ChatCapture {
                 Ok(prune_warn) => {
                     if let Some(error) = prune_warn {
                         tracing::warn!(
-                            operation_id = %self.operation_id,
+                            op_id = %self.operation_id,
                             turn_id = %turn_id,
                             %error,
                             "could not read guild settings for retention.changeTurns; skipped turn-change pruning"
@@ -794,7 +794,7 @@ impl ChatCapture {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(%error, operation_id = %self.operation_id, "settling evicted chat entries failed");
+                    tracing::warn!(%error, op_id = %self.operation_id, "settling evicted chat entries failed");
                 }
             }
         }
@@ -2261,6 +2261,7 @@ mod tests {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                     attachment_ids: Vec::new(),
                 },

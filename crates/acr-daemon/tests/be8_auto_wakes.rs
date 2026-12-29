@@ -106,6 +106,7 @@ async fn admit_human_prompt(daemon: &DaemonHandle, seat_id: &str, client_id: &st
                 expected_turn_id: None,
                 mentions: Vec::new(),
                 attachment_ids: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )

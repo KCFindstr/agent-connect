@@ -118,6 +118,7 @@ export async function runEditResendMessageTests(): Promise<{ passed: number }> {
       files: [],
       mentions: [],
       artifactMentions: [],
+      btwMentions: [],
       lineComments: [],
       imageAnnotations: [],
     });
@@ -171,6 +172,7 @@ export async function runEditResendMessageTests(): Promise<{ passed: number }> {
       }],
       mentions: ["src/b.ts"],
       artifactMentions: [{ artifactId: "art-b", title: "Spec B" }],
+      btwMentions: [{ btwId: "btw-b", title: "Why B?" }],
       lineComments: [{
         id: "lc-b",
         targetKind: "file",
@@ -215,7 +217,7 @@ export async function runEditResendMessageTests(): Promise<{ passed: number }> {
     assert(active.text === "Check @src/a.ts", "active draft text matches queued prompt A");
     assert(active.files.length === 1 && active.files[0]?.attachment?.attachmentId === "att-A", "active draft carries ONLY file A, never file B");
     assert(active.mentions.length === 1 && active.mentions[0] === "src/a.ts", "active draft carries queued mention A");
-    assert(active.artifactMentions.length === 0 && active.lineComments.length === 0, "unrelated review context from draft B is cleared from active draft");
+    assert(active.artifactMentions.length === 0 && active.btwMentions.length === 0 && active.lineComments.length === 0, "unrelated review context from draft B is cleared from active draft");
 
     const stashed = popStashedFullDraft(key);
     if (stashed === null) throw new Error("draft B must be stashed intact");
@@ -288,6 +290,7 @@ export async function runEditResendMessageTests(): Promise<{ passed: number }> {
       }],
       mentions: [],
       artifactMentions: [],
+      btwMentions: [],
       lineComments: [],
       imageAnnotations: [],
     });
@@ -396,6 +399,7 @@ export async function runEditResendMessageTests(): Promise<{ passed: number }> {
       files: [],
       mentions: [],
       artifactMentions: [],
+      btwMentions: [],
       lineComments: [],
       imageAnnotations: [],
     });
@@ -450,6 +454,7 @@ export async function runEditResendMessageTests(): Promise<{ passed: number }> {
       }],
       mentions: ["src/b.ts"],
       artifactMentions: [],
+      btwMentions: [],
       lineComments: [],
       imageAnnotations: [],
     });

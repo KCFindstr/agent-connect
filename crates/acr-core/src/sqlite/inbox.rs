@@ -1548,6 +1548,41 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Messages that wait for the seat's turn to end, which the agent may read before.
+    pub(super) async fn count_waiting_messages(
+        conn: &mut SqliteConnection,
+        seat: &str,
+    ) -> CoreResult<i64> {
+        sqlx::query_scalar(concat!(
+            "SELECT COUNT(*) FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
+             JOIN seat_instances s ON s.seat_id = i.target_seat_id AND s.project_id = c.project_id
+             WHERE i.target_seat_id = ? AND i.state = 'pending' AND i.wait_reason != 'next_turn'
+               AND ",
+            inbox_item_not_stopped_sql!("i", "c"),
+        ))
+        .bind(seat)
+        .fetch_one(conn)
+        .await
+        .map_err(storage)
+    }
+
+    /// The waiting messages, oldest first, at most one delivery's worth. `mark_read` delivers
+    /// them, so they do not arrive again after the turn.
+    pub(super) async fn read_waiting_messages(
+        conn: &mut SqliteConnection,
+        seat: &str,
+        mark_read: bool,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Vec<InboxItem>> {
+        let mut items = waiting_items(conn, seat, Waiting::Readable, None).await?;
+        if mark_read {
+            for item in &mut items {
+                mark_delivered(conn, item, None, now, InboxState::ReadOnBoard).await?;
+            }
+        }
+        Ok(items)
+    }
+
     pub async fn list_causal_chains(
         &self,
         principal: &Principal,
@@ -1824,7 +1859,34 @@ async fn deliver(
     state: InboxState,
     preferred_root: Option<&str>,
 ) -> CoreResult<Vec<InboxItem>> {
-    let steer = state == InboxState::Steered;
+    let which = if state == InboxState::Steered {
+        Waiting::Steerable
+    } else {
+        Waiting::All
+    };
+    let mut items = waiting_items(conn, seat, which, preferred_root).await?;
+    for item in &mut items {
+        mark_delivered(conn, item, Some(op), now, state).await?;
+    }
+    Ok(items)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waiting {
+    All,
+    /// What may join the running turn: no `notify`, and nothing from a stopped conversation.
+    Steerable,
+    /// What the agent may read itself during its turn: nothing from a stopped conversation.
+    Readable,
+}
+
+/// The messages waiting for a seat, oldest first, at most one delivery's worth.
+async fn waiting_items(
+    conn: &mut SqliteConnection,
+    seat: &str,
+    which: Waiting,
+    preferred_root: Option<&str>,
+) -> CoreResult<Vec<InboxItem>> {
     let batch_size = super::devices::load_guild_settings_from(&mut *conn)
         .await
         .ok()
@@ -1838,31 +1900,54 @@ async fn deliver(
          FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
          JOIN seat_instances s ON s.seat_id = i.target_seat_id AND s.project_id = c.project_id
          LEFT JOIN seat_instances sender ON sender.seat_id = i.from_seat_id
-         WHERE i.target_seat_id = ? AND i.state = 'pending'
-           AND (NOT ? OR (i.kind != 'notify' AND i.steer_rejected = 0 AND i.wait_reason != 'next_turn' AND ",
+         WHERE i.target_seat_id = ?1 AND i.state = 'pending'
+           AND (?2 OR (i.wait_reason != 'next_turn'
+             AND (?3 OR (i.kind != 'notify' AND i.steer_rejected = 0)) AND ",
         inbox_item_not_stopped_sql!("i", "c"),
         "))
-         ORDER BY (i.root_id IS ?) DESC, i.created_at_ms, i.rowid LIMIT ?",
-    )).bind(seat).bind(steer).bind(preferred_root).bind(batch_size)
-      .fetch_all(&mut *conn).await.map_err(storage)?;
+         ORDER BY (i.root_id IS ?4) DESC, i.created_at_ms, i.rowid LIMIT ?5",
+    ))
+    .bind(seat)
+    .bind(which == Waiting::All)
+    .bind(which == Waiting::Readable)
+    .bind(preferred_root)
+    .bind(batch_size)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(storage)?;
     let mut chars = 0;
-    let mut delivered = Vec::new();
+    let mut items = Vec::new();
     for row in rows {
-        let mut item = inbox_item(&row)?;
+        let item = inbox_item(&row)?;
         chars += item.text.chars().count();
         if chars > DELIVERY_CHARS {
             break;
         }
-        sqlx::query("UPDATE agent_inbox SET state = ?, delivered_op_id = ?, delivered_at_ms = ? WHERE id = ?")
-            .bind(enum_str(&state)?).bind(op).bind(now.timestamp_millis()).bind(&item.id)
-            .execute(&mut *conn).await.map_err(storage)?;
-        update_exchange_cards(conn, &item.id, Some(now)).await?;
-        item.state = state;
-        item.delivered_op_id = Some(op.to_owned());
-        item.delivered_at = Some(now);
-        delivered.push(item);
+        items.push(item);
     }
-    Ok(delivered)
+    Ok(items)
+}
+
+async fn mark_delivered(
+    conn: &mut SqliteConnection,
+    item: &mut InboxItem,
+    op: Option<&str>,
+    now: DateTime<Utc>,
+    state: InboxState,
+) -> CoreResult<()> {
+    sqlx::query("UPDATE agent_inbox SET state = ?, delivered_op_id = ?, delivered_at_ms = ? WHERE id = ?")
+        .bind(enum_str(&state)?)
+        .bind(op)
+        .bind(now.timestamp_millis())
+        .bind(&item.id)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?;
+    update_exchange_cards(conn, &item.id, Some(now)).await?;
+    item.state = state;
+    item.delivered_op_id = op.map(str::to_owned);
+    item.delivered_at = Some(now);
+    Ok(())
 }
 
 // Keep the sent copy beside its tool call. Only the receiving timeline advances

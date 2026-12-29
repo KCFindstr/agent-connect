@@ -150,6 +150,7 @@
     "allow-predict-next-prompt",
     "allow-start-btw-question",
     "allow-cancel-btw-question",
+    "allow-list-btws",
     "allow-read-btw",
     "allow-close-btw",
     "allow-list-activity",

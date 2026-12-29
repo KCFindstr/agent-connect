@@ -4,7 +4,8 @@
 //! - Bounded in-memory ring buffer (`MAX_DEV_LOG_BUFFER` entries) with monotonic per-process `seq`
 //! - Sensitive text and field-name redaction before storage (never stores message bodies, keys, cookies)
 //! - HTTP request logging records ONLY method, Axum route template (no IDs, no queries), status,
-//!   duration ms, response completion flag (`finished`), and HTTP version
+//!   duration ms, response completion flag (`finished`), HTTP version, and a per-process number
+//!   (`http_request_id`) that the daemon's entries for the same request carry too
 //! - Zero capture when `dev.enabled == false`
 
 use std::collections::{BTreeMap, VecDeque};
@@ -28,6 +29,10 @@ use axum::middleware::Next;
 use axum::response::Response;
 use chrono::Utc;
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use tracing::Instrument;
+
+mod search;
+use search::Search;
 
 const MAX_DEV_LOG_BUFFER: usize = 2000;
 const DEFAULT_READ_LIMIT: u32 = 200;
@@ -60,6 +65,7 @@ pub struct DevLogStore {
     enabled: AtomicBool,
     min_level: AtomicU8,
     next_seq: AtomicU64,
+    next_request: AtomicU64,
     entries: Mutex<VecDeque<DevLogEntry>>,
 }
 
@@ -75,6 +81,7 @@ impl DevLogStore {
             enabled: AtomicBool::new(false),
             min_level: AtomicU8::new(DevLogLevel::Warn.severity()),
             next_seq: AtomicU64::new(1),
+            next_request: AtomicU64::new(1),
             entries: Mutex::new(VecDeque::new()),
         }
     }
@@ -123,10 +130,12 @@ impl DevLogStore {
     }
 
     /// Records a completed or aborted HTTP request entry when developer mode is enabled.
-    /// Captures ONLY method, route template (no IDs/queries), status, latency, completion flag,
-    /// and HTTP version — never message bodies, keys, or cookies.
+    /// Captures ONLY the request's number, method, route template (no IDs/queries), status, latency,
+    /// completion flag, and HTTP version, never message bodies, keys, or cookies.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_request(
         &self,
+        http_request_id: u64,
         method: &str,
         route_template: &str,
         status: u16,
@@ -149,6 +158,10 @@ impl DevLogStore {
             DevLogLevel::Info
         };
         let mut fields = BTreeMap::new();
+        fields.insert(
+            "http_request_id".into(),
+            DevLogFieldValue::Int(i64::try_from(http_request_id).unwrap_or(i64::MAX)),
+        );
         fields.insert("method".into(), DevLogFieldValue::text(method));
         fields.insert("route".into(), DevLogFieldValue::text(route_template));
         fields.insert("status".into(), DevLogFieldValue::Int(i64::from(status)));
@@ -166,7 +179,13 @@ impl DevLogStore {
                 "{method} {route_template} -> {status} incomplete ({duration_ms}ms, {http_version})"
             )
         };
-        self.push_sanitized(level, DevLogSource::Request, route_template, &message, fields);
+        self.push_sanitized(
+            level,
+            DevLogSource::Request,
+            route_template,
+            &message,
+            fields,
+        );
     }
 
     /// Records client-reported entries from a desktop or remote page.
@@ -182,7 +201,9 @@ impl DevLogStore {
         if entries.len() > MAX_CLIENT_LOG_ENTRIES {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
-                format!("at most {MAX_CLIENT_LOG_ENTRIES} client log entries may be reported at once"),
+                format!(
+                    "at most {MAX_CLIENT_LOG_ENTRIES} client log entries may be reported at once"
+                ),
             ));
         }
         for entry in entries {
@@ -256,12 +277,7 @@ impl DevLogStore {
             .limit
             .unwrap_or(DEFAULT_READ_LIMIT)
             .clamp(1, MAX_READ_LIMIT) as usize;
-        let needle = query
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
+        let search = Search::parse(query.text.as_deref().unwrap_or_default());
 
         let guard = match self.entries.lock() {
             Ok(g) => g,
@@ -279,12 +295,7 @@ impl DevLogStore {
                     return false;
                 }
             }
-            if let Some(ref q) = needle {
-                if !entry_matches_text(entry, q) {
-                    return false;
-                }
-            }
-            true
+            search.matches(entry)
         };
 
         if let Some(after) = query.after_seq {
@@ -349,7 +360,9 @@ fn sanitize_text(raw: &str, max_chars: usize) -> String {
 
 fn sanitize_field_value(value: DevLogFieldValue) -> DevLogFieldValue {
     match value {
-        DevLogFieldValue::String(s) => DevLogFieldValue::String(sanitize_text(&s, MAX_FIELD_VALUE_CHARS)),
+        DevLogFieldValue::String(s) => {
+            DevLogFieldValue::String(sanitize_text(&s, MAX_FIELD_VALUE_CHARS))
+        }
         DevLogFieldValue::Float(f) if !f.is_finite() => DevLogFieldValue::Null,
         other => other,
     }
@@ -375,24 +388,6 @@ fn is_sensitive_field_key(key: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn entry_matches_text(entry: &DevLogEntry, needle_lower: &str) -> bool {
-    if entry.target.to_ascii_lowercase().contains(needle_lower)
-        || entry.message.to_ascii_lowercase().contains(needle_lower)
-    {
-        return true;
-    }
-    entry.fields.iter().any(|(k, v)| {
-        k.to_ascii_lowercase().contains(needle_lower)
-            || match v {
-                DevLogFieldValue::String(s) => s.to_ascii_lowercase().contains(needle_lower),
-                DevLogFieldValue::Int(i) => i.to_string().contains(needle_lower),
-                DevLogFieldValue::Float(f) => f.to_string().contains(needle_lower),
-                DevLogFieldValue::Bool(b) => b.to_string().contains(needle_lower),
-                DevLogFieldValue::Null => "null".contains(needle_lower),
-            }
-    })
-}
-
 fn format_http_version(version: Version) -> &'static str {
     match version {
         Version::HTTP_09 => "HTTP/0.9",
@@ -406,6 +401,7 @@ fn format_http_version(version: Version) -> &'static str {
 
 struct RequestLogMeta {
     dev_log: Arc<DevLogStore>,
+    http_request_id: u64,
     method: String,
     route_template: String,
     http_version: &'static str,
@@ -422,6 +418,7 @@ impl RequestLogMeta {
         self.logged = true;
         let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.dev_log.record_request(
+            self.http_request_id,
             &self.method,
             &self.route_template,
             self.status,
@@ -510,9 +507,11 @@ pub(crate) async fn log_http_request(
         return next.run(request).await;
     }
     let http_version = format_http_version(request.version());
+    let http_request_id = dev_log.next_request.fetch_add(1, Ordering::Relaxed);
 
     let mut meta = RequestLogMeta {
         dev_log,
+        http_request_id,
         method,
         route_template,
         http_version,
@@ -521,7 +520,10 @@ pub(crate) async fn log_http_request(
         logged: false,
     };
 
-    let response = next.run(request).await;
+    let response = next
+        .run(request)
+        .instrument(tracing::info_span!("request", http_request_id))
+        .await;
     meta.status = response.status().as_u16();
     let (parts, body) = response.into_parts();
     if body.is_end_stream() {
@@ -589,15 +591,30 @@ impl tracing::field::Visit for TracingFieldCollector {
     }
 }
 
+/// The fields of one of the app's spans, such as the agent and operation of a turn.
+struct SpanFields(BTreeMap<String, DevLogFieldValue>);
+
 impl<S> tracing_subscriber::Layer<S> for DevLogTracingLayer
 where
-    S: tracing::Subscriber,
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    fn on_event(
+    fn on_new_span(
         &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        if !attrs.metadata().target().starts_with("acr_") {
+            return;
+        }
+        let mut collector = TracingFieldCollector::default();
+        attrs.record(&mut collector);
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut().insert(SpanFields(collector.fields));
+        }
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
         let Some(store) = global_dev_log() else {
             return;
         };
@@ -615,10 +632,18 @@ where
             return;
         }
         let mut collector = TracingFieldCollector::default();
+        // Outer spans first, so the closest value of a name wins, and the event's own over all.
+        for span in ctx
+            .event_scope(event)
+            .into_iter()
+            .flat_map(|scope| scope.from_root())
+        {
+            if let Some(SpanFields(fields)) = span.extensions().get() {
+                collector.fields.extend(fields.clone());
+            }
+        }
         event.record(&mut collector);
-        let message = collector
-            .message
-            .unwrap_or_else(|| meta.name().to_owned());
+        let message = collector.message.unwrap_or_else(|| meta.name().to_owned());
         store.record_daemon(level, meta.target(), &message, collector.fields);
     }
 }
@@ -664,7 +689,10 @@ mod tests {
             BTreeMap::new(),
         );
         let mut secret_fields = BTreeMap::new();
-        secret_fields.insert("cookie".into(), DevLogFieldValue::text("acr_session=abc123"));
+        secret_fields.insert(
+            "cookie".into(),
+            DevLogFieldValue::text("acr_session=abc123"),
+        );
         secret_fields.insert("protocol".into(), DevLogFieldValue::text("h3"));
         store
             .record_client(
@@ -679,7 +707,7 @@ mod tests {
                 }],
             )
             .unwrap();
-        store.record_request("POST", "/api/v1/operations", 202, 18, true, "HTTP/2");
+        store.record_request(1, "POST", "/api/v1/operations", 202, 18, true, "HTTP/2");
 
         // All 3 captured entries, oldest first.
         let all = store.read(&DevLogQuery::default());
@@ -727,10 +755,43 @@ mod tests {
         let last_seq = all.entries[2].seq;
         store.clear();
         assert!(store.read(&DevLogQuery::default()).entries.is_empty());
-        store.record_request("GET", "/api/v1/health", 200, 1, true, "HTTP/1.1");
+        store.record_request(2, "GET", "/api/v1/health", 200, 1, true, "HTTP/1.1");
         let after_clear = store.read(&DevLogQuery::default());
         assert_eq!(after_clear.entries.len(), 1);
         assert!(after_clear.entries[0].seq > last_seq);
+    }
+
+    #[test]
+    fn entries_carry_the_fields_of_their_turn_or_request() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let store = Arc::new(DevLogStore::new());
+        store.set_config(true, DevLogLevel::Info);
+        attach_global_dev_log(Arc::clone(&store));
+        let subscriber = tracing_subscriber::registry().with(DevLogTracingLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let turn = tracing::info_span!("turn", seat_id = "s-1", op_id = "op-1");
+            let _in_turn = turn.enter();
+            let request = tracing::info_span!("request", http_request_id = 7_u64);
+            let _in_request = request.enter();
+            let foreign = tracing::info_span!(target: "h2", "connection", peer = "p-1");
+            let _in_foreign = foreign.enter();
+            tracing::warn!(op_id = "op-2", "inside the spans");
+        });
+        let page = store.read(&DevLogQuery {
+            text: Some("inside seat_id=s-1".into()),
+            ..Default::default()
+        });
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(
+            page.entries[0].fields,
+            BTreeMap::from([
+                ("http_request_id".into(), DevLogFieldValue::Int(7)),
+                // The event's own value wins, and other crates' spans add nothing.
+                ("op_id".into(), DevLogFieldValue::text("op-2")),
+                ("seat_id".into(), DevLogFieldValue::text("s-1")),
+            ])
+        );
     }
 
     #[tokio::test]
@@ -814,6 +875,11 @@ mod tests {
         assert_eq!(
             first.fields.get("httpVersion"),
             Some(&DevLogFieldValue::text("HTTP/1.1"))
+        );
+
+        assert_eq!(
+            first.fields.get("http_request_id"),
+            Some(&DevLogFieldValue::Int(1))
         );
 
         let second = &page.entries[1];

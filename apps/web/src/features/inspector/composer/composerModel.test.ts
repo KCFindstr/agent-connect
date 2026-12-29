@@ -3,6 +3,7 @@ import {
   MAX_ATTRIBUTED_BLOCKS,
   MAX_ATTRIBUTED_BLOCK_BYTES,
   MAX_ATTRIBUTED_TOTAL_BYTES,
+  MAX_BTW_MENTIONS,
 } from "@acr/shared-types";
 import type { WhiteboardArtifact } from "@acr/shared-types";
 
@@ -19,6 +20,7 @@ import {
   detectToken,
   draftHighlights,
   filterArtifacts,
+  filterBtws,
   filterCommands,
   matchCommandInvocation,
   insertArtifactChipReference,
@@ -256,7 +258,7 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
   );
   assert(totalBytes <= MAX_ATTRIBUTED_TOTAL_BYTES, "caps total attributedContext UTF-8 bytes including headers");
 
-  const repeatedReview = { artifactMentions: [], lineComments: Array.from({ length: MAX_ATTRIBUTED_BLOCKS + 2 }, (_, idx) => ({
+  const repeatedReview = { artifactMentions: [], btwMentions: [], lineComments: Array.from({ length: MAX_ATTRIBUTED_BLOCKS + 2 }, (_, idx) => ({
     id: String(idx), targetKind: "file" as const, title: "review.txt", startLine: idx + 1, endLine: idx + 1, body: "Check this",
   })), imageAnnotations: [] };
   const firstBatch = firstReviewBatch(repeatedReview);
@@ -301,6 +303,23 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
     combinedLargeBytes <= MAX_ATTRIBUTED_TOTAL_BYTES - 2 * 512,
     "reserves byte allowance for daemon-appended artifact_mention blocks",
   );
+  passed += 1;
+
+  // Side chats: `@btw` lists them all, other text searches their questions, and they go out by id with room kept.
+  const btws = [{ btwId: "btw-1", title: "Where is the retry limit?" }, { btwId: "btw-2", title: "重试的上限在哪" }];
+  assert([filterBtws(btws, ""), filterBtws(btws, "BT")].every((found) => found.length === 2), "@ and @btw offer every side chat");
+  assert(filterBtws(btws, "retry").length === 1 && filterBtws(btws, "上限")[0]?.btwId === "btw-2" && filterBtws(btws, "nope").length === 0, "other text searches their questions");
+  const withBtws = buildOperationAdmissionRequest({
+    clientRequestId: "req-btw",
+    target: { kind: "seat", seatId: "seat-claude" },
+    text: "Go with that",
+    btwMentions: [btws[0]!, btws[0]!, ...Array.from({ length: MAX_BTW_MENTIONS }, (_, idx) => ({ btwId: `more-${idx}`, title: "" }))],
+    lineComments: hugeComments,
+  });
+  const besideBtws = withBtws.input.kind === "literal_prompt" ? withBtws.input.attributedContext : [];
+  assert(withBtws.btwMentions?.length === MAX_BTW_MENTIONS && withBtws.btwMentions[0]?.btwId === "btw-1" && !("title" in withBtws.btwMentions[0]), "side chats go by id, once each, up to the cap");
+  assert(besideBtws.reduce((sum, block) => sum + attributedContextBlockBytes(block), 0) <= MAX_ATTRIBUTED_TOTAL_BYTES - MAX_BTW_MENTIONS * 8 * 1024, "room is kept for what was said in them");
+  assert(!("btwMentions" in combinedReq), "a prompt without side chats does not name any");
   passed += 1;
 
   // 5. Transport & demoSandbox wiring: wireGuards, projectPatch coordinatorSeatId, and cross-project artifact validation.

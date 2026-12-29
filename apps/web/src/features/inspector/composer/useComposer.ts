@@ -17,8 +17,9 @@
  * Pinned artifacts: `#query` (and `@query`, grouped under agents and files) offers the project's pinned
  * artifacts; a pick becomes a removable chip kept with the draft (`DraftContextStrip`) rather than text,
  * and goes out with the prompt as `artifactMentions` plus any line / region comments as attributed context.
+ * The agent's open `/btw` side chats are offered by `@query` too, and become chips (`btwMentions`) the same way.
  */
-import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
+import { MAX_ARTIFACT_MENTIONS, MAX_BTW_MENTIONS } from "@acr/shared-types";
 import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, PromptAttachment, PromptFilesTarget, PromptOptions, ProjectId, SeatId, WhiteboardArtifact } from "@acr/shared-types";
 import type { ChangeEvent, ClipboardEvent, KeyboardEvent, RefObject, SyntheticEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -28,8 +29,8 @@ import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention, sortMentionDirectory } from "../../../services";
-import type { BtwAskOptions } from "../../../stores";
-import { askBtw, openBtwWorkbenchTab, originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
+import type { BtwAskOptions, BtwState } from "../../../stores";
+import { openBtw, originSeatForTarget, seatBtws, useBtwStore, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
 import { getDevicePref, useDevicePref } from "../../../stores/devicePrefs";
 import type { ScopeOrigin } from "../../../stores/guild/support";
 import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/support";
@@ -48,6 +49,7 @@ import {
   detectToken,
   draftHighlights,
   filterArtifacts,
+  filterBtws,
   filterCommands,
   filterMentions,
   firstReviewBatch,
@@ -57,13 +59,16 @@ import {
   replaceRange,
   selectionStillApplies,
   toArtifactDraftRef,
+  withoutToken,
 } from "./composerModel";
 import type { ProjectFile } from "./projectFileSearch";
 import type { Attachments } from "./useAttachments";
-import type { ArtifactDraftRef, Draft, DraftImageAnnotation } from "./drafts";
+import type { ArtifactDraftRef, BtwDraftRef, Draft, DraftImageAnnotation } from "./drafts";
 import type { ComposerSurface } from "./drafts";
 import {
   addDraftArtifactMention,
+  addDraftBtwMention,
+  btwDraftKey,
   consumeDraftContext,
   draftKey,
   hasDraftContent,
@@ -95,6 +100,7 @@ const COMPLETION_DEBOUNCE_MS = 140;
 /** Wait before asking again for a seat's command list after a silent fetch came back empty. */
 const CATALOG_RETRY_MS = 5000;
 const NO_ARTIFACTS: readonly WhiteboardArtifact[] = Object.freeze([]);
+const NO_BTWS: BtwState["byId"] = Object.freeze({});
 
 function hasReviewContext(draft: Draft): boolean {
   return draft.lineComments.length > 0 || draft.imageAnnotations.length > 0;
@@ -159,13 +165,14 @@ async function uploadReviewImages(
 
 export type ComposerSuggestions =
   | { kind: "command"; items: CommandEntry[]; catalog: CommandCatalog | null }
-  | { kind: "mention"; items: MentionDirectoryEntry[]; artifacts: WhiteboardArtifact[]; files: readonly ProjectFile[]; truncated: boolean }
+  | { kind: "mention"; items: MentionDirectoryEntry[]; btws: BtwDraftRef[]; artifacts: WhiteboardArtifact[]; files: readonly ProjectFile[]; truncated: boolean }
   | { kind: "artifact"; items: WhiteboardArtifact[] }
   | { kind: "completion"; items: CompletionCandidate[] }
   | null;
 
 /** Sends go to a `/btw` side chat of the seat in `target` instead of its conversation. */
 export interface SideChatComposer {
+  btwId: string;
   /** An answer is on its way: typing stays open, Send waits. */
   answering: boolean;
   ask: (question: string, options: BtwAskOptions) => void;
@@ -181,7 +188,7 @@ export interface ComposerOptions {
   onSubmitted?: () => void;
   /** Return true when Escape was handled (e.g. collapse the quick prompt). */
   onEscape?: () => boolean;
-  /** A `/btw` side question was opened for this seat (its tab or card is already showing it). */
+  /** A `/btw` side question was opened for this seat (its tab is already showing it). */
   onBtw?: (seatId: SeatId) => void;
 }
 
@@ -195,9 +202,9 @@ export interface ComposerController {
   setActiveIndex: (index: number) => void;
   highlights: ReturnType<typeof draftHighlights>;
   attachments: Attachments;
-  /** Everything kept with this draft besides its text: artifact chips, line comments, image regions. */
+  /** Everything kept with this draft besides its text: artifact and side chat chips, line comments, image regions. */
   draftKey: string;
-  draftContext: Pick<Draft, "artifactMentions" | "lineComments" | "imageAnnotations">;
+  draftContext: Pick<Draft, "artifactMentions" | "btwMentions" | "lineComments" | "imageAnnotations">;
   /** Project whose pinned artifacts `#` and `@` search (null for a conversation outside any project). */
   projectId: ProjectId | null;
   /** Rows across every suggestion group, in the order the keyboard walks them. */
@@ -223,6 +230,7 @@ export interface ComposerController {
   acceptMention: (entry: MentionDirectoryEntry) => void;
   acceptFile: (file: ProjectFile) => void;
   acceptArtifact: (artifact: WhiteboardArtifact) => void;
+  acceptBtw: (btw: BtwDraftRef) => void;
   acceptCompletion: (candidate: CompletionCandidate) => void;
   previewMention: (seatId: SeatId | null) => void;
   /** Replace the whole draft (starter templates) and park the caret at its end; ignored mid-IME composition. */
@@ -253,7 +261,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
   const { t } = useI18n();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const ime = useImeGuard();
-  const draft = draftKey(surface, target);
+  const draft = sideChat ? btwDraftKey(sideChat.btwId) : draftKey(place, target);
   const threadKey = draft;
   useEffect(() => subscribeComposerFocus(draft, () => textareaRef.current?.focus()), [draft]);
   // Shared draft state and send lock keep split composers on the same conversation in sync.
@@ -373,6 +381,9 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
     if (wantsArtifacts && projectId !== null && pinned === undefined) void refreshWhiteboard(projectId);
   }, [wantsArtifacts, projectId, pinned, refreshWhiteboard]);
 
+  // Only while `@` is typed: an answer that streams in changes the side chats many times a second.
+  const btws = useBtwStore((state) => (token.kind === "mention" && !dismissed && !sideChat ? state.byId : NO_BTWS));
+
   // Typed argument completion for a resolved command whose arguments hold the caret.
   const span = invocation?.kind === "match" ? argumentSpan(value) : null;
   const completing = canComplete && commandSeatId !== null && invocation?.kind === "match" && invocation.entry.argSchema?.kind === "structured" && span !== null && caret >= span.offset && token.kind === "none";
@@ -411,7 +422,9 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
     if (token.kind === "mention") {
       const items = filterMentions(directory, token.query);
       const artifacts = filterArtifacts(pinned ?? NO_ARTIFACTS, token.query);
-      return items.length + artifacts.length + files.length > 0 || truncated ? { kind: "mention", items, artifacts, files, truncated } : null;
+      const open = originSeatId === null || !talks ? [] : seatBtws(btws, originSeatId).map(({ btwId, title }) => ({ btwId, title: title || t("btw.title") }));
+      const sideChats = filterBtws(open, token.query);
+      return items.length + sideChats.length + artifacts.length + files.length > 0 || truncated ? { kind: "mention", items, btws: sideChats, artifacts, files, truncated } : null;
     }
     if (token.kind === "artifact") {
       // Silent until the project pinned something: a stray `#` (an issue number) must not pop an empty list.
@@ -419,8 +432,8 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
     }
     if (completions.length > 0) return { kind: "completion", items: completions };
     return null;
-  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, invocation, directory, files, truncated, pinned, completions, commandOrder]);
-  const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.artifacts.length + suggestions.files.length : 0);
+  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, invocation, directory, files, truncated, pinned, btws, originSeatId, talks, completions, commandOrder, t]);
+  const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.btws.length + suggestions.artifacts.length + suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
   const leadingAgentMention = useMemo(() => leadingMention(value, directory, projectId), [value, directory, projectId]);
   const highlights = useMemo(
@@ -525,6 +538,23 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
     [token, value, draft, applyValue, t, resetHistoryBrowse],
   );
 
+  /** A side chat becomes a chip the same way. */
+  const acceptBtw = useCallback(
+    (btw: BtwDraftRef): void => {
+      if (token.kind !== "mention") return;
+      if (!addDraftBtwMention(draft, btw)) {
+        setDismissed(true);
+        pushToast({ tone: "warning", title: t("btw.mention.limit", { count: MAX_BTW_MENTIONS }) });
+        return;
+      }
+      const next = withoutToken(value, token);
+      resetHistoryBrowse();
+      setHoverSeatId(null);
+      applyValue(next.value, next.caret);
+    },
+    [token, value, draft, applyValue, t, resetHistoryBrowse],
+  );
+
   const acceptCompletion = useCallback(
     (candidate: CompletionCandidate): void => {
       const current = argumentSpan(value);
@@ -616,7 +646,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
       if (btwQuestion !== null && commandSeatId !== null) {
         // A side question runs at once in a read-only fork: no turn, no queue, nothing in the chat.
         releaseDraftSendLock(draft);
-        if (current.files.length || current.artifactMentions.length || hasReviewContext(current)) {
+        if (current.files.length || current.artifactMentions.length || current.btwMentions.length || hasReviewContext(current)) {
           pushToast({ tone: "warning", title: t("composer.commandContext") });
           return;
         }
@@ -633,9 +663,9 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
           applyValue("", 0);
           recordPromptHistory(threadKey, written, getDevicePref("chat.historySize"));
         }
-        askBtw(commandSeatId, btwQuestion);
-        // On the desktop the answer streams into the seat's own `/btw` tab, never into the chat's height.
-        openBtwWorkbenchTab(commandSeatId);
+        // The answer streams into the side chat's own view, never into the chat's height.
+        const btw = useBtwStore.getState();
+        openBtw(btwQuestion === "" ? btw.emptyBtw(commandSeatId) : btw.startBtw(commandSeatId, btwQuestion));
         onBtw?.(commandSeatId);
         return;
       }
@@ -648,7 +678,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
         return;
       }
       const nativeTurn = match !== null && isNativeTurnCommandId(match.entry.commandId);
-      if (match && !nativeTurn && (current.files.length || current.artifactMentions.length || hasReviewContext(current) || keptMentions(text, picked).length)) {
+      if (match && !nativeTurn && (current.files.length || current.artifactMentions.length || current.btwMentions.length || hasReviewContext(current) || keptMentions(text, picked).length)) {
         releaseDraftSendLock(draft);
         pushToast({ tone: "warning", title: t("composer.commandContext") });
         return;
@@ -674,7 +704,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
           const sentMentionPaths = keptMentions(text, picked);
           const mentions = sentMentionPaths.map((path) => ({ path }));
           // Snapshot draft context for this submission so items added while in flight survive on success.
-          const { artifactMentions, lineComments, imageAnnotations } = batch ?? current;
+          const { artifactMentions, btwMentions, lineComments, imageAnnotations } = batch ?? current;
           const remaining = batch ? [...current.lineComments.slice(lineComments.length), ...current.imageAnnotations.slice(imageAnnotations.length)] : [];
           const retainedArtifacts = new Set(remaining.map(({ artifactId }) => artifactId));
           const artifactIds = artifactMentions.map(({ artifactId }) => artifactId).filter((id) => !retainedArtifacts.has(id));
@@ -704,6 +734,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
               ...(allFiles.length === 0 ? {} : { attachmentIds: allFiles.map(({ attachmentId }) => attachmentId) }),
               ...(mentions.length === 0 ? {} : { mentions }),
               ...(artifactMentions.length === 0 ? {} : { artifactMentions }),
+              ...(btwMentions.length === 0 ? {} : { btwMentions }),
               ...(lineComments.length === 0 ? {} : { lineComments }),
               ...(imageAnnotations.length === 0 ? {} : { imageAnnotations }),
             };
@@ -732,7 +763,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
           }
           if (ok) {
             for (const { previewUrl } of files) if (previewUrl !== null) URL.revokeObjectURL(previewUrl);
-            consumeDraftContext(draft, { mentions: sentMentionPaths, artifactIds, lineCommentIds, imageAnnotationIds });
+            consumeDraftContext(draft, { mentions: sentMentionPaths, artifactIds, btwIds: btwMentions.map(({ btwId }) => btwId), lineCommentIds, imageAnnotationIds });
           }
         }
       } finally {
@@ -779,9 +810,11 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
           if (isAccept) {
             event.preventDefault();
             const pick = suggestions.items[safeIndex];
-            const artifact = suggestions.artifacts[safeIndex - suggestions.items.length];
-            const file = suggestions.files[safeIndex - suggestions.items.length - suggestions.artifacts.length];
+            const btw = suggestions.btws[safeIndex - suggestions.items.length];
+            const artifact = suggestions.artifacts[safeIndex - suggestions.items.length - suggestions.btws.length];
+            const file = suggestions.files[safeIndex - suggestions.items.length - suggestions.btws.length - suggestions.artifacts.length];
             if (pick) acceptMention(pick);
+            else if (btw) acceptBtw(btw);
             else if (artifact) acceptArtifact(artifact);
             else if (file) acceptFile(file);
             return;
@@ -918,6 +951,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
     acceptMention,
     acceptFile,
     acceptArtifact,
+    acceptBtw,
     acceptCompletion,
     previewMention: setHoverSeatId,
     prefill,

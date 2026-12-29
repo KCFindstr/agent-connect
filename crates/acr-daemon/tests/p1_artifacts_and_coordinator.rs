@@ -165,6 +165,7 @@ async fn artifact_mentions_happy_path_not_found_cross_project_and_cap() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: vec![
                     ArtifactMention {
                         artifact_id: art_a.artifact_id.clone(),
@@ -216,6 +217,7 @@ async fn artifact_mentions_happy_path_not_found_cross_project_and_cap() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: vec![ArtifactMention {
                     artifact_id: "art-does-not-exist".into(),
                 }],
@@ -241,6 +243,7 @@ async fn artifact_mentions_happy_path_not_found_cross_project_and_cap() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: vec![ArtifactMention {
                     artifact_id: art_b.artifact_id.clone(),
                 }],
@@ -274,6 +277,7 @@ async fn artifact_mentions_happy_path_not_found_cross_project_and_cap() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: too_many_mentions,
                 attachment_ids: Vec::new(),
             },
@@ -303,6 +307,7 @@ async fn attributed_context_caps_reject_count_block_size_and_total_size() {
         },
         expected_turn_id: None,
         mentions: Vec::new(),
+        btw_mentions: Vec::new(),
         artifact_mentions: Vec::new(),
         attachment_ids: Vec::new(),
     };
@@ -703,6 +708,7 @@ async fn update_project_coordinator_seat_id_sets_clears_and_rejects_cross_projec
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
                 attachment_ids: Vec::new(),
             },
@@ -795,6 +801,7 @@ async fn update_project_coordinator_seat_id_sets_clears_and_rejects_cross_projec
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
                 attachment_ids: Vec::new(),
             },

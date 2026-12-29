@@ -46,6 +46,68 @@ async fn notices(store: &SqliteStore, project: &str) -> Vec<crate::whiteboard::W
         .collect()
 }
 
+#[tokio::test]
+async fn assigned_quests_count_as_unread_until_their_owner_reads_them() {
+    use crate::mailbox::MailboxUnread;
+    use crate::policy::Principal;
+    use crate::whiteboard::{UpdateWhiteboardTaskRequest, WhiteboardTaskStatus};
+
+    let store = memory_store().await;
+    let owner = CLAUDE.to_owned();
+    let unread = |tasks| MailboxUnread { tasks, ..Default::default() };
+    let create = |title: &'static str, owner: Option<String>| {
+        let store = &store;
+        async move {
+            store
+                .create_whiteboard_task_with_assignee_authorized(
+                    &Principal::Desktop,
+                    &"proj-starter-guild".to_owned(),
+                    title,
+                    "Details",
+                    owner.as_ref(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    create("Nobody's", None).await;
+    create("Someone else's", Some(GPT.to_owned())).await;
+    let task = create("Mine", Some(owner.clone())).await;
+    assert_eq!(store.mailbox_unread(&owner).await.unwrap(), unread(1));
+
+    let now = Utc::now();
+    let page = store.read_mailbox(&owner, &peek(), now).await.unwrap();
+    assert_eq!((page.tasks.len(), page.unread_count), (1, 1));
+    let page = store.read_mailbox(&owner, &MailboxQuery::default(), now).await.unwrap();
+    assert_eq!(page.tasks[0].task_id, task.task_id);
+    assert_eq!(page.tasks[0].description_md, "Details");
+    assert_eq!(page.tasks[0].assignee_seen_version, task.version);
+    assert_eq!(store.mailbox_unread(&owner).await.unwrap(), unread(0));
+
+    // An edit by the user makes it unread again; a finished quest is not worth a reminder.
+    let mut change = UpdateWhiteboardTaskRequest {
+        task_id: task.task_id,
+        expected_version: task.version,
+        title: None,
+        description_md: Some("More details".into()),
+        status: None,
+        claimed_by_seat_id: None,
+    };
+    let edited = store
+        .update_whiteboard_task_authorized(&Principal::Desktop, &change)
+        .await
+        .unwrap();
+    assert_eq!(store.mailbox_unread(&owner).await.unwrap(), unread(1));
+    change.expected_version = edited.version;
+    change.description_md = None;
+    change.status = Some(WhiteboardTaskStatus::Done);
+    store
+        .update_whiteboard_task_authorized(&Principal::Desktop, &change)
+        .await
+        .unwrap();
+    assert_eq!(store.mailbox_unread(&owner).await.unwrap(), unread(0));
+}
+
 fn peek() -> MailboxQuery {
     MailboxQuery {
         unread_only: false,
@@ -435,10 +497,10 @@ async fn pages_are_stable_filtered_seat_scoped_and_mark_only_what_they_return() 
 
     // The other seat's item stays its own, and unread.
     assert_eq!(
-        store.mailbox_unread_count(&GPT.to_owned()).await.unwrap(),
+        store.mailbox_unread(&GPT.to_owned()).await.unwrap().total(),
         1
     );
-    assert_eq!(store.mailbox_unread_count(&claude).await.unwrap(), 0);
+    assert_eq!(store.mailbox_unread(&claude).await.unwrap().total(), 0);
 }
 
 #[tokio::test]
@@ -464,7 +526,7 @@ async fn retention_keeps_each_seats_newest_items_and_seat_deletion_clears_the_ma
         .unwrap();
     let claude = CLAUDE.to_owned();
     assert_eq!(
-        store.mailbox_unread_count(&claude).await.unwrap(),
+        store.mailbox_unread(&claude).await.unwrap().total(),
         MAILBOX_RETENTION_PER_SEAT
     );
     let oldest = store
@@ -501,9 +563,9 @@ async fn retention_keeps_each_seats_newest_items_and_seat_deletion_clears_the_ma
         .execute(store.pool())
         .await
         .unwrap();
-    assert_eq!(store.mailbox_unread_count(&claude).await.unwrap(), 0);
+    assert_eq!(store.mailbox_unread(&claude).await.unwrap().total(), 0);
     assert_eq!(
-        store.mailbox_unread_count(&GPT.to_owned()).await.unwrap(),
+        store.mailbox_unread(&GPT.to_owned()).await.unwrap().total(),
         1
     );
 }

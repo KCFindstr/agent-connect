@@ -74,6 +74,7 @@ export async function runCompanionSettingsApiTests(): Promise<{ passed: number }
     if (path.startsWith("/api/v1/dev-log")) return { entries: [], hasMore: false };
     if (path.endsWith("/pinned")) return { ...ARTIFACT, pinned: false };
     if (path.endsWith("/versions")) return [{ version: 2, sha256: "abc", byteSize: 3, mimeType: "text/plain", savedBySeatId: null, createdAt: NOW }];
+    if (path === "/api/v1/btw") return [];
     if (path.endsWith("/btw")) return { btwId: "btw-1", seatId: "seat-1", forkedFromSession: true, turn: 2 };
     return undefined;
   };
@@ -138,6 +139,8 @@ export async function runCompanionSettingsApiTests(): Promise<{ passed: number }
       expectCall("versions", "GET", "/api/v1/projects/pod-1/artifacts/art-1/versions");
       await client.startBtwQuestion("seat-1", { prompt: "why?", btwId: "btw-1" });
       expectCall("btw follow-up", "POST", "/api/v1/seats/seat-1/btw", { prompt: "why?", btwId: "btw-1", expectedDaemonEpoch: EPOCH });
+      await client.listBtws();
+      expectCall("btw list", "GET", "/api/v1/btw");
       await client.closeBtw("btw-1");
       expectCall("btw close", "POST", "/api/v1/btw/btw-1/close");
       client.dispose();

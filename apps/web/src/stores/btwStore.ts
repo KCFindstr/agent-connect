@@ -1,56 +1,66 @@
 /**
- * Ephemeral `/btw` side chats, one per seat. Kept apart from the chat threads on purpose: a side chat
- * never enters the timeline, the chat history, or the turn queue, and it is forgotten on a scope or
- * session change. `startBtw` forks the session anew; `askFollowUp` asks the same fork again.
+ * The open `/btw` side chats, several per seat. Kept apart from the chat threads on purpose: a side chat never
+ * enters the timeline, the chat history, or the turn queue. The daemon keeps each one until the user closes it,
+ * so this is a copy: `syncBtws` lists them on every connection, and what was said is read when one is opened.
  *
- * Ordering: `startBtwQuestion` may resolve after the daemon already streamed events for the new `btwId`.
- * Those early events wait in a small per-`btwId` buffer and are replayed, in order, once the call resolves
- * for the request that is still current. A call whose side chat is gone (another `/btw`, a dismiss) has its
- * fork closed best-effort and its buffer dropped, so nothing comes back to life. Follow-ups already know the
- * id; `turn` keeps late events of an earlier question out of the newer answer.
+ * The id of a new side chat is picked here, so its events and its tab have it before the first call resolves.
+ * `turn` keeps late events of an earlier question out of the newer answer.
  *
  * A stop needs the question to be running in the daemon. One pressed while the call is still on its way shows at
  * once and is sent when the call resolves; the next question waits for it. Every stop names its `turn`, so a late
  * one never stops a newer question.
  *
  * A dropped connection does not end an answer, because the daemon goes on with it. Once connected again,
- * `resumeActive` reads what the daemon has so far and later events continue from there.
+ * `syncBtws` reads what the daemon has so far and later events continue from there.
  */
-import type { BtwPhase, BtwStartRequest, BtwStartResult, BtwUpdatedEvent, IsoTimestamp, PromptAttachment, PromptExtras, SeatId } from "@acr/shared-types";
+import type { BtwChat, BtwPhase, BtwStartRequest, BtwSummary, BtwUpdatedEvent, IsoTimestamp, PromptAttachment, PromptExtras, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import { translateCurrent } from "../i18n";
-import { draftKey, writeDraft } from "../features/inspector/composer/drafts";
+import { btwDraftKey, clearDraft, dropDraftBtwMention } from "../features/inspector/composer/drafts";
 import type { ChatEntry, ChatMessageEntry } from "../services";
 import { rejectionMessage, toDaemonClientError } from "../services";
+import { randomId } from "../services/requestId";
 import type { BtwSettledPhase } from "./btwConversation";
-import { appendPlainBtwUpdate, btwNoteEntry, btwQuestionEntry, deliverBtwQuestion, mergeBtwEntries, restoreBtwEntries, settleBtwEntries, withoutNewestQuestion } from "./btwConversation";
-import { getClient } from "./guild/support";
+import { btwQuestionEntry, deliverBtwQuestion, mergeBtwEntries, newestBtwQuestion, refuseBtwQuestion, restoreBtwEntries, settleBtwEntries, withoutNewestQuestion } from "./btwConversation";
+import { getClient, reportError } from "./guild/support";
 
 export type { BtwUpdatedEvent };
-export type BtwEntryPhase = BtwPhase | "idle";
+/** `idle`: nothing was asked yet, so only this window knows the side chat. */
+export type BtwEntryPhase = Exclude<BtwPhase, "ended"> | "idle";
+
+/** What a question asked here carried besides its text, so Retry sends it all again. */
+export interface BtwAsked {
+  extras: PromptExtras;
+  /** It took the place of the question before it. */
+  replaceNewest: boolean;
+  /** The daemon has it. */
+  taken: boolean;
+}
 
 export interface BtwEntry {
-  btwId: string | null;
+  btwId: string;
   seatId: SeatId;
+  /** The first question; empty while there is none, or when it had no text. */
+  title: string;
+  createdAt: IsoTimestamp;
   phase: BtwEntryPhase;
   /** The questions and everything the agent did and said, as the chat timeline draws it. */
   entries: readonly ChatEntry[];
-  /** What each question carried besides its text, by the question's entry id, so Retry sends it all again. */
-  asked: Readonly<Record<string, PromptExtras>>;
-  /** The daemon sends ready-made entries, so its plain text and tool names are not used. */
-  readyMade: boolean;
+  /** By the question's entry id. */
+  asked: Readonly<Record<string, BtwAsked>>;
   /** When the newest question was asked. */
   startedAt: IsoTimestamp;
   forkedFromSession: boolean | null;
-  /** Phones put the side chat away without ending it. */
-  open: boolean;
-  /** Changes with every question. */
+  /** Changes with every question asked here. */
   requestSeq: number;
-  /** Stays the same for the whole side chat. */
-  chatSeq: number;
-  /** Which question of the fork this is, counted from 1. */
+  /** Which question this is, counted from 1. */
   turn: number;
+  /** The daemon keeps this side chat, so a question goes to it. Otherwise the next question creates it. */
+  saved: boolean;
+  /** False while only its line in the list is known. */
+  loaded: boolean;
+  loadError: string | null;
   /** The connection dropped mid-answer and the daemon was not asked for the rest yet, so it may still be answering. */
   interrupted: boolean;
 }
@@ -61,135 +71,82 @@ export interface BtwAskOptions {
   attachments?: readonly PromptAttachment[];
 }
 
-/** Side chats with questions about to be closed; `close` runs once the user agrees. */
-export interface BtwClosing {
-  seatIds: readonly SeatId[];
-  close: () => void;
-}
-
 export interface BtwState {
-  bySeat: Readonly<Record<SeatId, BtwEntry>>;
-  closing: BtwClosing | null;
+  byId: Readonly<Record<string, BtwEntry>>;
+  /** The daemon's list is in, so a side chat that is not in `byId` is closed. */
+  listed: boolean;
+  /** The side chat the user is asked about before it is closed. */
+  closing: string | null;
 }
 
 export interface BtwActions {
-  /** A new side chat from the session's latest state; the one before it ends. */
-  startBtw: (seatId: SeatId, question: string, options?: BtwAskOptions) => Promise<void>;
-  /** The next question of the open side chat. Once that has ended, a new fork answers and a note says so. */
-  askFollowUp: (seatId: SeatId, question: string, options?: BtwAskOptions) => Promise<void>;
+  /** The seat's side chat without questions, for a bare `/btw`. */
+  emptyBtw: (seatId: SeatId) => string;
+  /** A new side chat from the session's latest state. The others stay open. */
+  startBtw: (seatId: SeatId, question: string, options?: BtwAskOptions) => string;
+  /** The next question of a side chat. */
+  askBtw: (btwId: string, question: string, options?: BtwAskOptions) => Promise<void>;
   /** Asks a failed or stopped question again, in its own place when it is the newest. */
-  retryBtw: (seatId: SeatId, message: ChatMessageEntry) => Promise<void>;
+  retryBtw: (btwId: string, message: ChatMessageEntry) => Promise<void>;
   /** Stops the running answer; the side chat takes further questions. */
-  cancelBtw: (seatId: SeatId) => Promise<void>;
-  /** Ends the side chat and leaves an empty one: the next question forks the latest state. */
-  restartBtw: (seatId: SeatId) => void;
-  dismissBtw: (seatId: SeatId) => void;
-  /** Runs `close`, after asking when one of these side chats has questions: a closed one cannot be opened again. */
-  confirmClose: (seatIds: readonly SeatId[], close: () => void) => void;
+  cancelBtw: (btwId: string) => Promise<void>;
+  /** Closes a side chat, after asking when it has questions: a closed one cannot be opened again. */
+  confirmClose: (btwId: string) => void;
   answerClose: (agreed: boolean) => void;
-  openBtw: (seatId: SeatId) => void;
-  hideBtw: (seatId: SeatId) => void;
+  closeBtw: (btwId: string) => Promise<void>;
+  /** Reads everything said in a side chat. */
+  loadBtw: (btwId: string) => Promise<void>;
   applyBtwEvent: (event: BtwUpdatedEvent) => void;
-  /** The connection dropped: running answers wait for `resumeActive`. */
+  /** The connection dropped: running answers wait for `syncBtws`. */
   interruptActive: () => void;
-  /** Reads what the daemon answered while no events arrived here. */
-  resumeActive: () => Promise<void>;
+  /** Lists the open side chats and catches up with those already shown. */
+  syncBtws: () => Promise<void>;
   resetAll: () => void;
 }
 
 export type BtwStore = BtwState & BtwActions;
 
-const EMPTY_DRAFT = { text: "", files: [], mentions: [], artifactMentions: [], lineComments: [], imageAnnotations: [] };
+/** Longest title taken from a question; the list and the tabs cut it to their width. */
+const MAX_TITLE_CHARS = 80;
+/** Closed ids remembered so their late events never bring them back. */
+const MAX_CLOSED_BTWS = 64;
 
-/** Side questions whose early events may wait at once, and events kept per side question. */
-const MAX_PENDING_BTWS = 4;
-const MAX_PENDING_EVENTS = 512;
-/** Retired `btwId`s remembered so their late events are never buffered again. */
-const MAX_RETIRED_BTWS = 32;
-
-const pendingEventsByBtwId = new Map<string, BtwUpdatedEvent[]>();
-const retiredBtwIds = new Set<string>();
 /** A question whose start call has not come back. `settled` also covers a stop that waited for it. */
 interface StartCall {
-  chatSeq: number;
+  btwId: string;
   stopped: boolean;
   settled: Promise<void>;
 }
 
 /** By `requestSeq`. */
 const startCalls = new Map<number, StartCall>();
+const closedIds = new Set<string>();
+const loads = new Map<string, Promise<void>>();
 let nextRequestSeq = 0;
+/** Counts `resetAll`: a reply asked for before it belongs to another daemon or session. */
+let scope = 0;
 
 export function isBtwActive(entry: Pick<BtwEntry, "phase"> | null | undefined): boolean {
   return entry?.phase === "starting" || entry?.phase === "streaming";
 }
 
-function isTerminal(phase: BtwEntryPhase): phase is BtwSettledPhase {
-  return phase === "completed" || phase === "cancelled" || phase === "failed" || phase === "ended";
+function isSettled(phase: BtwEntryPhase): phase is BtwSettledPhase {
+  return phase === "completed" || phase === "cancelled" || phase === "failed";
 }
 
-/** The side chat's own composer draft, shared by its tab and the phone. */
-export function btwDraftKey(seatId: SeatId): string {
-  return draftKey("btw", { kind: "seat", seatId });
+/** The seat's side chats that have a question, oldest first. */
+export function seatBtws(byId: BtwState["byId"], seatId: SeatId): BtwEntry[] {
+  return Object.values(byId)
+    .filter((entry) => entry.seatId === seatId && entry.phase !== "idle")
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.btwId.localeCompare(b.btwId));
 }
 
-function retire(btwId: string): void {
-  pendingEventsByBtwId.delete(btwId);
-  retiredBtwIds.delete(btwId);
-  retiredBtwIds.add(btwId);
-  while (retiredBtwIds.size > MAX_RETIRED_BTWS) {
-    const oldest = retiredBtwIds.values().next().value;
-    if (oldest === undefined) break;
-    retiredBtwIds.delete(oldest);
-  }
-}
-
-function dropPendingForSeat(seatId: SeatId): void {
-  for (const [btwId, events] of pendingEventsByBtwId) {
-    if (events[0]?.seatId === seatId) pendingEventsByBtwId.delete(btwId);
-  }
-}
-
-/** Two waiting updates as one, when nothing between them can get lost or change order. */
-function mergeEarlyEvents(prev: BtwUpdatedEvent, event: BtwUpdatedEvent): BtwUpdatedEvent | null {
-  if (prev.phase !== "streaming" || event.phase !== "streaming" || prev.forkedFromSession !== event.forkedFromSession) return null;
-  if (prev.entries && event.entries) {
-    const newer = new Map(event.entries.map((entry) => [entry.id, entry]));
-    const kept = prev.entries.map((entry) => newer.get(entry.id) ?? entry);
-    const known = new Set(prev.entries.map((entry) => entry.id));
-    return { ...prev, entries: [...kept, ...event.entries.filter((entry) => !known.has(entry.id))] };
-  }
-  if (prev.entries || event.entries || event.toolActivity || event.deltaText === undefined) return null;
-  return { ...prev, deltaText: (prev.deltaText ?? "") + event.deltaText };
-}
-
-function bufferEarlyEvent(event: BtwUpdatedEvent): void {
-  const queued = pendingEventsByBtwId.get(event.btwId);
-  if (queued) {
-    const prev = queued[queued.length - 1];
-    const merged = prev ? mergeEarlyEvents(prev, event) : null;
-    if (merged) {
-      queued[queued.length - 1] = merged;
-      return;
-    }
-    if (queued.length < MAX_PENDING_EVENTS) {
-      queued.push(event);
-      return;
-    }
-    if (isTerminal(event.phase)) {
-      const dropIndex = queued.findIndex((item) => !isTerminal(item.phase));
-      if (dropIndex >= 0) {
-        queued.splice(dropIndex, 1);
-        queued.push(event);
-      }
-    }
-    return;
-  }
-  pendingEventsByBtwId.set(event.btwId, [event]);
-  while (pendingEventsByBtwId.size > MAX_PENDING_BTWS) {
-    const oldest = pendingEventsByBtwId.keys().next().value;
-    if (oldest === undefined) break;
-    pendingEventsByBtwId.delete(oldest);
+function rememberClosed(btwId: string): void {
+  closedIds.delete(btwId);
+  closedIds.add(btwId);
+  if (closedIds.size > MAX_CLOSED_BTWS) {
+    const oldest = closedIds.values().next().value;
+    if (oldest !== undefined) closedIds.delete(oldest);
   }
 }
 
@@ -198,18 +155,7 @@ async function cancelQuietly(btwId: string, turn?: number): Promise<void> {
   try {
     await getClient().cancelBtwQuestion(btwId, turn);
   } catch {
-    // Already done, or no connection: the daemon ends idle side chats by itself.
-  }
-}
-
-/** Best-effort end for a side chat that is gone here: its answer stops and its fork is removed. */
-async function closeQuietly(btwId: string, answering: boolean): Promise<void> {
-  retire(btwId);
-  if (answering) await cancelQuietly(btwId);
-  try {
-    await getClient().closeBtw(btwId);
-  } catch {
-    // Same as above.
+    // Already done, or no connection.
   }
 }
 
@@ -217,332 +163,349 @@ function readableError(error: unknown): string {
   return rejectionMessage(toDaemonClientError(error));
 }
 
-function idleEntry(seatId: SeatId): BtwEntry {
-  nextRequestSeq += 1;
+function newEntry(seatId: SeatId, btwId = randomId("btw")): BtwEntry {
+  const createdAt = new Date().toISOString();
   return {
-    btwId: null,
+    btwId,
     seatId,
+    title: "",
+    createdAt,
     phase: "idle",
     entries: [],
     asked: {},
-    readyMade: false,
-    startedAt: new Date().toISOString(),
+    startedAt: createdAt,
     forkedFromSession: null,
-    open: true,
-    requestSeq: nextRequestSeq,
-    chatSeq: nextRequestSeq,
+    requestSeq: 0,
     turn: 0,
+    saved: false,
+    loaded: true,
+    loadError: null,
     interrupted: false,
   };
 }
 
+/** A side chat of the list, or its newer line there. */
+function withSummary(entry: BtwEntry, { title, createdAt, phase, turn, forkedFromSession, updatedAt }: BtwSummary): BtwEntry {
+  return { ...entry, title: title || entry.title, createdAt, phase, turn, forkedFromSession, startedAt: updatedAt, saved: true };
+}
+
 /** The side chat with one more question on its way. */
-function withQuestion(entry: BtwEntry, question: string, attachments: readonly PromptAttachment[], extras: PromptExtras): BtwEntry {
+function withQuestion(entry: BtwEntry, question: string, attachments: readonly PromptAttachment[], extras: PromptExtras, replaceNewest: boolean): BtwEntry {
   nextRequestSeq += 1;
   const startedAt = new Date().toISOString();
-  const asked = btwQuestionEntry(nextRequestSeq, question, startedAt, attachments);
+  const message = btwQuestionEntry(nextRequestSeq, question, startedAt, attachments);
   return {
     ...entry,
+    title: entry.title || (question || attachments[0]?.name || "").replace(/\s+/g, " ").slice(0, MAX_TITLE_CHARS),
     phase: "starting",
-    entries: [...entry.entries, asked],
-    asked: { ...entry.asked, [asked.id]: extras },
+    entries: [...entry.entries, message],
+    asked: { ...entry.asked, [message.id]: { extras, replaceNewest, taken: false } },
     startedAt,
-    open: true,
     requestSeq: nextRequestSeq,
     turn: entry.turn + 1,
     interrupted: false,
   };
 }
 
-/** A fork that is over: the next question takes a new one, and a note says that it starts from there. */
-function withoutFork(entry: BtwEntry): BtwEntry {
-  const known = entry.btwId !== null;
-  const note = btwNoteEntry(entry.requestSeq, translateCurrent("btw.restarted"), new Date().toISOString());
-  return { ...entry, btwId: null, turn: 0, forkedFromSession: null, entries: known && entry.entries.length > 0 ? [...entry.entries, note] : entry.entries };
-}
-
 function settle(entry: BtwEntry, phase: BtwSettledPhase, error: string | null = null): BtwEntry {
-  return { ...entry, phase, entries: settleBtwEntries(entry.entries, phase, error, entry.requestSeq, new Date().toISOString()) };
+  return { ...entry, phase, entries: settleBtwEntries(entry.entries, phase, error, new Date().toISOString()) };
 }
 
-/** Folds one event into the entry that owns its `btwId` (a settled answer stays as it is). */
+function failureOf({ phase, error }: { phase: BtwPhase; error?: string }): string | null {
+  return phase === "failed" ? error?.trim() || translateCurrent("btw.error.generic") : null;
+}
+
+/** `entry` with other entries. What a question carried moves along when the daemon's copy takes its place. */
+function withEntries(entry: BtwEntry, entries: readonly ChatEntry[]): BtwEntry {
+  const before = newestBtwQuestion(entry.entries);
+  const now = newestBtwQuestion(entries);
+  const carried = before && now && before.id !== now.id && before.text === now.text ? entry.asked[before.id] : undefined;
+  return { ...entry, entries, ...(carried && now ? { asked: { ...entry.asked, [now.id]: { ...carried, taken: true } } } : {}) };
+}
+
+/** Folds one event into its side chat (a settled answer stays as it is). */
 export function reduceBtwEvent(entry: BtwEntry, event: BtwUpdatedEvent): BtwEntry {
-  if (entry.btwId !== event.btwId || entry.phase === "ended") return entry;
-  if (event.phase === "ended") return isTerminal(entry.phase) ? { ...entry, phase: "ended" } : settle(entry, "ended");
-  if (isTerminal(entry.phase) || (event.turn !== undefined && event.turn < entry.turn)) return entry;
-  let entries = deliverBtwQuestion(entry.entries);
-  const readyMade = entry.readyMade || Boolean(event.entries?.length);
-  if (event.entries?.length) entries = mergeBtwEntries(entries, event.entries);
-  else if (!readyMade) {
-    const { btwId, seatId, deltaText, toolActivity } = event;
-    const finalText = event.phase === "completed" ? event.finalText : undefined;
-    entries = appendPlainBtwUpdate(entries, { btwId, seatId, deltaText, toolActivity, finalText }, new Date().toISOString());
-  }
-  const next: BtwEntry = { ...entry, phase: event.phase, entries, readyMade, forkedFromSession: event.forkedFromSession };
-  if (!isTerminal(event.phase)) return next;
-  return settle({ ...next, interrupted: false }, event.phase, failureOf(event));
+  if (entry.btwId !== event.btwId || event.phase === "ended") return entry;
+  const { phase, turn = entry.turn } = event;
+  // A higher number is a question from another device.
+  if (turn < entry.turn || (turn === entry.turn && isSettled(entry.phase))) return entry;
+  const merged = withEntries(entry, deliverBtwQuestion(mergeBtwEntries(entry.entries, event.entries ?? [], event.removedEntryIds)));
+  const next: BtwEntry = {
+    ...merged,
+    phase,
+    turn,
+    saved: true,
+    forkedFromSession: event.forkedFromSession,
+    ...(turn > entry.turn ? { startedAt: newestBtwQuestion(merged.entries)?.createdAt ?? new Date().toISOString() } : {}),
+  };
+  return isSettled(phase) ? { ...settle(next, phase, failureOf(event)), interrupted: false } : next;
 }
 
-function failureOf(event: BtwUpdatedEvent): string | null {
-  return event.phase === "failed" ? event.error?.trim() || translateCurrent("btw.error.generic") : null;
+/** Brings a side chat up to date with everything the daemon has. An end that has already shown here stays. */
+function withChat(entry: BtwEntry, chat: BtwChat): BtwEntry {
+  const next: BtwEntry = {
+    ...withEntries(entry, restoreBtwEntries(entry.entries, chat.entries)),
+    title: chat.title || entry.title,
+    createdAt: chat.createdAt,
+    saved: true,
+    loaded: true,
+    loadError: null,
+    interrupted: false,
+  };
+  // The question on its way is newer than this reply.
+  if (chat.turn < entry.turn) return next;
+  const current = { ...next, turn: chat.turn, forkedFromSession: chat.forkedFromSession, startedAt: newestBtwQuestion(next.entries)?.createdAt ?? entry.startedAt };
+  if (isSettled(chat.phase)) return settle(current, chat.phase, failureOf(chat));
+  if (isSettled(entry.phase) && chat.turn === entry.turn) return settle(current, entry.phase);
+  return { ...current, phase: chat.phase };
 }
 
-/** Fills in what was missed of the newest question. An end that has already shown here stays. */
-function catchUp(entry: BtwEntry, now: BtwUpdatedEvent): BtwEntry {
-  if (now.turn !== undefined && now.turn < entry.turn) return { ...entry, interrupted: false };
-  const entries = restoreBtwEntries(deliverBtwQuestion(entry.entries), now.entries ?? []);
-  const next: BtwEntry = { ...entry, entries, readyMade: true, forkedFromSession: now.forkedFromSession, interrupted: false };
-  if (isTerminal(entry.phase)) return settle(next, entry.phase);
-  return isTerminal(now.phase) ? settle(next, now.phase, failureOf(now)) : { ...next, phase: now.phase };
-}
-
-type BtwQuestionRequest = Omit<BtwStartRequest, "expectedDaemonEpoch" | "btwId">;
+type BtwQuestionRequest = Pick<BtwStartRequest, "prompt"> & PromptExtras;
 
 export const useBtwStore = create<BtwStore>()((set, get) => {
-  const patchSeat = (seatId: SeatId, update: (entry: BtwEntry) => BtwEntry): void => {
-    set((state) => {
-      const entry = state.bySeat[seatId];
-      if (!entry) return state;
-      const next = update(entry);
-      return next === entry ? state : { bySeat: { ...state.bySeat, [seatId]: next } };
-    });
+  const put = (entry: BtwEntry): void => set((state) => ({ byId: { ...state.byId, [entry.btwId]: entry } }));
+
+  const patch = (btwId: string, update: (entry: BtwEntry) => BtwEntry): void => {
+    const entry = get().byId[btwId];
+    if (!entry) return;
+    const next = update(entry);
+    if (next !== entry) put(next);
   };
 
-  const put = (entry: BtwEntry): void => set((state) => ({ bySeat: { ...state.bySeat, [entry.seatId]: entry } }));
+  /** The side chat is gone everywhere: here, its unsent text, and drafts that mention it. */
+  const forget = (btwId: string): void => {
+    rememberClosed(btwId);
+    clearDraft(btwDraftKey(btwId));
+    dropDraftBtwMention(btwId);
+    remove(btwId);
+  };
+
+  const remove = (btwId: string): void =>
+    set((state) => {
+      if (!state.byId[btwId]) return state;
+      const { [btwId]: _removed, ...byId } = state.byId;
+      return { byId, closing: state.closing === btwId ? null : state.closing };
+    });
+
+  const callsFor = (btwId: string): StartCall[] => [...startCalls.values()].filter((call) => call.btwId === btwId);
 
   /** Sends the newest question of `entry` (already shown) once the calls before it are through. */
   const send = async (entry: BtwEntry, request: BtwQuestionRequest, stopFirst = false): Promise<void> => {
-    const { seatId, requestSeq, chatSeq } = entry;
-    const earlier = [...startCalls].flatMap(([seq, call]) => (call.chatSeq === chatSeq && seq < requestSeq ? [call.settled] : []));
-    const call: StartCall = { chatSeq, stopped: false, settled: Promise.resolve() };
+    const { btwId, requestSeq } = entry;
+    const earlier = callsFor(btwId).map((call) => call.settled);
+    const call: StartCall = { btwId, stopped: false, settled: Promise.resolve() };
     startCalls.set(requestSeq, call);
     const run = async (): Promise<void> => {
-      let current: BtwEntry | undefined = entry;
-      if (earlier.length > 0) {
-        await Promise.allSettled(earlier);
-        current = get().bySeat[seatId];
-      }
-      if (stopFirst && entry.btwId !== null) await cancelQuietly(entry.btwId);
-      if (!call.stopped && current?.requestSeq === requestSeq) await callStart(current, request, call);
+      await Promise.allSettled(earlier);
+      if (stopFirst) await cancelQuietly(btwId);
+      if (!call.stopped && get().byId[btwId]?.requestSeq === requestSeq) await callStart(btwId, request, call);
     };
-    call.settled = run().finally(() => {
-      if (startCalls.get(requestSeq) === call) startCalls.delete(requestSeq);
-    });
+    call.settled = run().finally(() => startCalls.delete(requestSeq));
     await call.settled;
     // The connection dropped while the call was on its way, so its first events may be missing.
-    if (get().bySeat[seatId]?.interrupted) await resume(seatId);
+    if (get().byId[btwId]?.interrupted) await get().loadBtw(btwId);
   };
 
-  /** Ties the reply of the start call to its question. */
-  const callStart = async (entry: BtwEntry, request: BtwQuestionRequest, call: StartCall): Promise<void> => {
-    const { seatId, requestSeq, chatSeq, btwId: known } = entry;
-    let result: BtwStartResult;
+  /** Asks the daemon, then ties its reply to the question. */
+  const callStart = async (btwId: string, request: BtwQuestionRequest, call: StartCall): Promise<void> => {
+    const entry = get().byId[btwId]!;
+    const { requestSeq, seatId } = entry;
+    const questionId = newestBtwQuestion(entry.entries)?.id ?? "";
+    const place = entry.saved ? (entry.asked[questionId]?.replaceNewest ? { replaceNewest: true } : {}) : { create: true };
     try {
-      result = await getClient().startBtwQuestion(seatId, { ...request, ...(known === null ? {} : { btwId: known }) });
+      const result = await getClient().startBtwQuestion(seatId, { ...request, btwId, ...place });
+      patch(btwId, (now) => {
+        const asked = now.asked[questionId];
+        const taken = { ...now, saved: true, ...(asked ? { asked: { ...now.asked, [questionId]: { ...asked, taken: true } } } : {}) };
+        if (now.requestSeq !== requestSeq) return taken;
+        return { ...taken, turn: Math.max(result.turn ?? 0, now.turn), forkedFromSession: result.forkedFromSession, entries: deliverBtwQuestion(now.entries) };
+      });
+      if (call.stopped) await cancelQuietly(btwId, result.turn);
     } catch (error: unknown) {
-      const current = get().bySeat[seatId];
-      if (current?.requestSeq !== requestSeq || isTerminal(current.phase)) return;
-      if (known !== null && toDaemonClientError(error).code === "NOT_FOUND") {
-        // The side chat ended unseen (idle for too long, a restart): the same question takes a new fork.
-        const question = current.entries.at(-1);
-        if (question) {
-          const forked = withoutFork({ ...current, entries: current.entries.slice(0, -1) });
-          const next: BtwEntry = { ...forked, turn: 1, entries: [...forked.entries, question] };
-          put(next);
-          await send(next, request);
-          return;
-        }
-      }
-      // The daemon counts only the questions it took.
-      patchSeat(seatId, (now) => ({ ...settle(now, "failed", readableError(error)), turn: now.turn - 1 }));
-      return;
-    }
-
-    const { btwId } = result;
-    const early = pendingEventsByBtwId.get(btwId) ?? [];
-    pendingEventsByBtwId.delete(btwId);
-    if (call.stopped) await cancelQuietly(btwId, result.turn);
-    const current = get().bySeat[seatId];
-    if (call.stopped && current?.chatSeq === chatSeq && current.btwId === null) {
-      // The next question already waits for this fork.
-      patchSeat(seatId, (now) => ({ ...now, btwId, forkedFromSession: result.forkedFromSession }));
-      return;
-    }
-    if (current?.chatSeq !== chatSeq || current.requestSeq !== requestSeq) {
-      // Dismissed or replaced while the call was in flight: end the fork, keep its events out.
-      if (current?.btwId !== btwId) void closeQuietly(btwId, true);
-      return;
-    }
-    if (isTerminal(current.phase)) {
-      // Interrupted while the call was on its way; later events find a settled answer.
-      if (!call.stopped) void cancelQuietly(btwId, result.turn);
-      patchSeat(seatId, (now) => ({ ...now, btwId, forkedFromSession: result.forkedFromSession }));
-      return;
-    }
-    dropPendingForSeat(seatId);
-    if (known !== null && known !== btwId) retire(known);
-    patchSeat(seatId, (now) => {
-      let next: BtwEntry = { ...now, btwId, turn: result.turn ?? now.turn, entries: deliverBtwQuestion(now.entries), forkedFromSession: result.forkedFromSession };
-      for (const event of early) next = reduceBtwEvent(next, event);
-      return next;
-    });
-  };
-
-  const resume = async (seatId: SeatId): Promise<void> => {
-    const entry = get().bySeat[seatId];
-    if (!entry || entry.btwId === null || !isBtwActive(entry) || startCalls.has(entry.requestSeq)) return;
-    const { btwId, requestSeq } = entry;
-    const patchSame = (update: (current: BtwEntry) => BtwEntry): void => patchSeat(seatId, (current) => (current.requestSeq === requestSeq && current.btwId === btwId ? update(current) : current));
-    try {
-      const now = await getClient().readBtw(btwId);
-      patchSame((current) => catchUp(current, now));
-    } catch (error: unknown) {
-      const ended = toDaemonClientError(error).code === "NOT_FOUND";
-      patchSame((current) => {
-        if (!isBtwActive(current)) return current;
-        if (ended) return { ...settle(current, "failed", translateCurrent("btw.error.lost")), phase: "ended", interrupted: false };
-        // Without a drop the events still arrive and the answer goes on by itself.
-        return current.interrupted ? settle(current, "failed", translateCurrent("btw.error.disconnected")) : current;
+      const closed = toDaemonClientError(error).code === "NOT_FOUND";
+      patch(btwId, (now) => {
+        if (now.requestSeq !== requestSeq || isSettled(now.phase)) return now;
+        const mine = newestBtwQuestion(now.entries)?.id === questionId;
+        const entries = refuseBtwQuestion(now.entries, questionId, closed ? translateCurrent("btw.error.closed") : readableError(error), new Date().toISOString());
+        // Another device closed it. Asking again makes a new one in its place.
+        if (closed) return { ...now, entries, phase: "failed", saved: false, turn: 0 };
+        // The daemon counts only the questions it took, and may be answering one from another device.
+        return mine ? { ...now, entries, phase: "failed", turn: now.turn - 1 } : { ...now, entries };
       });
     }
   };
 
-  /** Ends whatever side chat the seat has, here and in the daemon. */
-  const end = (seatId: SeatId): void => {
-    const entry = get().bySeat[seatId];
-    dropPendingForSeat(seatId);
-    if (entry?.btwId && entry.phase !== "ended") void closeQuietly(entry.btwId, isBtwActive(entry) || entry.interrupted);
+  const ask = async (btwId: string, rawQuestion: string, { extras = {}, attachments = [] }: BtwAskOptions, replaceNewest = false): Promise<void> => {
+    const question = rawQuestion.trim();
+    const current = get().byId[btwId];
+    if (!current || isBtwActive(current) || (question === "" && attachments.length === 0)) return;
+    const entry = withQuestion(current, question, attachments, extras, replaceNewest);
+    put(entry);
+    // The answer that was cut off may still be running: stop it before asking on.
+    await send(entry, { ...extras, prompt: question }, current.interrupted);
   };
 
   return {
-    bySeat: {},
+    byId: {},
+    listed: false,
     closing: null,
 
-    openBtw: (seatId) => {
-      // An open side chat (running, answered, or empty) already has its own message box.
-      if (get().bySeat[seatId]) patchSeat(seatId, (entry) => (entry.open ? entry : { ...entry, open: true }));
-      else put(idleEntry(seatId));
-    },
-
-    hideBtw: (seatId) => patchSeat(seatId, (entry) => (entry.open ? { ...entry, open: false } : entry)),
-
-    startBtw: async (seatId, rawQuestion, { extras = {}, attachments = [] } = {}) => {
-      const question = rawQuestion.trim();
-      if (question === "" && attachments.length === 0) {
-        get().openBtw(seatId);
-        return;
-      }
-      end(seatId);
-      const entry = withQuestion(idleEntry(seatId), question, attachments, extras);
+    emptyBtw: (seatId) => {
+      const idle = Object.values(get().byId).find((entry) => entry.seatId === seatId && entry.phase === "idle");
+      if (idle) return idle.btwId;
+      const entry = newEntry(seatId);
       put(entry);
-      await send(entry, { ...extras, prompt: question });
+      return entry.btwId;
     },
 
-    askFollowUp: async (seatId, rawQuestion, options = {}) => {
-      const { extras = {}, attachments = [] } = options;
-      const question = rawQuestion.trim();
-      const current = get().bySeat[seatId];
-      if (!current) return get().startBtw(seatId, question, options);
-      if ((question === "" && attachments.length === 0) || isBtwActive(current)) return;
-      const entry = withQuestion(current.phase === "ended" ? withoutFork(current) : current, question, attachments, extras);
+    startBtw: (seatId, question, options = {}) => {
+      const entry = newEntry(seatId);
       put(entry);
-      // The answer that was cut off may still be running: stop it before asking on.
-      await send(entry, { ...extras, prompt: question }, current.interrupted);
+      void ask(entry.btwId, question, options);
+      return entry.btwId;
     },
 
-    retryBtw: async (seatId, message) => {
-      const current = get().bySeat[seatId];
+    askBtw: (btwId, question, options = {}) => ask(btwId, question, options),
+
+    retryBtw: async (btwId, message) => {
+      const current = get().byId[btwId];
       if (!current || isBtwActive(current)) return;
+      const asked = current.asked[message.id];
       const entries = withoutNewestQuestion(current.entries, message.id);
       if (entries) put({ ...current, entries });
       const attachments = (message.attachments ?? []).filter((file) => file.available !== false);
-      const { attachmentIds: _sent, ...extras } = current.asked[message.id] ?? {};
-      await get().askFollowUp(seatId, message.text, {
-        attachments,
-        extras: { ...extras, ...(attachments.length > 0 ? { attachmentIds: attachments.map((file) => file.attachmentId) } : {}) },
-      });
+      const { attachmentIds: _sent, ...extras } = asked?.extras ?? {};
+      // One the daemon never took leaves nothing to replace, except what it was meant to replace itself.
+      const replaceNewest = entries !== null && (asked === undefined || asked.taken || asked.replaceNewest);
+      await ask(btwId, message.text, { attachments, extras: { ...extras, ...(attachments.length > 0 ? { attachmentIds: attachments.map((file) => file.attachmentId) } : {}) } }, replaceNewest);
     },
 
-    restartBtw: (seatId) => {
-      end(seatId);
-      put(idleEntry(seatId));
-    },
-
-    cancelBtw: async (seatId) => {
-      const entry = get().bySeat[seatId];
+    cancelBtw: async (btwId) => {
+      const entry = get().byId[btwId];
       if (!entry || !isBtwActive(entry)) return;
-      const { btwId, requestSeq, turn } = entry;
-      const stillCurrent = (current: BtwEntry): boolean => current.requestSeq === requestSeq && !isTerminal(current.phase);
+      const { requestSeq, turn } = entry;
+      const stopHere = (stop: (entry: BtwEntry) => BtwEntry): void => patch(btwId, (current) => (current.requestSeq === requestSeq && current.turn === turn && isBtwActive(current) ? stop(current) : current));
       const call = startCalls.get(requestSeq);
-      if (btwId === null || call !== undefined) {
+      if (call) {
         // The daemon may not have the question yet: `callStart` stops it as soon as the call resolves.
-        if (call) call.stopped = true;
-        patchSeat(seatId, (current) => (stillCurrent(current) ? settle(current, "cancelled") : current));
+        call.stopped = true;
+        stopHere((current) => settle(current, "cancelled"));
         return;
       }
       try {
         await getClient().cancelBtwQuestion(btwId, turn);
         // Settle even when `{ cancelled: false }` (already finished on daemon after a missed terminal event).
-        patchSeat(seatId, (current) => (stillCurrent(current) ? settle(current, "cancelled") : current));
+        stopHere((current) => settle(current, "cancelled"));
       } catch (error: unknown) {
-        patchSeat(seatId, (current) => (stillCurrent(current) ? settle(current, "failed", readableError(error)) : current));
+        stopHere((current) => settle(current, "failed", readableError(error)));
       }
     },
 
-    dismissBtw: (seatId) => {
-      end(seatId);
-      writeDraft(btwDraftKey(seatId), EMPTY_DRAFT);
-      if (!get().bySeat[seatId]) return;
-      set((state) => {
-        const { [seatId]: _removed, ...rest } = state.bySeat;
-        return { bySeat: rest };
-      });
-    },
-
-    confirmClose: (seatIds, close) => {
-      if (seatIds.some((seatId) => get().bySeat[seatId]?.entries.length)) set({ closing: { seatIds, close } });
-      else close();
+    confirmClose: (btwId) => {
+      if (get().byId[btwId]?.phase === "idle") void get().closeBtw(btwId);
+      else set({ closing: btwId });
     },
 
     answerClose: (agreed) => {
       const { closing } = get();
       set({ closing: null });
-      if (agreed) closing?.close();
+      if (agreed && closing !== null) void get().closeBtw(closing);
+    },
+
+    closeBtw: async (btwId) => {
+      const entry = get().byId[btwId];
+      if (!entry) return;
+      const since = scope;
+      const calls = callsFor(btwId);
+      rememberClosed(btwId);
+      remove(btwId);
+      for (const call of calls) call.stopped = true;
+      await Promise.allSettled(calls.map((call) => call.settled));
+      try {
+        if (entry.saved || calls.length > 0) await getClient().closeBtw(btwId);
+      } catch (error: unknown) {
+        if (toDaemonClientError(error).code !== "NOT_FOUND") {
+          if (since !== scope) return;
+          closedIds.delete(btwId);
+          put(entry);
+          void get().loadBtw(btwId);
+          reportError(error);
+          return;
+        }
+      }
+      forget(btwId);
+    },
+
+    loadBtw: (btwId) => {
+      const running = loads.get(btwId);
+      if (running) return running;
+      const since = scope;
+      const read = async (): Promise<void> => {
+        try {
+          const chat = await getClient().readBtw(btwId);
+          if (since === scope && !closedIds.has(btwId)) put(withChat(get().byId[btwId] ?? newEntry(chat.seatId, btwId), chat));
+        } catch (error: unknown) {
+          if (since !== scope) return;
+          if (toDaemonClientError(error).code === "NOT_FOUND") {
+            if (get().byId[btwId]?.saved && callsFor(btwId).length === 0) forget(btwId);
+            return;
+          }
+          patch(btwId, (current) => {
+            if (!current.loaded) return { ...current, loadError: readableError(error) };
+            // Without a drop the events still arrive and the answer goes on by itself.
+            return current.interrupted && isBtwActive(current) ? settle(current, "failed", translateCurrent("btw.error.disconnected")) : current;
+          });
+        }
+      };
+      const load = read().finally(() => {
+        if (loads.get(btwId) === load) loads.delete(btwId);
+      });
+      loads.set(btwId, load);
+      return load;
     },
 
     applyBtwEvent: (event) => {
-      if (retiredBtwIds.has(event.btwId)) return;
-      const entry = get().bySeat[event.seatId];
-      if (!entry) return;
-      if (entry.btwId === event.btwId) {
-        patchSeat(event.seatId, (current) => reduceBtwEvent(current, event));
-        return;
-      }
-      // Only a seat whose question is still on its way may hold events back for the id to come.
-      if (entry.phase === "starting") bufferEarlyEvent(event);
+      if (closedIds.has(event.btwId)) return;
+      if (event.phase === "ended") forget(event.btwId);
+      else if (get().byId[event.btwId]) patch(event.btwId, (entry) => reduceBtwEvent(entry, event));
+      else void get().loadBtw(event.btwId);
     },
 
     interruptActive: () => {
-      for (const entry of Object.values(get().bySeat)) {
-        if (isBtwActive(entry)) patchSeat(entry.seatId, (current) => ({ ...current, interrupted: true }));
+      for (const entry of Object.values(get().byId)) {
+        if (isBtwActive(entry)) put({ ...entry, interrupted: true });
       }
     },
 
-    resumeActive: async () => {
-      await Promise.all(Object.keys(get().bySeat).map(resume));
+    syncBtws: async () => {
+      const since = scope;
+      const kept = Object.values(get().byId).filter((entry) => entry.saved && callsFor(entry.btwId).length === 0);
+      let list: readonly BtwSummary[];
+      try {
+        list = await getClient().listBtws();
+      } catch (error: unknown) {
+        console.warn("Side chats could not be listed", error);
+        for (const entry of Object.values(get().byId)) if (entry.interrupted) void get().loadBtw(entry.btwId);
+        return;
+      }
+      if (since !== scope) return;
+      const open = new Set(list.map((summary) => summary.btwId));
+      for (const { btwId } of kept) if (!open.has(btwId)) forget(btwId);
+      for (const summary of list) {
+        const { btwId, seatId } = summary;
+        if (closedIds.has(btwId)) continue;
+        const entry = get().byId[btwId];
+        if (entry?.loaded) void get().loadBtw(btwId);
+        else put(withSummary(entry ?? { ...newEntry(seatId, btwId), loaded: false }, summary));
+      }
+      set({ listed: true });
     },
 
     resetAll: () => {
-      pendingEventsByBtwId.clear();
-      retiredBtwIds.clear();
-      if (Object.keys(get().bySeat).length > 0 || get().closing) set({ bySeat: {}, closing: null });
+      scope += 1;
+      closedIds.clear();
+      loads.clear();
+      set({ byId: {}, listed: false, closing: null });
     },
   };
 });
-
-/** What Send does with a `/btw` draft in the main chat: always a new side chat, or an empty one for a bare `/btw`. */
-export function askBtw(seatId: SeatId, question: string): void {
-  const btw = useBtwStore.getState();
-  if (question.trim() === "") btw.openBtw(seatId);
-  else void btw.startBtw(seatId, question);
-}

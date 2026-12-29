@@ -1118,6 +1118,7 @@ async fn offline_layout_import_preserves_daemon_epoch_pending_approvals_and_infl
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )

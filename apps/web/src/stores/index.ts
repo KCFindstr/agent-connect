@@ -120,7 +120,7 @@ export type {
   ParsedChatThreadKey,
 } from "./chatUnreadStore";
 
-export { askBtw, btwDraftKey, isBtwActive, reduceBtwEvent, useBtwStore } from "./btwStore";
+export { isBtwActive, reduceBtwEvent, seatBtws, useBtwStore } from "./btwStore";
 export type { BtwActions, BtwAskOptions, BtwEntry, BtwEntryPhase, BtwState, BtwStore, BtwUpdatedEvent } from "./btwStore";
 export { isPredictionEnabled, usePromptPredictionStore, withPredictionChoice } from "./promptPredictionStore";
 export type { PromptPrediction, PromptPredictionState } from "./promptPredictionStore";
@@ -129,7 +129,7 @@ export type { SettingSpecsState } from "./settingSpecsStore";
 export { DEVICE_PREF_SPECS, getDevicePref, isDevicePrefKey, onDevicePrefChange, parseDevicePrefs, resetDevicePref, setDevicePref, useDevicePref, useDevicePrefs } from "./devicePrefs";
 export type { DevicePrefKey, DevicePrefValues } from "./devicePrefs";
 export { clampSettingNumber, normalizeSettingValue, sameSettingValue, stepSettingNumber } from "./settingValues";
-export { installBtwTabSync, openBtwWorkbenchTab } from "./btwTabSync";
+export { installBtwTabSync, openBtw } from "./btwTabSync";
 
 export * from "./selectors";
 export * from "./hooks";

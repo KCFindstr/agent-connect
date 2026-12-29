@@ -346,7 +346,7 @@ export function createConnectionActions(
     client: DaemonClient,
     isCurrent: () => boolean,
   ): Promise<void> => {
-    void useBtwStore.getState().resumeActive();
+    if (get().capabilities.btwQuestion) void useBtwStore.getState().syncBtws();
     const syncGen = (allChatSyncGen += 1);
     const notify = canNotifyForChat();
     const threadGenSnapshot = new Map(rewindRefreshGenByThread);

@@ -8,12 +8,12 @@ import { create } from "zustand";
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
 import {
-  btwTabSeatIds,
   buildTab,
   closeAllTabs,
   closeOtherTabs,
   closeTab,
   closeTabsToRight,
+  closeTabsWhere,
   createInitialWorkbenchState,
   duplicateTab,
   focusTab,
@@ -28,14 +28,12 @@ import {
   splitTabRight,
   switchTabKind,
   toggleSoloGroup,
-  withoutEphemeralTabs,
   type OpenWorkbenchTabInput,
   type OpenWorkbenchTabOptions,
 } from "../features/workbench/workbenchReducer";
 import { isWorkbenchVisible } from "../features/workbench/workbenchChrome";
 import { activeWorkbenchTab, closeSeatTabs } from "../features/workbench/workbenchSelectors";
 import {
-  isEphemeralWorkbenchTabKind,
   isWorkbenchMode,
   isWorkbenchTabKind,
   parseDiffSource,
@@ -287,6 +285,7 @@ export interface UiActions {
   closeOtherWorkbenchTabs: (groupId: string, tabId: string) => void;
   closeWorkbenchTabsToRight: (groupId: string, tabId: string) => void;
   closeAllWorkbenchTabs: (groupId?: string) => void;
+  closeWorkbenchTabsWhere: (gone: (tab: WorkbenchTab) => boolean) => void;
   setWorkbenchHosted: (hosted: boolean) => void;
   setPocketHosted: (hosted: boolean) => void;
   closePocketViewer: () => void;
@@ -434,10 +433,10 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
   const id = boundedOptStr(record.id, 160);
   const kind = record.kind;
   const title = typeof record.title === "string" && record.title.length <= 200 ? record.title : "";
-  // Session-only tabs (`/btw`) are never restored, even from storage written by another build.
-  if (!id || !isWorkbenchTabKind(kind) || isEphemeralWorkbenchTabKind(kind)) return null;
+  if (!id || !isWorkbenchTabKind(kind)) return null;
   const seatId = boundedOptStr(record.seatId, 160);
   const childId = boundedOptStr(record.childId, 160);
+  const btwId = boundedOptStr(record.btwId, 160);
   const projectId = boundedOptStr(record.projectId, 160);
   const artifactId = boundedOptStr(record.artifactId, 160);
   const attachmentId = boundedOptStr(record.attachmentId, 160);
@@ -456,6 +455,7 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
     return null;
   }
   if ((kind === "project_talk" || kind === "whiteboard" || kind === "project_changes") && !projectId) return null;
+  if (kind === "btw" && (!btwId || !seatId)) return null;
   if (kind === "artifact" && !artifactId) return null;
   if (kind === "attachment" && !attachmentId) return null;
   if (kind === "file" && !relPath) return null;
@@ -470,6 +470,7 @@ function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
     ...(duplicateOf ? { duplicateOf } : {}),
     ...(seatId ? { seatId } : {}),
     ...(childId ? { childId } : {}),
+    ...(btwId ? { btwId } : {}),
     ...(projectId ? { projectId } : {}),
     ...(artifactId ? { artifactId } : {}),
     ...(attachmentId ? { attachmentId } : {}),
@@ -565,10 +566,9 @@ export function loadPersistedWorkbench(dockedWidthPx: number): WorkbenchState {
   }
 }
 
-function savePersistedWorkbench(live: WorkbenchState): void {
+function savePersistedWorkbench(workbench: WorkbenchState): void {
   try {
     if (typeof window === "undefined") return;
-    const workbench = withoutEphemeralTabs(live);
     const payload = {
       mode: workbench.mode,
       groups: workbench.groups.map((group) => ({
@@ -583,6 +583,7 @@ function savePersistedWorkbench(live: WorkbenchState): void {
           ...(tab.duplicateOf ? { duplicateOf: tab.duplicateOf } : {}),
           ...(tab.seatId ? { seatId: tab.seatId } : {}),
           ...(tab.childId ? { childId: tab.childId } : {}),
+          ...(tab.btwId ? { btwId: tab.btwId } : {}),
           ...(tab.projectId ? { projectId: tab.projectId } : {}),
           ...(tab.artifactId ? { artifactId: tab.artifactId } : {}),
           ...(tab.attachmentId ? { attachmentId: tab.attachmentId } : {}),
@@ -723,14 +724,6 @@ applyLightingMood(persisted.lightingMood);
 applyMotionPreference(motionPreferenceOf(persisted.reduceMotionOverride));
 applyGraphicsQuality(persisted.graphicsQuality);
 
-type BtwCloseGuard = (seatIds: readonly SeatId[], close: () => void) => void;
-let guardBtwClose: BtwCloseGuard = (_seatIds, close) => close();
-
-/** Asked before the user closes the last `/btw` tab of these seats. */
-export function setBtwCloseGuard(guard: BtwCloseGuard): void {
-  guardBtwClose = guard;
-}
-
 export const useUiStore = create<UiStore>()((set, get) => {
   const setPersisted = (patch: Partial<PersistedUi>): void => {
     set(patch);
@@ -738,10 +731,11 @@ export const useUiStore = create<UiStore>()((set, get) => {
   };
   /** The phone has no tabs: a conversation shows in its Chat tab, a file or an agent's section in a sheet. */
   const openOnPhone = (tab: OpenWorkbenchTabInput): void => {
-    const { seatId, childId, projectId } = tab;
-    if (tab.kind === "seat_chat" || tab.kind === "project_talk") {
+    const { seatId, childId, btwId, projectId } = tab;
+    if (tab.kind === "seat_chat" || tab.kind === "project_talk" || tab.kind === "btw") {
       if (tab.kind === "project_talk" && projectId) usePocketStore.getState().setChatTarget({ kind: "pod", projectId });
       if (tab.kind === "seat_chat" && seatId) usePocketStore.getState().setChatTarget(childId ? { kind: "child", seatId, childId } : { kind: "seat", seatId });
+      if (tab.kind === "btw" && seatId) usePocketStore.getState().setChatTarget({ kind: "seat", seatId }, btwId);
       set({ ...SHELL_ALL_RESET, mobileTab: "chat" });
       return;
     }
@@ -752,19 +746,11 @@ export const useUiStore = create<UiStore>()((set, get) => {
       pocketViewers: [...state.pocketViewers.filter((open) => open.id !== viewer.id && !(section && SECTION_TAB_KINDS.has(open.kind))), viewer],
     }));
   };
-  /** Closes tabs for the user, who is asked first when that ends a side chat. */
-  const closeTabs = (closeIn: (workbench: WorkbenchState) => WorkbenchState): void => {
-    const close = (): void =>
-      set((state) => {
-        const next = closeIn(state.workbench);
-        return next === state.workbench ? {} : { workbench: next };
-      });
-    const { workbench } = get();
-    const kept = btwTabSeatIds(closeIn(workbench));
-    const ending = [...btwTabSeatIds(workbench)].filter((seatId) => !kept.has(seatId));
-    if (ending.length > 0) guardBtwClose(ending, close);
-    else close();
-  };
+  const closeTabs = (closeIn: (workbench: WorkbenchState) => WorkbenchState): void =>
+    set((state) => {
+      const next = closeIn(state.workbench);
+      return next === state.workbench ? {} : { workbench: next };
+    });
   return {
   ...persisted,
   inspectorOpen: false,
@@ -1104,6 +1090,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   closeOtherWorkbenchTabs: (groupId, tabId) => closeTabs((workbench) => closeOtherTabs(workbench, groupId, tabId)),
   closeWorkbenchTabsToRight: (groupId, tabId) => closeTabs((workbench) => closeTabsToRight(workbench, groupId, tabId)),
   closeAllWorkbenchTabs: (groupId) => closeTabs((workbench) => closeAllTabs(workbench, groupId)),
+  closeWorkbenchTabsWhere: (gone) => closeTabs((workbench) => closeTabsWhere(workbench, gone)),
   setWorkbenchHosted: (hosted) => set((state) => (state.workbenchHosted === hosted ? {} : { workbenchHosted: hosted })),
   setPocketHosted: (hosted) => set({ pocketHosted: hosted, pocketViewers: NO_VIEWERS }),
   closePocketViewer: () => set((state) => ({ pocketViewers: state.pocketViewers.slice(0, -1) })),

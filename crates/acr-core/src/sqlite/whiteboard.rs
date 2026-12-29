@@ -2,7 +2,7 @@
 //! Immutable Artifacts (§3.5, §6.3, §6.5, P1-8, P1-9).
 
 use chrono::Utc;
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult, RejectionCode};
@@ -15,6 +15,17 @@ use crate::whiteboard::{
 };
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
+
+/// Quests assigned to a seat (bound once) in its project that are not done and that it has not
+/// seen as they are now: newly assigned, edited or reopened.
+macro_rules! unseen_tasks_sql {
+    () => {
+        "FROM whiteboard_tasks t
+         JOIN seat_instances s ON s.seat_id = t.claimed_by_seat_id AND s.project_id = t.project_id
+         WHERE s.seat_id = ? AND t.assignee_seen_version < t.version
+           AND t.status NOT IN ('done', 'archived')"
+    };
+}
 
 impl SqliteStore {
     /// Posts a message strictly on the `[Guild]` channel allocating monotonic per-project `seq`.
@@ -1045,6 +1056,53 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         rows.into_iter().map(row_to_task).collect()
+    }
+
+    pub(super) async fn count_unseen_tasks(
+        conn: &mut SqliteConnection,
+        seat_id: &str,
+    ) -> CoreResult<i64> {
+        sqlx::query_scalar(concat!("SELECT COUNT(*) ", unseen_tasks_sql!()))
+            .bind(seat_id)
+            .fetch_one(conn)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    /// The oldest `limit` unseen quests. `mark_seen` marks exactly these seen.
+    pub(super) async fn read_unseen_tasks(
+        conn: &mut SqliteConnection,
+        seat_id: &str,
+        limit: i64,
+        mark_seen: bool,
+    ) -> CoreResult<Vec<WhiteboardTask>> {
+        let rows = sqlx::query(concat!(
+            "SELECT t.* ",
+            unseen_tasks_sql!(),
+            " ORDER BY t.updated_at_ms, t.task_id LIMIT ?",
+        ))
+        .bind(seat_id)
+        .bind(limit)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut tasks = rows
+            .into_iter()
+            .map(row_to_task)
+            .collect::<CoreResult<Vec<_>>>()?;
+        if mark_seen {
+            for task in &mut tasks {
+                sqlx::query(
+                    "UPDATE whiteboard_tasks SET assignee_seen_version = version WHERE task_id = ?",
+                )
+                .bind(&task.task_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                task.assignee_seen_version = task.version;
+            }
+        }
+        Ok(tasks)
     }
 
     /// Marks the given `(task_id, seen_version)` pairs as seen by `seat_id` up to

@@ -1,5 +1,5 @@
-/** Unsent text, files, mentions, artifact refs, line comments, and image annotations per conversation. */
-import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
+/** Unsent text, files, mentions, artifact and side chat refs, line comments, and image annotations per conversation. */
+import { MAX_ARTIFACT_MENTIONS, MAX_BTW_MENTIONS } from "@acr/shared-types";
 import type { ArtifactId, DispatchTarget, ProjectId, SeatId } from "@acr/shared-types";
 
 import type { DraftFile } from "./attachmentModel";
@@ -10,6 +10,12 @@ export interface ArtifactDraftRef {
   title: string;
   mimeType?: string;
   sourceRelPath?: string;
+}
+
+/** An open `/btw` side chat whose questions and answers go along with the message. */
+export interface BtwDraftRef {
+  btwId: string;
+  title: string;
 }
 
 export type DraftCommentTargetKind = "artifact" | "file" | "diff";
@@ -63,6 +69,8 @@ export interface Draft {
   mentions: readonly string[];
   /** Pinned artifacts referenced via `#`, `@`, or "Mention in chat" for this draft. */
   artifactMentions: readonly ArtifactDraftRef[];
+  /** Side chats mentioned with `@`, or from the side chat itself. */
+  btwMentions: readonly BtwDraftRef[];
   /** Draft line or substring review comments attached to this conversation. */
   lineComments: readonly DraftLineComment[];
   /** Draft image region box/pin annotations attached to this conversation. */
@@ -73,6 +81,7 @@ interface PersistedDraft {
   text: string;
   mentions: readonly string[];
   artifactMentions: readonly ArtifactDraftRef[];
+  btwMentions: readonly BtwDraftRef[];
   lineComments: readonly DraftLineComment[];
   imageAnnotations: readonly DraftImageAnnotation[];
 }
@@ -84,6 +93,7 @@ const EMPTY: Draft = Object.freeze({
   files: Object.freeze([]),
   mentions: Object.freeze([]),
   artifactMentions: Object.freeze([]),
+  btwMentions: Object.freeze([]),
   lineComments: Object.freeze([]),
   imageAnnotations: Object.freeze([]),
 });
@@ -143,6 +153,11 @@ function parseArtifactDraftRef(value: unknown): ArtifactDraftRef | null {
     ...(isString(value.mimeType) ? { mimeType: value.mimeType } : {}),
     ...(isString(value.sourceRelPath) ? { sourceRelPath: value.sourceRelPath } : {}),
   };
+}
+
+function parseBtwDraftRef(value: unknown): BtwDraftRef | null {
+  if (!isRecord(value) || !isNonEmptyString(value.btwId) || !isString(value.title)) return null;
+  return { btwId: value.btwId, title: value.title };
 }
 
 function parseDraftLineComment(value: unknown): DraftLineComment | null {
@@ -233,6 +248,7 @@ function isEmptyDraft(draft: Draft): boolean {
     draft.text === "" &&
     draft.files.length === 0 &&
     draft.artifactMentions.length === 0 &&
+    draft.btwMentions.length === 0 &&
     draft.lineComments.length === 0 &&
     draft.imageAnnotations.length === 0
   );
@@ -258,6 +274,7 @@ function loadPersistedDraft(key: string): Draft | null {
         }
       }
     }
+    const btwMentions = (Array.isArray(parsed.btwMentions) ? parsed.btwMentions : []).flatMap((item) => parseBtwDraftRef(item) ?? []).slice(0, MAX_BTW_MENTIONS);
     const lineComments: DraftLineComment[] = [];
     if (Array.isArray(parsed.lineComments)) {
       for (const item of parsed.lineComments) {
@@ -277,6 +294,7 @@ function loadPersistedDraft(key: string): Draft | null {
       files: [],
       mentions,
       artifactMentions,
+      btwMentions,
       lineComments,
       imageAnnotations,
     };
@@ -294,12 +312,14 @@ function persistDraft(key: string, draft: Draft): void {
       text: draft.text,
       mentions: draft.mentions,
       artifactMentions: draft.artifactMentions,
+      btwMentions: draft.btwMentions,
       lineComments: draft.lineComments,
       imageAnnotations: draft.imageAnnotations,
     };
     const hasSerializable =
       payload.text !== "" ||
       payload.artifactMentions.length > 0 ||
+      payload.btwMentions.length > 0 ||
       payload.lineComments.length > 0 ||
       payload.imageAnnotations.length > 0;
     if (!hasSerializable) storage.removeItem(storageKey(key));
@@ -325,9 +345,14 @@ function emitDraftsChanged(): void {
 
 export type ComposerSurface = "panel" | "quick" | "btw";
 
-/** `surface` keeps the quick prompt and the side chat apart from the panel of the same agent. */
-export function draftKey(surface: ComposerSurface, target: DispatchTarget): string {
+/** `surface` keeps the quick prompt apart from the panel of the same agent. */
+export function draftKey(surface: Exclude<ComposerSurface, "btw">, target: DispatchTarget): string {
   return `${surface}:${JSON.stringify(target)}`;
+}
+
+/** A side chat's own message box, the same in its tab and on the phone. */
+export function btwDraftKey(btwId: string): string {
+  return `btw:${btwId}`;
 }
 
 export function readDraft(key: string): Draft {
@@ -372,6 +397,26 @@ export function removeDraftArtifactMention(key: string, artifactId: ArtifactId):
   if (next.length !== current.length) writeDraft(key, { artifactMentions: next });
 }
 
+/** Returns false when the draft mentions as many side chats as it may. */
+export function addDraftBtwMention(key: string, ref: BtwDraftRef): boolean {
+  const current = readDraft(key).btwMentions;
+  const known = current.some((item) => item.btwId === ref.btwId);
+  if (!known && current.length >= MAX_BTW_MENTIONS) return false;
+  writeDraft(key, { btwMentions: known ? current.map((item) => (item.btwId === ref.btwId ? ref : item)) : [...current, ref] });
+  return true;
+}
+
+export function removeDraftBtwMention(key: string, btwId: string): void {
+  const current = readDraft(key).btwMentions;
+  const next = current.filter((item) => item.btwId !== btwId);
+  if (next.length !== current.length) writeDraft(key, { btwMentions: next });
+}
+
+/** A closed side chat cannot be sent along any more. */
+export function dropDraftBtwMention(btwId: string): void {
+  for (const key of [...drafts.keys()]) removeDraftBtwMention(key, btwId);
+}
+
 export function addDraftLineComments(key: string, comments: readonly DraftLineComment[]): void {
   if (comments.length === 0) return;
   const byId = new Map<string, DraftLineComment>();
@@ -403,6 +448,7 @@ export function removeDraftImageAnnotation(key: string, annotationId: string): v
 export interface ConsumedDraftContext {
   mentions?: readonly string[];
   artifactIds?: readonly ArtifactId[];
+  btwIds?: readonly string[];
   lineCommentIds?: readonly string[];
   imageAnnotationIds?: readonly string[];
 }
@@ -419,6 +465,7 @@ export function consumeDraftContext(key: string, consumed: ConsumedDraftContext)
   const artifactMentions = removedArtifacts
     ? current.artifactMentions.filter((ref) => !removedArtifacts.has(ref.artifactId))
     : current.artifactMentions;
+  const btwMentions = consumed.btwIds?.length ? current.btwMentions.filter((ref) => !consumed.btwIds?.includes(ref.btwId)) : current.btwMentions;
   const lineComments = removedComments
     ? current.lineComments.filter((comment) => !removedComments.has(comment.id))
     : current.lineComments;
@@ -429,18 +476,24 @@ export function consumeDraftContext(key: string, consumed: ConsumedDraftContext)
   if (
     mentions.length === current.mentions.length &&
     artifactMentions.length === current.artifactMentions.length &&
+    btwMentions.length === current.btwMentions.length &&
     lineComments.length === current.lineComments.length &&
     imageAnnotations.length === current.imageAnnotations.length
   ) {
     return;
   }
-  writeDraft(key, { mentions, artifactMentions, lineComments, imageAnnotations });
+  writeDraft(key, { mentions, artifactMentions, btwMentions, lineComments, imageAnnotations });
+}
+
+export function clearDraft(key: string): void {
+  writeDraft(key, EMPTY);
 }
 
 export function clearDraftContext(key: string): void {
   writeDraft(key, {
     mentions: [],
     artifactMentions: [],
+    btwMentions: [],
     lineComments: [],
     imageAnnotations: [],
   });
@@ -478,6 +531,7 @@ export function hasDraftContent(draft: Draft): boolean {
     draft.files.length > 0 ||
     draft.mentions.length > 0 ||
     draft.artifactMentions.length > 0 ||
+    draft.btwMentions.length > 0 ||
     draft.lineComments.length > 0 ||
     draft.imageAnnotations.length > 0
   );
@@ -496,6 +550,7 @@ export function replaceDraft(key: string, next: Draft): void {
     files: [...next.files],
     mentions: [...next.mentions],
     artifactMentions: [...next.artifactMentions],
+    btwMentions: [...next.btwMentions],
     lineComments: [...next.lineComments],
     imageAnnotations: [...next.imageAnnotations],
   };

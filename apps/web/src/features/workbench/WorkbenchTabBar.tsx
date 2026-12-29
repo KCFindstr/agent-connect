@@ -84,7 +84,7 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
   const unreadThreadKey = tabUnreadThreadKey(tab);
   const unreadCount = useChatUnreadStore((state) => (unreadThreadKey ? (state.unreadByThread[unreadThreadKey] ?? 0) : 0));
   const showUnread = !active && unreadCount > 0;
-  const btwRunning = useBtwStore((state) => tab.kind === "btw" && tab.seatId !== undefined && isBtwActive(state.bySeat[tab.seatId]));
+  const btwRunning = useBtwStore((state) => tab.btwId !== undefined && isBtwActive(state.byId[tab.btwId]));
   const preview = tab.preview === true;
   const markSide = mark?.tabId === tab.id ? mark.side : null;
   const itemRef = useRef<HTMLDivElement>(null);

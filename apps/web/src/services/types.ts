@@ -33,7 +33,8 @@ import type {
   BtwCancelResult,
   BtwPhase,
   BtwStartResult,
-  BtwUpdatedEvent,
+  BtwChat,
+  BtwSummary,
   CoreRejection,
   CustomPersona,
   HarnessKind,
@@ -251,7 +252,7 @@ export interface TransportCapabilities {
   harnessSignIn: boolean;
   /** Setting or resetting a CLI executable override via host path completion (without native file dialog). */
   harnessExecutablePath: boolean;
-  /** Ephemeral read-only `/btw` side questions that run concurrently with any active turn. */
+  /** Read-only `/btw` side chats that run concurrently with any active turn. */
   btwQuestion: boolean;
   /** Reading and clearing the developer log (desktop authority). */
   devLog: boolean;
@@ -563,13 +564,15 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   interruptTurn(payload: InterruptTurnPayload): Promise<InterruptTurnResponse>;
   /** Whether this stopped turn continues by itself when the usage limit resets. */
   setQuotaResume(seatId: SeatId, operationId: string, enabled: boolean): Promise<SetQuotaResumeResponse>;
-  /** Start an ephemeral read-only `/btw` side question without touching chat history or active turns. */
+  /** Start a read-only `/btw` side chat, or ask the next question in one, without touching chat history or active turns. */
   startBtwQuestion(seatId: SeatId, request: Omit<BtwStartRequest, "expectedDaemonEpoch">): Promise<BtwStartResult>;
   /** Cancel an active `/btw` side question, only question `turn` when given. */
   cancelBtwQuestion(btwId: string, turn?: number): Promise<BtwCancelResult>;
-  /** The newest question of an open `/btw` side chat with everything answered so far (`NOT_FOUND` once it has ended). */
-  readBtw(btwId: string): Promise<BtwUpdatedEvent>;
-  /** End a `/btw` side chat and remove its fork. */
+  /** Every open `/btw` side chat, oldest first. */
+  listBtws(): Promise<BtwSummary[]>;
+  /** Everything said in an open `/btw` side chat so far (`NOT_FOUND` once it is closed). */
+  readBtw(btwId: string): Promise<BtwChat>;
+  /** Close a `/btw` side chat for good and remove its fork. */
   closeBtw(btwId: string): Promise<void>;
   /** The CLIs that can suggest the next prompt (rejects on a daemon without the feature). */
   listPromptPredictionCapabilities(): Promise<PromptPredictionCapability[]>;

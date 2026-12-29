@@ -2,26 +2,25 @@
  * A `/btw` side chat as chat entries, so it draws with the chat's own timeline: each question, then the
  * thinking, tool calls and replies in the order they happened, then an error card when it failed.
  *
- * The daemon sends ready-made entries. An older daemon only streams text and tool names; those are laid out as
- * entries here, and the first ready-made entry replaces them.
+ * The daemon keeps and sends every entry, the questions included. A question asked here shows at once under an
+ * id of its own, and the daemon's copy takes its place.
  */
 import type { BtwPhase, ChatTurnStatus, ChatWireEntry, IsoTimestamp, PromptAttachment } from "@acr/shared-types";
 
-import type { ChatEntry, ChatMessageEntry, ChatToolCallEntry } from "../services";
+import type { ChatEntry, ChatMessageEntry } from "../services";
 import { chatEntryForUi, reconcileChatEntry } from "../services/chatHistory";
 
-export type BtwSettledPhase = Exclude<BtwPhase, "starting" | "streaming">;
+export type BtwSettledPhase = Exclude<BtwPhase, "starting" | "streaming" | "ended">;
 
-const PLAIN_ID_PREFIX = "btw-plain-";
-const SETTLED_TURN: Readonly<Record<BtwSettledPhase, ChatTurnStatus>> = { completed: "completed", cancelled: "interrupted", failed: "failed", ended: "interrupted" };
+const ASKED_ID_PREFIX = "btw-asked-";
+const ERROR_ID_PREFIX = "turn-error-btw-";
+const SETTLED_TURN: Readonly<Record<BtwSettledPhase, ChatTurnStatus>> = { completed: "completed", cancelled: "interrupted", failed: "failed" };
 
-type AgentMessage = ChatMessageEntry & { author: "agent" };
 const isQuestion = (entry: ChatEntry): entry is ChatMessageEntry => entry.kind === "message" && entry.author === "human";
-const isReply = (entry: ChatEntry): entry is AgentMessage => entry.kind === "message" && entry.author === "agent";
 
 export function btwQuestionEntry(requestSeq: number, text: string, createdAt: IsoTimestamp, attachments: readonly PromptAttachment[] = []): ChatMessageEntry {
   return {
-    id: `btw-question-${requestSeq}`,
+    id: `${ASKED_ID_PREFIX}${requestSeq}`,
     kind: "message",
     author: "human",
     authorLabel: "",
@@ -33,15 +32,19 @@ export function btwQuestionEntry(requestSeq: number, text: string, createdAt: Is
   };
 }
 
-/** A line between questions: what follows no longer knows what came before. */
-export function btwNoteEntry(requestSeq: number, text: string, createdAt: IsoTimestamp): ChatMessageEntry {
-  return { id: `btw-note-${requestSeq}`, kind: "message", author: "system", authorLabel: "", seatId: null, text, createdAt };
+function errorCard(questionId: string, text: string, createdAt: IsoTimestamp): ChatMessageEntry {
+  return { id: `${ERROR_ID_PREFIX}${questionId}`, kind: "message", author: "system", authorLabel: "", seatId: null, text, createdAt };
 }
 
 /** Where the newest question starts; everything before it is settled. */
 function newestQuestion(entries: readonly ChatEntry[]): number {
   for (let index = entries.length - 1; index > 0; index -= 1) if (isQuestion(entries[index]!)) return index;
   return 0;
+}
+
+export function newestBtwQuestion(entries: readonly ChatEntry[]): ChatMessageEntry | null {
+  const entry = entries[newestQuestion(entries)];
+  return entry && isQuestion(entry) ? entry : null;
 }
 
 /** Without this question and what followed it, or `null` when a newer question came after it. */
@@ -56,81 +59,56 @@ export function deliverBtwQuestion(entries: readonly ChatEntry[]): readonly Chat
   return entries.map((entry) => (isQuestion(entry) && entry.delivery === "sending" ? { ...entry, delivery: "delivered" } : entry));
 }
 
-/** Adds the daemon's entries, or puts their newer versions in place. The question itself is already shown. */
-export function mergeBtwEntries(entries: readonly ChatEntry[], incoming: readonly ChatWireEntry[]): readonly ChatEntry[] {
-  const next = entries.filter((entry) => !entry.id.startsWith(PLAIN_ID_PREFIX));
-  for (const wire of incoming) {
-    if (wire.kind === "user") continue;
-    const entry = chatEntryForUi(wire);
-    const index = next.findIndex((candidate) => candidate.id === entry.id);
-    if (index === -1) next.push(entry);
-    else next[index] = entry;
-  }
-  return next;
+/** The entries that `keeps` lets through; an error card goes with its question. */
+function filterEntries(entries: readonly ChatEntry[], keeps: (entry: ChatEntry) => boolean): ChatEntry[] {
+  const gone = new Set<string>();
+  for (const entry of entries) if (!keeps(entry)) gone.add(entry.id).add(`${ERROR_ID_PREFIX}${entry.id}`);
+  return entries.filter((entry) => !gone.has(entry.id));
 }
 
-/** Brings the newest question up to date after missed updates: `incoming` is everything the daemon has for it. */
+/** The question as it was asked here, which the daemon's copy replaces. One that never got there stays. */
+function askedHere(entries: readonly ChatEntry[], question: ChatMessageEntry): number {
+  return entries.findIndex((entry) => entry.id.startsWith(ASKED_ID_PREFIX) && isQuestion(entry) && entry.delivery !== "failed" && entry.text === question.text);
+}
+
+function place(entries: ChatEntry[], incoming: readonly ChatWireEntry[], update: (known: ChatEntry, entry: ChatEntry) => ChatEntry): ChatEntry[] {
+  for (const wire of incoming) {
+    const entry = chatEntryForUi(wire);
+    const known = entries.findIndex((candidate) => candidate.id === entry.id);
+    if (known !== -1) {
+      entries[known] = update(entries[known]!, entry);
+      continue;
+    }
+    const asked = isQuestion(entry) ? askedHere(entries, entry) : -1;
+    if (asked !== -1) {
+      entries[asked] = entry;
+      continue;
+    }
+    const { seq } = entry;
+    const later = seq === undefined ? -1 : entries.findIndex((candidate) => candidate.seq !== undefined && candidate.seq > seq);
+    if (later === -1) entries.push(entry);
+    else entries.splice(later, 0, entry);
+  }
+  return entries;
+}
+
+/** Adds the daemon's new entries, and puts the changed ones in place. */
+export function mergeBtwEntries(entries: readonly ChatEntry[], incoming: readonly ChatWireEntry[], removedIds: readonly string[] = []): readonly ChatEntry[] {
+  if (incoming.length === 0 && removedIds.length === 0) return entries;
+  const removed = new Set(removedIds);
+  return place(filterEntries(entries, (entry) => !removed.has(entry.id)), incoming, (_known, entry) => entry);
+}
+
+/** Brings the side chat up to date with everything the daemon has. An update that got here first stays. */
 export function restoreBtwEntries(entries: readonly ChatEntry[], incoming: readonly ChatWireEntry[]): readonly ChatEntry[] {
-  const answerAt = newestQuestion(entries) + 1;
-  const answer = entries.slice(answerAt).filter((entry) => !entry.id.startsWith(PLAIN_ID_PREFIX));
-  for (const wire of incoming) {
-    if (wire.kind === "user") continue;
-    const entry = chatEntryForUi(wire);
-    const index = answer.findIndex((candidate) => candidate.id === entry.id);
-    if (index === -1) answer.push(entry);
-    else answer[index] = reconcileChatEntry(answer[index]!, entry);
-  }
-  // The error card of a failed answer has no number and stays last.
-  answer.sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity) || 0);
-  return [...entries.slice(0, answerAt), ...answer];
-}
-
-/** Something newer followed, so the tool that was running is done. */
-function finishRunningTools(entries: readonly ChatEntry[]): ChatEntry[] {
-  return entries.map((entry) => (entry.kind === "tool_call" && entry.status === "running" ? { ...entry, status: "succeeded" } : entry));
-}
-
-export interface PlainBtwUpdate {
-  btwId: string;
-  seatId: string;
-  deltaText?: string;
-  /** Only on completion: the whole answer. */
-  finalText?: string;
-  toolActivity?: string;
-}
-
-/** Lays out one update of an older daemon (text and tool names only) under the newest question. */
-export function appendPlainBtwUpdate(all: readonly ChatEntry[], update: PlainBtwUpdate, at: IsoTimestamp): readonly ChatEntry[] {
-  const before = newestQuestion(all);
-  const entries = all.slice(before);
-  const base = (count: number) => ({ id: `${PLAIN_ID_PREFIX}${update.btwId}-${before + count}`, seatId: update.seatId, turnId: update.btwId, turnStatus: "streaming" as const, createdAt: at });
-  const reply = (count: number, text: string): ChatMessageEntry => ({ ...base(count), kind: "message", author: "agent", authorLabel: "", text });
-  let next = entries;
-
-  const tool = update.toolActivity?.trim();
-  if (tool && !next.some((entry) => entry.kind === "tool_call" && entry.toolName === tool)) {
-    const done = finishRunningTools(next);
-    const call: ChatToolCallEntry = { ...base(done.length), kind: "tool_call", toolName: tool, title: tool, input: "", output: null, status: "running" };
-    next = [...done, call];
-  }
-
-  if (update.deltaText) {
-    const done = finishRunningTools(next);
-    const last = done.at(-1);
-    if (last && isReply(last)) done[done.length - 1] = { ...last, text: last.text + update.deltaText };
-    else done.push(reply(done.length, update.deltaText));
-    next = done;
-  }
-
-  if (update.finalText) {
-    const streamed = next.filter(isReply).map((entry) => entry.text).join("");
-    if (streamed !== update.finalText) next = [...next.filter((entry) => !isReply(entry)), reply(next.length, update.finalText)];
-  }
-  return [...all.slice(0, before), ...next];
+  const ids = new Set(incoming.map((entry) => entry.id));
+  const newest = incoming.reduce((seq, entry) => Math.max(seq, entry.seq), 0);
+  // What the daemon no longer has belonged to a question that was asked again.
+  return place(filterEntries(entries, (entry) => ids.has(entry.id) || entry.seq === undefined || entry.seq > newest), incoming, reconcileChatEntry);
 }
 
 /** Ends the newest question the way the chat ends a turn. */
-export function settleBtwEntries(entries: readonly ChatEntry[], phase: BtwSettledPhase, error: string | null, requestSeq: number, at: IsoTimestamp): readonly ChatEntry[] {
+export function settleBtwEntries(entries: readonly ChatEntry[], phase: BtwSettledPhase, error: string | null, at: IsoTimestamp): readonly ChatEntry[] {
   const turnStatus = SETTLED_TURN[phase];
   const newest = newestQuestion(entries);
   const settled = entries.map((entry, index): ChatEntry => {
@@ -143,8 +121,13 @@ export function settleBtwEntries(entries: readonly ChatEntry[], phase: BtwSettle
     if (entry.kind === "tool_call" && entry.status === "running") return { ...entry, turnStatus, status: phase === "completed" ? "succeeded" : "failed" };
     return { ...entry, turnStatus };
   });
-  if (error !== null) {
-    settled.push({ id: `turn-error-btw-${requestSeq}`, kind: "message", author: "system", authorLabel: "", seatId: null, text: error, createdAt: at });
-  }
-  return settled;
+  const question = settled[newest];
+  if (error === null || question === undefined) return settled;
+  const card = errorCard(question.id, error, at);
+  return settled.some((entry) => entry.id === card.id) ? settled : [...settled, card];
+}
+
+/** The daemon did not take this question, whatever came after it. */
+export function refuseBtwQuestion(entries: readonly ChatEntry[], questionId: string, error: string, at: IsoTimestamp): readonly ChatEntry[] {
+  return entries.flatMap((entry): ChatEntry[] => (entry.id === questionId && isQuestion(entry) ? [{ ...entry, turnStatus: "failed", delivery: "failed" }, errorCard(questionId, error, at)] : [entry]));
 }

@@ -90,6 +90,8 @@ pub enum DaemonEvent {
         turn: Option<u32>,
         #[serde(default)]
         entries: Vec<acr_core::sqlite::chat::ChatEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_entry_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         forked_from_session: bool,

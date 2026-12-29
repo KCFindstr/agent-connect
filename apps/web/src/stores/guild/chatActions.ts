@@ -72,6 +72,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         attachmentIds: extras.attachmentIds,
         fileMentions: extras.mentions?.map(({ path }) => path),
         artifactMentions: extras.artifactMentions,
+        btwMentions: extras.btwMentions,
         lineComments: extras.lineComments,
         imageAnnotations: extras.imageAnnotations,
       });

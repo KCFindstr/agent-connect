@@ -649,6 +649,7 @@ export function createTauriClient(): DaemonClient {
       return invokeFenced("start_btw_question", { seatId, ...request, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     cancelBtwQuestion: (btwId, turn) => tauriInvoke("cancel_btw_question", { btwId, ...(turn === undefined ? {} : { turn }) }),
+    listBtws: () => tauriInvoke("list_btws", {}),
     readBtw: (btwId) => tauriInvoke("read_btw", { btwId }),
     closeBtw: (btwId) => tauriInvoke("close_btw", { btwId }),
     listPromptPredictionCapabilities: () => tauriInvoke("list_prompt_prediction_capabilities", NO_ARGS),

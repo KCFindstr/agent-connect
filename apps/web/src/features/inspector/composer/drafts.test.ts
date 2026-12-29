@@ -1,12 +1,14 @@
-import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
+import { MAX_ARTIFACT_MENTIONS, MAX_BTW_MENTIONS } from "@acr/shared-types";
 
 import {
   addDraftArtifactMention,
+  addDraftBtwMention,
   addDraftImageAnnotations,
   addDraftLineComments,
   clearDraftContext,
   consumeDraftContext,
   draftKey,
+  dropDraftBtwMention,
   isDraftSending,
   readDraft,
   releaseDraftSendLock,
@@ -79,6 +81,15 @@ export function runDraftsTests(): { passed: number } {
     assert(addDraftArtifactMention(keyA, { artifactId: "art-1", title: "Design Doc", mimeType: "text/markdown" }), "adds artifact mention");
     assert(addDraftArtifactMention(keyA, { artifactId: "art-1", title: "Design Doc v2" }), "deduplicates existing artifact mention");
     assert(readDraft(keyA).artifactMentions.length === 1 && readDraft(keyA).artifactMentions[0]?.title === "Design Doc v2", "updates metadata in place");
+
+    for (let index = 0; index < MAX_BTW_MENTIONS; index += 1) assert(addDraftBtwMention(keyB, { btwId: `btw-${index}`, title: "Why?" }), "adds a side chat");
+    assert(addDraftBtwMention(keyB, { btwId: "btw-0", title: "Why not?" }) && readDraft(keyB).btwMentions[0]?.title === "Why not?", "the same side chat is mentioned once");
+    assert(!addDraftBtwMention(keyB, { btwId: "btw-more", title: "" }), "no more than the daemon takes");
+    resetDraftMemoryCache();
+    assert(readDraft(keyB).btwMentions.length === MAX_BTW_MENTIONS, "side chats survive a reload");
+    dropDraftBtwMention("btw-0");
+    assert(readDraft(keyB).btwMentions.length === MAX_BTW_MENTIONS - 1, "a closed side chat leaves every draft");
+    writeDraft(keyB, { btwMentions: [] });
 
     const comment: DraftLineComment = {
       id: "lc-1",

@@ -3,12 +3,9 @@
  * Zero React or store side effects: every transition returns a fresh state or the exact input
  * reference when the action is a no-op.
  */
-import type { SeatId } from "@acr/shared-types";
-
 import { clampDockedWidthPx, normalizeGroupWeights, resizeAdjacentGroups } from "./workbenchLayout";
 import {
   diffTabId,
-  isEphemeralWorkbenchTabKind,
   MAX_WORKBENCH_GROUPS,
   WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
   WORKBENCH_MIN_DOCKED_WIDTH_PX,
@@ -58,7 +55,7 @@ export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
     case "dev_log":
       return "dev_log:global";
     case "btw":
-      return `btw:${tab.seatId ?? "unknown"}`;
+      return `btw:${tab.btwId ?? "unknown"}`;
   }
 }
 
@@ -190,6 +187,7 @@ export function buildTab(input: OpenWorkbenchTabInput, preview: boolean): Workbe
     title: input.title,
     ...(input.seatId !== undefined ? { seatId: input.seatId } : {}),
     ...(input.childId !== undefined ? { childId: input.childId } : {}),
+    ...(input.btwId !== undefined ? { btwId: input.btwId } : {}),
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     ...(input.artifactId !== undefined ? { artifactId: input.artifactId } : {}),
     ...(input.attachmentId !== undefined ? { attachmentId: input.attachmentId } : {}),
@@ -506,7 +504,7 @@ export function duplicateTab(state: WorkbenchState, groupId: string, tabId: stri
   if (!group) return state;
   const index = group.tabs.findIndex((tab) => tab.id === tabId);
   const source = group.tabs[index];
-  if (!source || source.kind === "btw") return state;
+  if (!source) return state;
 
   const duplicate = cloneTab(state, source);
   const tabs = group.tabs.slice();
@@ -612,8 +610,6 @@ export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: s
   if (tabIndex < 0) return state;
   const sourceTab = sourceGroup.tabs[tabIndex];
   if (!sourceTab) return state;
-  // A seat owns one `/btw` side question, so splitting a lone `/btw` tab must not clone it.
-  if (sourceGroup.tabs.length === 1 && sourceTab.kind === "btw") return state;
 
   const splitWeight = sourceGroup.weight / 2;
   const pinnedSplitTab: WorkbenchTab = sourceGroup.tabs.length === 1
@@ -921,29 +917,15 @@ export function closeAllTabs(state: WorkbenchState, groupId?: string): Workbench
   };
 }
 
-/**
- * The workbench without its session-only tabs (`/btw`), as it should be saved. Emptied groups drop out and
- * the active tab, group and solo fall back the way closing those tabs would; returns `state` when none exist.
- */
-export function withoutEphemeralTabs(state: WorkbenchState): WorkbenchState {
+/** Without the tabs that `gone` picks (a closed `/btw` side chat); the same state when there are none. */
+export function closeTabsWhere(state: WorkbenchState, gone: (tab: WorkbenchTab) => boolean): WorkbenchState {
   let next = state;
   for (const group of state.groups) {
     for (const tab of group.tabs) {
-      if (isEphemeralWorkbenchTabKind(tab.kind)) next = closeTab(next, group.id, tab.id);
+      if (gone(tab)) next = closeTab(next, group.id, tab.id);
     }
   }
   return next;
-}
-
-/** Seats that have a `/btw` tab open anywhere in the workbench. */
-export function btwTabSeatIds(state: WorkbenchState): Set<SeatId> {
-  const seats = new Set<SeatId>();
-  for (const group of state.groups) {
-    for (const tab of group.tabs) {
-      if (tab.kind === "btw" && tab.seatId) seats.add(tab.seatId);
-    }
-  }
-  return seats;
 }
 
 /** Transition between `"closed"`, `"docked"`, and `"fullscreen"` modes. */

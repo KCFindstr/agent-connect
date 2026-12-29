@@ -2,7 +2,9 @@
 //! in the recipient's mailbox and as a notice on the project Whiteboard (GitHub issue #32).
 //!
 //! Notices never wake, steer or queue a turn. Agents read them with `world_read_mailbox`, and
-//! every `acr_world` tool reply carries a short reminder while unread notices remain.
+//! every `acr_world` tool reply carries a short reminder while unread notices remain. The same
+//! tool and reminder cover what else a busy agent has not seen: messages that wait for its turn to
+//! end (they stay in the inbox, which delivers those it does not read) and its unseen quests.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,12 +13,16 @@ use serde_json::{Map, Value};
 use crate::coins::{GiftKind, TreatKind};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ProjectId, SeatId};
+use crate::inbox::InboxItem;
 use crate::prompt_templates::normalize_locale;
+use crate::whiteboard::WhiteboardTask;
 
 /// Oldest items beyond this many per seat are pruned on insert.
 pub const MAILBOX_RETENTION_PER_SEAT: i64 = 500;
 pub const MAILBOX_DEFAULT_LIMIT: u32 = 20;
 pub const MAILBOX_MAX_LIMIT: u32 = 50;
+/// Unseen quests one read returns at most.
+pub const MAILBOX_TASKS: i64 = 10;
 const CURSOR_PREFIX: &str = "mbx1_";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -186,11 +192,32 @@ impl Default for MailboxQuery {
     }
 }
 
+/// What a seat has not read yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailboxUnread {
+    /// Messages that wait for its turn to end.
+    pub messages: i64,
+    /// Its quests that are new, edited or reopened.
+    pub tasks: i64,
+    pub notices: i64,
+}
+
+impl MailboxUnread {
+    pub fn total(self) -> i64 {
+        self.messages + self.tasks + self.notices
+    }
+}
+
 /// One newest-first page of the mailbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MailboxPage {
+    /// Waiting messages, oldest first. Only on a first page without `kind`, like `tasks`.
+    #[serde(skip)]
+    pub messages: Vec<InboxItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<WhiteboardTask>,
     pub items: Vec<MailboxItem>,
-    /// Unread items left in the whole mailbox after this call.
+    /// Everything unread that is left in the whole mailbox after this call.
     pub unread_count: i64,
     /// Items matching `unread_only` and `kind` across all pages, counted before `mark_read`
     /// and ignoring the cursor.
@@ -412,13 +439,31 @@ pub fn render_notice_text(
     }
 }
 
-/// The reminder appended to `acr_world` tool replies while unread notices remain.
-pub fn render_unread_reminder(locale: &str, unread: i64) -> String {
-    if normalize_locale(locale) == "zh-CN" {
-        format!("[信箱: {unread} 条未读的非紧急通知 - 任务完成后调用 world_read_mailbox 查看]")
+/// The reminder appended to `acr_world` tool replies while anything is unread.
+pub fn render_unread_reminder(locale: &str, unread: MailboxUnread) -> String {
+    let zh = normalize_locale(locale) == "zh-CN";
+    let parts: Vec<String> = [
+        (unread.messages, "message", "messages", "条未读消息"),
+        (unread.tasks, "quest assigned to you", "quests assigned to you", "张指派给你的未读任务卡"),
+        (unread.notices, "non-essential notice", "non-essential notices", "条未读的非紧急通知"),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, one, many, label)| {
+        if zh {
+            format!("{count} {label}")
+        } else {
+            format!("{count} unread {}", if count == 1 { one } else { many })
+        }
+    })
+    .collect();
+    let only_notices = unread.total() == unread.notices;
+    if zh {
+        let when = if only_notices { "任务完成后" } else { "可随时" };
+        format!("[信箱: {} - {when}调用 world_read_mailbox 查看]", parts.join("、"))
     } else {
-        let noun = if unread == 1 { "notice" } else { "notices" };
-        format!("[Mailbox: {unread} unread non-essential {noun} - call world_read_mailbox after your task]")
+        let when = if only_notices { "after your task" } else { "at any time" };
+        format!("[Mailbox: {} - call world_read_mailbox {when}]", parts.join(", "))
     }
 }
 
@@ -500,11 +545,27 @@ mod tests {
     }
 
     #[test]
-    fn the_reminder_counts_notices() {
-        assert_eq!(
-            render_unread_reminder("en", 1),
-            "[Mailbox: 1 unread non-essential notice - call world_read_mailbox after your task]"
-        );
-        assert!(render_unread_reminder("zh-CN", 3).contains("3 条未读"));
+    fn the_reminder_counts_everything_unread() {
+        for ((messages, tasks, notices), en, zh) in [
+            (
+                (0, 0, 1),
+                "[Mailbox: 1 unread non-essential notice - call world_read_mailbox after your task]",
+                "[信箱: 1 条未读的非紧急通知 - 任务完成后调用 world_read_mailbox 查看]",
+            ),
+            (
+                (0, 1, 0),
+                "[Mailbox: 1 unread quest assigned to you - call world_read_mailbox at any time]",
+                "[信箱: 1 张指派给你的未读任务卡 - 可随时调用 world_read_mailbox 查看]",
+            ),
+            (
+                (2, 1, 3),
+                "[Mailbox: 2 unread messages, 1 unread quest assigned to you, 3 unread non-essential notices - call world_read_mailbox at any time]",
+                "[信箱: 2 条未读消息、1 张指派给你的未读任务卡、3 条未读的非紧急通知 - 可随时调用 world_read_mailbox 查看]",
+            ),
+        ] {
+            let unread = MailboxUnread { messages, tasks, notices };
+            assert_eq!(render_unread_reminder("en", unread), en);
+            assert_eq!(render_unread_reminder("zh-CN", unread), zh);
+        }
     }
 }

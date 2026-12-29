@@ -317,6 +317,7 @@ pub fn run() {
             ipc_commands::predict_next_prompt,
             ipc_commands::start_btw_question,
             ipc_commands::cancel_btw_question,
+            ipc_commands::list_btws,
             ipc_commands::read_btw,
             ipc_commands::close_btw,
             ipc_commands::list_activity,

@@ -2079,6 +2079,7 @@ pub fn build_companion_router(
             "/api/v1/btw/{btw_id}/cancel",
             post(cancel_btw_question_handler),
         )
+        .route("/api/v1/btw", get(list_btws_handler))
         .route("/api/v1/btw/{btw_id}", get(read_btw_handler))
         .route("/api/v1/btw/{btw_id}/close", post(close_btw_handler))
         .route(
@@ -3906,27 +3907,44 @@ async fn cancel_btw_question_handler(
     Ok(Json(result))
 }
 
-async fn read_btw_handler(
+async fn list_btws_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
-    Path(btw_id): Path<String>,
-) -> Result<Json<DaemonEvent>, (StatusCode, Json<CoreRejection>)> {
+) -> Result<Json<Vec<acr_core::btw::BtwSummary>>, (StatusCode, Json<CoreRejection>)> {
     let principal = state
         .auth
         .authenticate_device(&headers)
         .await
         .map_err(map_error_response)?;
-    let mut event = state
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let list = state
+        .daemon
+        .list_btws(&principal)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(list))
+}
+
+async fn read_btw_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(btw_id): Path<String>,
+) -> Result<Json<acr_core::btw::BtwChat>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let mut chat = state
         .daemon
         .read_btw(&principal, &btw_id)
         .await
         .map_err(map_error_response)?;
     if !principal.has_desktop_authority() {
-        if let DaemonEvent::BtwUpdated { entries, .. } = &mut event {
-            entries.iter_mut().for_each(redact_companion_chat);
-        }
+        chat.entries.iter_mut().for_each(redact_companion_chat);
     }
-    Ok(Json(event))
+    Ok(Json(chat))
 }
 
 async fn close_btw_handler(

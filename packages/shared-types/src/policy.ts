@@ -23,6 +23,7 @@ import type {
 
 /** Server-side caps for prompt-attached artifact mentions and P1.15 attributed context blocks. */
 export const MAX_ARTIFACT_MENTIONS = 10;
+export const MAX_BTW_MENTIONS = 4;
 export const MAX_ATTRIBUTED_BLOCKS = 32;
 export const MAX_ATTRIBUTED_BLOCK_BYTES = 16 * 1024;
 export const MAX_ATTRIBUTED_TOTAL_BYTES = 64 * 1024;
@@ -40,6 +41,8 @@ export interface OperationAdmissionRequest extends PromptExtras {
   target: DispatchTarget;
   input: PromptInputEnvelope;
   expectedTurnId: string | null;
+  /** Open side chats of the same project whose questions and answers go along as context. */
+  btwMentions?: BtwMention[];
 }
 
 export interface OperationAdmissionAck {
@@ -55,6 +58,7 @@ export interface OperationAdmissionAck {
 
 export interface FileMention { path: string }
 export interface ArtifactMention { artifactId: ArtifactId }
+export interface BtwMention { btwId: string }
 export type AttachmentKind = "image" | "audio" | "video" | "pdf" | "text" | "other";
 export type AttachmentHandover = "native" | "path" | "none";
 export type AttachmentSupport = Record<AttachmentKind, AttachmentHandover>;

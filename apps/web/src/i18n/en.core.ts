@@ -908,6 +908,13 @@ export const enCore = {
   "devLog.export": "Export",
   "devLog.clear": "Clear",
   "devLog.older": "Older entries",
+  "devLog.newer": "Newer entries",
+  "devLog.context": "Show in context",
+  "devLog.back": "Back to results",
+  "devLog.only": "Show only this {name}",
+  "devLog.hide": "Hide this {name}",
+  "devLog.copyEntry": "Copy entry",
+  "devLog.copyValue": "Copy value",
   "devLog.empty": "No matching entries.",
   "devLog.open": "Open the log",
 } as const satisfies Readonly<Record<string, string>>;

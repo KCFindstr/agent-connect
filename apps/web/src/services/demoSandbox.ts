@@ -992,12 +992,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     if (!seatId) throw new DaemonClientError("NOT_FOUND", "Seat not found");
     const seat = requireManagedDemoSeat(world, seatId);
     const nativeTurn = request.input.kind === "registry_command" && /^(plan$|skill:|plugin:)/.test(request.input.request.commandId);
-    if (!nativeTurn && request.input.kind !== "literal_prompt" && (request.artifactMentions?.length ?? 0) > 0) {
-      throw new DaemonClientError("INVALID_INPUT", "artifactMentions are only supported on literal prompts");
+    if (!nativeTurn && request.input.kind !== "literal_prompt" && (request.artifactMentions?.length ?? 0) + (request.btwMentions?.length ?? 0) > 0) {
+      throw new DaemonClientError("INVALID_INPUT", "artifactMentions and btwMentions are only supported on literal prompts");
     }
-    const resolvedArtifactBlocks = validateDemoArtifactMentions(world, seat.projectId, request.artifactMentions ?? []);
+    const resolvedBlocks = [...validateDemoArtifactMentions(world, seat.projectId, request.artifactMentions ?? []), ...btw.contextFor(seat.projectId, request.btwMentions ?? [])];
     if (request.input.kind === "literal_prompt") {
-      validateDemoAttributedContext([...request.input.attributedContext, ...resolvedArtifactBlocks]);
+      validateDemoAttributedContext([...request.input.attributedContext, ...resolvedBlocks]);
     }
     if (seat.harness === "claude_code" && /^\/usage(?:\s|$)/.test(demoPrompt)) {
       throw new DaemonClientError("POLICY_DENIED", "This command runs only in the CLI's own terminal.");
@@ -1575,15 +1575,17 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       respond(() => {
         const seat = requireSeat(ctx, seatId);
         const trimmed = request.prompt.trim();
-        if (!trimmed) {
-          throw new DaemonClientError("INVALID_INPUT", "Side question prompt cannot be empty");
+        const attachments = draftFiles.resolve(request.attachmentIds ?? []);
+        if (!trimmed && attachments.length === 0) {
+          throw new DaemonClientError("INVALID_INPUT", "Side question prompt or attachments cannot both be empty");
         }
         if (seat.harness !== "codex" && seat.harness !== "claude_code" && seat.harness !== "acp" && seat.harness !== "grok") {
           throw new DaemonClientError("INVALID_INPUT", "Ephemeral /btw side questions are not supported for this harness");
         }
-        return btw.start(seat, trimmed, request.btwId);
+        return btw.start(seat, trimmed, request, attachments);
       }),
     cancelBtwQuestion: (btwId, turn) => respond(() => ({ cancelled: btw.cancel(btwId, turn) })),
+    listBtws: () => respond(() => btw.list()),
     readBtw: (btwId) => respond(() => btw.read(btwId)),
     closeBtw: (btwId) => respond(() => btw.close(btwId)),
     listPromptPredictionCapabilities: () => respond(() => demoPredictionCapabilities(world.settings)),

@@ -151,6 +151,7 @@ export function ComposerBar({
             <MentionSuggestions
               listId={listId}
               items={suggestions.items}
+              btws={suggestions.btws}
               artifacts={suggestions.artifacts}
               files={suggestions.files}
               truncated={suggestions.truncated}
@@ -160,6 +161,7 @@ export function ComposerBar({
                 composer.previewMention(hovered);
               }}
               onPick={composer.acceptMention}
+              onPickBtw={composer.acceptBtw}
               onPickArtifact={composer.acceptArtifact}
               onPickFile={composer.acceptFile}
             />
@@ -286,7 +288,7 @@ export function ComposerBar({
       {compact ? null : (
         <ComposerToolbar
           seat={seat}
-          hasInput={!composer.empty || composer.draftContext.artifactMentions.length > 0}
+          hasInput={!composer.empty || composer.draftContext.artifactMentions.length + composer.draftContext.btwMentions.length > 0}
           onPickFiles={attachments.supported ? attachments.pick : null}
           onPrefillCompact={seat ? () => composer.prefill("/compact") : null}
         />

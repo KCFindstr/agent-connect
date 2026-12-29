@@ -48,13 +48,6 @@ export const WORKBENCH_TAB_KINDS = [
 ] as const;
 export type WorkbenchTabKind = (typeof WORKBENCH_TAB_KINDS)[number];
 
-/** Session-only tab kinds: never written to `localStorage`, so a reload never brings back a dead tab. */
-export const EPHEMERAL_WORKBENCH_TAB_KINDS: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["btw"]);
-
-export function isEphemeralWorkbenchTabKind(kind: WorkbenchTabKind): boolean {
-  return EPHEMERAL_WORKBENCH_TAB_KINDS.has(kind);
-}
-
 /** Where a `diff` tab's patch comes from: the working tree (by scope), one agent turn, or one commit. */
 export type WorkbenchDiffSource =
   | { kind: "worktree"; scope: "combined" | "staged" | "unstaged" }
@@ -68,6 +61,8 @@ export interface WorkbenchTab {
   title: string;
   seatId?: SeatId;
   childId?: string;
+  /** Required for `btw` tabs, next to `seatId`. */
+  btwId?: string;
   projectId?: ProjectId;
   artifactId?: string;
   attachmentId?: string;

@@ -16,7 +16,7 @@ import type {
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
   WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
 } from "@acr/shared-types";
-import type { AgentOuting, BtwUpdatedEvent, CoinState, CollectMintResult, MintState, TreatKind, TreatRecord } from "@acr/shared-types";
+import type { AgentOuting, BtwChat, BtwPhase, BtwSummary, CoinState, CollectMintResult, MintState, TreatKind, TreatRecord } from "@acr/shared-types";
 import { TREAT_KINDS } from "@acr/shared-types";
 
 import { isRejectionCode } from "./errors";
@@ -551,8 +551,6 @@ export const isChatHistoryAround: Guard<ChatHistoryAroundWireResult> = (v): v is
 
 // ── Live push events (Remote Companion WS) ──────────────────────────────────
 
-export const isBtwUpdatedEvent: Guard<BtwUpdatedEvent> = (v): v is BtwUpdatedEvent => isDaemonEvent(v) && v.kind === "btw_updated";
-
 export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
   if (!isRecord(v) || !isStr(v.kind)) return false;
   switch (v.kind) {
@@ -566,10 +564,8 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
         isBtwPhase(v.phase) &&
         isBool(v.forkedFromSession) &&
         (v.entries === undefined || arrayOf(isChatEntry)(v.entries)) &&
-        (v.deltaText === undefined || isStr(v.deltaText)) &&
+        (v.removedEntryIds === undefined || arrayOf(isNeStr)(v.removedEntryIds)) &&
         (v.turn === undefined || isPos(v.turn)) &&
-        (v.finalText === undefined || isStr(v.finalText)) &&
-        (v.toolActivity === undefined || isStr(v.toolActivity)) &&
         (v.error === undefined || isStr(v.error))
       );
     case "seat_background_tasks_updated": return isNeStr(v.seatId) && arrayOf(isBackgroundTaskSummary)(v.tasks);
@@ -698,14 +694,14 @@ export const isTurnChangeSetList: Guard<import("@acr/shared-types").TurnChangeSe
 export const isFileDiff: Guard<import("@acr/shared-types").FileDiff> = (v): v is import("@acr/shared-types").FileDiff =>
   isRecord(v) && isStr(v.diff) && isBool(v.truncated) && isBool(v.pruned);
 
-const isBtwPhase = oneOf<import("@acr/shared-types").BtwPhase>([
-  "starting",
-  "streaming",
-  "completed",
-  "cancelled",
-  "failed",
-  "ended",
-]);
+const isOpenBtwPhase = oneOf<BtwSummary["phase"]>(["starting", "streaming", "completed", "cancelled", "failed"]);
+const isBtwPhase: Guard<BtwPhase> = (v): v is BtwPhase => v === "ended" || isOpenBtwPhase(v);
+
+const isBtwSummary: Guard<BtwSummary> = (v): v is BtwSummary =>
+  isRecord(v) && isNeStr(v.btwId) && isNeStr(v.seatId) && isStr(v.title) && isOpenBtwPhase(v.phase) && isPos(v.turn) && isBool(v.forkedFromSession) && isTime(v.createdAt) && isTime(v.updatedAt);
+export const isBtwSummaryList: Guard<BtwSummary[]> = arrayOf(isBtwSummary);
+export const isBtwChat: Guard<BtwChat> = (v): v is BtwChat =>
+  isRecord(v) && arrayOf(isChatEntry)(v.entries) && (v.error === undefined || isStr(v.error)) && isBtwSummary(v);
 
 export const isBtwStartResult: Guard<import("@acr/shared-types").BtwStartResult> = (
   v,

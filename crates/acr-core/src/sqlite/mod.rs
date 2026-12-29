@@ -130,6 +130,7 @@ macro_rules! bridge_waiting_sql {
 
 pub mod activity;
 pub mod approvals;
+pub mod btw;
 pub mod causal;
 pub mod chat;
 pub mod coins;
@@ -776,6 +777,14 @@ const MIGRATIONS: &[MigrationStep] = &[
         version: 14,
         name: "0014_worktree_managed_branch",
         sql: include_str!("../../migrations/0014_worktree_managed_branch.sql"),
+        min_app_version: "0.2.0",
+    },
+    // Additive: three new tables (`btw_chats`, `btw_entries`, `btw_attachments`) for durable
+    // multi-session `/btw` side chats.
+    MigrationStep {
+        version: 15,
+        name: "0015_btw_chats",
+        sql: include_str!("../../migrations/0015_btw_chats.sql"),
         min_app_version: "0.2.0",
     },
 ];

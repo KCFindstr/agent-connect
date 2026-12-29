@@ -24,6 +24,7 @@ import { editResendChatMessage } from "./composer/editResendMessage";
 import type { ApprovalSurface } from "./approvals/useApprovalSurface";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
 import { BackgroundTasksBar } from "./BackgroundTasksBar";
+import { BtwStrip } from "./BtwStrip";
 import { LiveTaskListBar } from "./LiveTaskListBar";
 import { UndoTurnButton, useRewindPoints } from "./UndoTurn";
 
@@ -205,6 +206,7 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
       {child ? null : <LaunchRejectionNote seat={seat} />}
       {!child && backgroundTasks.length > 0 ? <BackgroundTasksBar seatId={seat.seatId} tasks={backgroundTasks} /> : null}
       {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} /> : null}
+      {child ? null : <BtwStrip seatId={seat.seatId} />}
       <ComposerBar
         key={child?.childId ?? seat.seatId}
         target={target}

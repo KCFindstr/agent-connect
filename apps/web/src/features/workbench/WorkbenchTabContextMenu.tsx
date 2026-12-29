@@ -137,13 +137,10 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
       key: "split",
       labelKey: "workbench.tabMenu.splitRight",
       icon: Columns2,
-      disabled: workbench.groups.length >= MAX_WORKBENCH_GROUPS || (tab.kind === "btw" && group.tabs.length === 1),
+      disabled: workbench.groups.length >= MAX_WORKBENCH_GROUPS,
       run: () => ui.splitWorkbenchTabRight(group.id, tab.id),
     },
-    // A seat has one `/btw` side question, so a copy of its tab would only mirror it.
-    ...(tab.kind === "btw"
-      ? []
-      : [{ key: "duplicate", labelKey: "workbench.tabMenu.duplicate" as const, icon: CopyPlus, run: () => ui.duplicateWorkbenchTab(group.id, tab.id) }]),
+    { key: "duplicate", labelKey: "workbench.tabMenu.duplicate", icon: CopyPlus, run: () => ui.duplicateWorkbenchTab(group.id, tab.id) },
     ...(multiGroup
       ? [
           {

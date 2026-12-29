@@ -777,6 +777,8 @@ pub async fn start_btw_question(
     seat_id: SeatId,
     prompt: String,
     btw_id: Option<String>,
+    create: Option<bool>,
+    replace_newest: Option<bool>,
     attachment_ids: Option<Vec<String>>,
     mentions: Option<Vec<acr_core::policy::FileMention>>,
     artifact_mentions: Option<Vec<acr_core::policy::ArtifactMention>>,
@@ -789,6 +791,8 @@ pub async fn start_btw_question(
             acr_core::btw::BtwStartRequest {
                 prompt,
                 btw_id,
+                create: create.unwrap_or(false),
+                replace_newest: replace_newest.unwrap_or(false),
                 attachment_ids: attachment_ids.unwrap_or_default(),
                 mentions: mentions.unwrap_or_default(),
                 artifact_mentions: artifact_mentions.unwrap_or_default(),
@@ -812,10 +816,20 @@ pub async fn cancel_btw_question(
 }
 
 #[tauri::command]
+pub async fn list_btws(
+    daemon: State<'_, DaemonHandle>,
+) -> Result<Vec<acr_core::btw::BtwSummary>, CoreRejection> {
+    daemon
+        .list_btws(&Principal::Desktop)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn read_btw(
     daemon: State<'_, DaemonHandle>,
     btw_id: String,
-) -> Result<acr_daemon::DaemonEvent, CoreRejection> {
+) -> Result<acr_core::btw::BtwChat, CoreRejection> {
     daemon
         .read_btw(&Principal::Desktop, &btw_id)
         .await

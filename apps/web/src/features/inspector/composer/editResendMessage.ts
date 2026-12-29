@@ -81,6 +81,7 @@ function draftsMatch(a: Draft, b: Draft): boolean {
   if (a.files.length !== b.files.length) return false;
   if (a.mentions.length !== b.mentions.length) return false;
   if (a.artifactMentions.length !== b.artifactMentions.length) return false;
+  if (a.btwMentions.length !== b.btwMentions.length) return false;
   if (a.lineComments.length !== b.lineComments.length) return false;
   if (a.imageAnnotations.length !== b.imageAnnotations.length) return false;
   for (let i = 0; i < a.files.length; i += 1) {
@@ -149,6 +150,7 @@ export async function editResendChatMessage(
       files: [],
       mentions: [],
       artifactMentions: [],
+      btwMentions: [],
       lineComments: [],
       imageAnnotations: [],
     };
@@ -212,6 +214,7 @@ export async function editResendChatMessage(
       files: queued.attachments.map(draftFileFromAttachment),
       mentions: queued.mentions.map((mention) => mention.path),
       artifactMentions: [],
+      btwMentions: [],
       lineComments: [],
       imageAnnotations: [],
     };

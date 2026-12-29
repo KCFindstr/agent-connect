@@ -93,9 +93,15 @@ pub async fn authorize_read(
         "SELECT EXISTS (SELECT 1 FROM operation_attachments r
            JOIN operations o ON o.op_id = r.operation_id
            JOIN seat_instances s ON s.seat_id = o.seat_id AND s.project_id = o.project_id
-           WHERE r.attachment_id = ?
+           WHERE r.attachment_id = ?1
              AND (?2 IS NULL OR o.project_id IN (SELECT value FROM json_each(?2)))
-             AND (?3 IS NULL OR o.seat_id IN (SELECT value FROM json_each(?3))))",
+             AND (?3 IS NULL OR o.seat_id IN (SELECT value FROM json_each(?3))))
+         OR EXISTS (SELECT 1 FROM btw_attachments b
+           JOIN btw_chats c ON c.btw_id = b.btw_id
+           JOIN seat_instances s ON s.seat_id = c.seat_id AND s.project_id = c.project_id
+           WHERE b.attachment_id = ?1
+             AND (?2 IS NULL OR c.project_id IN (SELECT value FROM json_each(?2)))
+             AND (?3 IS NULL OR c.seat_id IN (SELECT value FROM json_each(?3))))",
     )
     .bind(attachment_id)
     .bind(projects)

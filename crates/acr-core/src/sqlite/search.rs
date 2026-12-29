@@ -489,6 +489,7 @@ mod storage_tests {
                     },
                     expected_turn_id: None,
                     mentions: vec![],
+                    btw_mentions: Vec::new(),
                     artifact_mentions: vec![],
                     attachment_ids: vec![],
                 },

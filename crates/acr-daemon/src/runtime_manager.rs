@@ -1,7 +1,7 @@
 //! 5-Axis Seat Runtime Manager, Supervised Concurrent Dispatch Worker, Live Fenced Approval
 //! Delivery, Driver Integration Point & OS Sleep/Resume Reconciliation (§5.1–§5.2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -37,6 +37,7 @@ use chrono::{Duration, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::task::JoinSet;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::activity::record_and_broadcast_activity;
@@ -46,7 +47,7 @@ use crate::ipc::LocalIpcAuthStore;
 
 mod approvals;
 mod auto_wake;
-mod btw;
+pub(crate) mod btw;
 mod dispatch;
 mod forks;
 mod inbox;
@@ -169,8 +170,11 @@ pub struct RuntimeManager {
     /// Serializes full scheduled-wake passes (sweep, recompute all) so two passes never settle
     /// the gate from the same generation.
     scheduled_wake_pass: Mutex<()>,
-    /// Active ephemeral read-only `/btw` side chats keyed by `btw_id`.
+    /// Live driver fork sessions for open `/btw` side chats keyed by `btw_id`.
+    /// Persistent side-chat state lives in SQLite (`btw_chats`, `btw_entries`, `btw_attachments`).
     active_btws: Arc<Mutex<HashMap<String, Arc<btw::ActiveBtw>>>>,
+    /// Guards concurrent create/reopen races on the same `btw_id`.
+    opening_btws: Arc<std::sync::Mutex<HashSet<String>>>,
     btw_idle_timeout: std::sync::Mutex<std::time::Duration>,
     btw_timeout_settle_grace: std::sync::Mutex<std::time::Duration>,
     #[cfg(test)]
@@ -280,6 +284,7 @@ impl RuntimeManager {
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
             scheduled_wake_pass: Mutex::new(()),
             active_btws: Arc::new(Mutex::new(HashMap::new())),
+            opening_btws: Arc::new(std::sync::Mutex::new(HashSet::new())),
             btw_idle_timeout: std::sync::Mutex::new(std::time::Duration::from_secs(30 * 60)),
             btw_timeout_settle_grace: std::sync::Mutex::new(std::time::Duration::from_secs(8)),
             #[cfg(test)]
@@ -834,7 +839,7 @@ impl RuntimeManager {
             .map(|s| s.seat_id)
             .collect();
         self.mark_seats_resume_invalidated(&seat_ids).await;
-        self.cancel_btws_for_project(project_id).await;
+        self.detach_btws_for_project(project_id).await;
         self.refresh_peer_read_access().await;
     }
 
@@ -895,6 +900,7 @@ impl RuntimeManager {
             self.refresh_peer_read_access().await;
             return;
         }
+        self.detach_btws_for_seat(&seat_id.to_owned()).await;
         self.forget_prediction(seat_id).await;
         let broadcast = {
             let mut seats = self.seats.write().await;
@@ -1018,7 +1024,7 @@ impl RuntimeManager {
         // async stops so their teardown finalization clears `harness_session_id` even if teardown
         // finishes after this call returns.
         self.mark_seats_resume_invalidated(&seat_ids).await;
-        self.cancel_btws_for_project(project_id).await;
+        self.detach_btws_for_project(project_id).await;
         let sessions = self.live_sessions.read().await;
         for seat_id in &seat_ids {
             if let Some(handle) = sessions.get(seat_id) {
@@ -1406,7 +1412,8 @@ impl RuntimeManager {
         self.reflect_managed_seat(&paused).await;
         let signal = self.retirement_signal(seat_id).await;
         signal.notify_one();
-        self.cancel_btws_for_seat(seat_id).await;
+        // The side chats themselves go only once the agent is retired.
+        self.detach_btws_for_seat(seat_id).await;
         self.stop_pinned_session(seat_id).await;
         let lock = self.seat_supervisor_lock(seat_id).await;
         let _guard = lock.lock_owned().await;
@@ -1415,7 +1422,7 @@ impl RuntimeManager {
         // A queue refresh that read the agent before this must not bring its snapshot back after it.
         let _publication = self.queue_publication.lock().await;
         let (seat, promoted) = self.store.finish_managed_seat_retirement(seat_id).await?;
-        self.cancel_btws_for_seat(seat_id).await;
+        self.end_btws_for_seat(seat_id).await;
         drop(_policy_guard);
         self.resume_bindings.write().await.remove(seat_id);
         self.reflect_managed_seat(&seat).await;
@@ -2290,7 +2297,11 @@ impl RuntimeManager {
                                 }
                                 mgr.refresh_prompt_queue(&op.seat_id).await;
                                 let seat_id = op.seat_id.clone();
-                                mgr.dispatch_one_operation(op, intent, turn_shutdown).await;
+                                // The developer log finds everything a turn wrote by these.
+                                let span = tracing::info_span!("turn", %seat_id, op_id = %op.op_id);
+                                mgr.dispatch_one_operation(op, intent, turn_shutdown)
+                                    .instrument(span)
+                                    .await;
                                 mgr.refresh_prompt_queue(&seat_id).await;
                                 // Re-wake coordinator to claim next queued op for this seat!
                                 mgr.notify_dispatch();
@@ -5240,6 +5251,7 @@ mod health_tests {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -6182,6 +6194,9 @@ impl RuntimeManager {
                 resume.as_ref(),
             )
             .await?;
+        if request.conversation {
+            self.detach_btws_for_seat(&seat.seat_id).await;
+        }
         let _ = self.events_tx.send(DaemonEvent::SeatRewound {
             daemon_epoch: request.expected_daemon_epoch,
             seat_id: seat.seat_id,
@@ -7018,6 +7033,7 @@ mod quota_hold_recovery_tests {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                     attachment_ids: Vec::new(),
                 },

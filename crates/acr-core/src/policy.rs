@@ -8,8 +8,9 @@ use crate::ids::{
     OperationId, PrincipalId, RootCausalId, SeatId,
 };
 
-/// Server-side caps for prompt-attached artifact mentions and P1.15 attributed context blocks.
+/// Server-side caps for prompt-attached artifact/btw mentions and P1.15 attributed context blocks.
 pub const MAX_ARTIFACT_MENTIONS: usize = 10;
+pub const MAX_BTW_MENTIONS: usize = 4;
 pub const MAX_ATTRIBUTED_BLOCKS: usize = 32;
 pub const MAX_ATTRIBUTED_BLOCK_BYTES: usize = 16 * 1024;
 pub const MAX_ATTRIBUTED_TOTAL_BYTES: usize = 64 * 1024;
@@ -238,6 +239,9 @@ pub struct OperationAdmissionRequest {
     pub mentions: Vec<FileMention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_mentions: Vec<ArtifactMention>,
+    /// Open side chats of the same project whose questions and answers go along as context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub btw_mentions: Vec<BtwMention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
 }
@@ -267,6 +271,12 @@ pub struct FileMention {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtifactMention {
     pub artifact_id: ArtifactId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BtwMention {
+    pub btw_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

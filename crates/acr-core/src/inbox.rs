@@ -19,6 +19,7 @@ pub enum InboxState {
     Steered,
     InNextTurn,
     Woke,
+    /// The agent read it itself, on the Whiteboard or in its mailbox.
     ReadOnBoard,
     Dropped,
 }

@@ -519,14 +519,14 @@ impl AttachmentStore {
         let has_desktop_authority = authorize_remove(&mut tx, principal).await?;
         let sha: Option<String> = sqlx::query_scalar(
             "DELETE FROM prompt_attachments
-            WHERE attachment_id = ? AND (? OR owner = ?) AND NOT EXISTS (
-                SELECT 1 FROM operation_attachments WHERE attachment_id = ?
-            ) RETURNING sha256",
+            WHERE attachment_id = ?1 AND (?2 OR owner = ?3)
+              AND NOT EXISTS (SELECT 1 FROM operation_attachments WHERE attachment_id = ?1)
+              AND NOT EXISTS (SELECT 1 FROM btw_attachments WHERE attachment_id = ?1)
+            RETURNING sha256",
         )
         .bind(id)
         .bind(has_desktop_authority)
         .bind(principal.canonical_id())
-        .bind(id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(storage)?;
@@ -582,9 +582,14 @@ impl AttachmentStore {
             Some(cutoff) => {
                 sqlx::query_scalar(
                     "DELETE FROM prompt_attachments
-                     WHERE (used OR created_at_ms < ?) AND NOT EXISTS (
-                         SELECT 1 FROM operation_attachments r WHERE r.attachment_id = prompt_attachments.attachment_id
-                     ) RETURNING sha256",
+                     WHERE (used OR created_at_ms < ?)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM operation_attachments r WHERE r.attachment_id = prompt_attachments.attachment_id
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM btw_attachments b WHERE b.attachment_id = prompt_attachments.attachment_id
+                       )
+                     RETURNING sha256",
                 )
                 .bind(cutoff.timestamp_millis())
                 .fetch_all(&mut *tx)
@@ -594,9 +599,14 @@ impl AttachmentStore {
             None => {
                 sqlx::query_scalar(
                     "DELETE FROM prompt_attachments
-                     WHERE used AND NOT EXISTS (
-                         SELECT 1 FROM operation_attachments r WHERE r.attachment_id = prompt_attachments.attachment_id
-                     ) RETURNING sha256",
+                     WHERE used
+                       AND NOT EXISTS (
+                           SELECT 1 FROM operation_attachments r WHERE r.attachment_id = prompt_attachments.attachment_id
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM btw_attachments b WHERE b.attachment_id = prompt_attachments.attachment_id
+                       )
+                     RETURNING sha256",
                 )
                 .fetch_all(&mut *tx)
                 .await
@@ -1299,6 +1309,7 @@ mod tests {
                 },
                 expected_turn_id: None,
                 mentions: vec![],
+                btw_mentions: Vec::new(),
                 artifact_mentions: vec![],
                 attachment_ids: attachments,
             }

@@ -38,7 +38,7 @@ export function usePromptPrediction(target: DispatchTarget, composer: ComposerCo
   const dismissPrediction = usePromptPredictionStore((state) => state.dismissPrediction);
 
   const { value, draftContext } = composer;
-  const untouched = value === "" && !composer.composing && composer.attachments.files.length === 0 && draftContext.artifactMentions.length === 0 &&
+  const untouched = value === "" && !composer.composing && composer.attachments.files.length === 0 && draftContext.artifactMentions.length === 0 && draftContext.btwMentions.length === 0 &&
     draftContext.lineComments.length === 0 && draftContext.imageAnnotations.length === 0;
   const open = enabled && turnId !== null && idle && untouched && !composer.busy && !composer.running && composer.suggestions === null;
 

@@ -55,7 +55,7 @@ import type {
   MentionSpotlightTarget,
   SeatActivityHint,
 } from "../../campus/types";
-import type { ArtifactDraftRef, DraftImageAnnotation, DraftLineComment } from "../../features/inspector/composer/drafts";
+import type { ArtifactDraftRef, BtwDraftRef, DraftImageAnnotation, DraftLineComment } from "../../features/inspector/composer/drafts";
 import type { Conversation } from "../../features/shared/conversations";
 import type {
   ApprovalDeliveryOutcome,
@@ -78,13 +78,14 @@ import type {
 export type HydrationState = "idle" | "loading" | "ready" | "error";
 
 /**
- * What a prompt carries besides its text. Artifact chips, line comments, and image regions arrive as the
+ * What a prompt carries besides its text. Artifact and side chat chips, line comments, and image regions arrive as the
  * composer's draft entries; the send path turns them into `artifactMentions` and attributed context blocks.
  */
 export interface PromptSubmitExtras extends Omit<PromptExtras, "artifactMentions"> {
   command?: { commandId: string; args: string; catalogRevision: number };
   clientRequestId?: string;
   artifactMentions?: readonly ArtifactDraftRef[];
+  btwMentions?: readonly BtwDraftRef[];
   lineComments?: readonly DraftLineComment[];
   imageAnnotations?: readonly DraftImageAnnotation[];
 }

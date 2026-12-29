@@ -20,7 +20,7 @@ import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
-import { usePod, useSeat, useSubagent } from "../../stores";
+import { useBtwStore, usePod, useSeat, useSubagent } from "../../stores";
 import { CharacterPortraitFrame, seatVisualFamily } from "../../ui";
 import type { WorkbenchTab, WorkbenchTabKind } from "./workbenchTypes";
 
@@ -67,6 +67,7 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
   const seat = useSeat(tab.seatId ?? null);
   const child = useSubagent(tab.seatId ?? null, tab.childId ?? null);
   const pod = usePod(tab.projectId ?? seat?.projectId ?? null);
+  const btwTitle = useBtwStore((state) => (tab.btwId === undefined ? "" : (state.byId[tab.btwId]?.title ?? "")));
   const seatName = child?.nickname ?? seat?.displayName ?? tab.title;
   const podName = pod?.name ?? tab.title;
 
@@ -116,7 +117,7 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
       label = t("workbench.rail.devLog");
       break;
     case "btw":
-      label = t("btw.tab.label", { name: seat?.displayName ?? tab.title });
+      label = t("btw.tab.label", { name: btwTitle || seatName });
       break;
   }
   return { label, seat, pod };

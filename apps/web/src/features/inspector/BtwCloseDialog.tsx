@@ -8,6 +8,7 @@ import { GuildButton, GuildModal } from "../../ui";
 export function BtwCloseDialog(): ReactElement {
   const { t } = useI18n();
   const open = useBtwStore((state) => state.closing !== null);
+  const title = useBtwStore((state) => (state.closing === null ? "" : (state.byId[state.closing]?.title ?? "")));
   const answer = useBtwStore((state) => state.answerClose);
   return (
     <GuildModal
@@ -22,6 +23,7 @@ export function BtwCloseDialog(): ReactElement {
         </div>
       }
     >
+      {title ? <p className="mb-1 line-clamp-2 text-sm font-bold break-words text-ink">{title}</p> : null}
       <p className="text-sm text-ink">{t("btw.close.body")}</p>
     </GuildModal>
   );

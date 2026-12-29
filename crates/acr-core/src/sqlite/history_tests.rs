@@ -300,6 +300,7 @@ async fn turn_history_and_stats_share_filters_and_use_exact_operation_tool_ids()
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )

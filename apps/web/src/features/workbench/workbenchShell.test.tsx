@@ -277,6 +277,7 @@ export function runWorkbenchShellTests(): { passed: number } {
   {
     const context = {
       artifactMentions: [{ artifactId: "art-1", title: "Design Doc", mimeType: "text/markdown", sourceRelPath: "docs/design.md" }],
+      btwMentions: [{ btwId: "btw-1", title: "Where is the retry limit?" }],
       lineComments: [
         { id: "c1", targetKind: "artifact" as const, artifactId: "art-1", title: "Design Doc", startLine: 1, endLine: 2, body: "a" },
         { id: "c2", targetKind: "artifact" as const, artifactId: "art-1", title: "Design Doc", startLine: 5, endLine: 5, body: "b" },
@@ -285,11 +286,11 @@ export function runWorkbenchShellTests(): { passed: number } {
       imageAnnotations: [{ id: "i1", artifactId: "art-2", title: "Mock", shape: "pin" as const, body: "d" }],
     };
     const html = renderToStaticMarkup(<DraftContextStrip draftKey="panel:test" context={context} projectId="p1" />);
-    assert(html.includes("Design Doc") && html.includes("a.ts") && html.includes("Mock"), "chips name their artifact, file, and image");
+    assert(html.includes("Design Doc") && html.includes("a.ts") && html.includes("Mock") && html.includes('aria-label="Open Where is the retry limit?"'), "chips name their artifact, side chat, file, and image");
     assert(html.includes("2 comments") && html.includes("1 comment") && html.includes("1 region"), "comment and region counts group per target");
     assert(html.includes('aria-label="Remove Design Doc"'), "every chip carries an accessible remove control");
     assert(html.includes('aria-label="Attached context"'), "the strip is a labelled list");
-    const empty = renderToStaticMarkup(<DraftContextStrip draftKey="panel:test" context={{ artifactMentions: [], lineComments: [], imageAnnotations: [] }} projectId={null} />);
+    const empty = renderToStaticMarkup(<DraftContextStrip draftKey="panel:test" context={{ artifactMentions: [], btwMentions: [], lineComments: [], imageAnnotations: [] }} projectId={null} />);
     assert(empty === "", "an empty draft renders no strip");
     passed += 1;
   }

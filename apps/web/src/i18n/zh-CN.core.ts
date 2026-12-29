@@ -910,6 +910,13 @@ export const zhCNCore = {
   "devLog.export": "导出",
   "devLog.clear": "清空",
   "devLog.older": "更早的日志",
+  "devLog.newer": "更晚的日志",
+  "devLog.context": "查看上下文",
+  "devLog.back": "返回结果",
+  "devLog.only": "只看此 {name}",
+  "devLog.hide": "隐藏此 {name}",
+  "devLog.copyEntry": "复制整条日志",
+  "devLog.copyValue": "复制值",
   "devLog.empty": "没有符合条件的日志。",
   "devLog.open": "打开日志",
 } as const satisfies Readonly<Record<keyof typeof enCore, string>>;

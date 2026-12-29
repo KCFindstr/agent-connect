@@ -154,6 +154,7 @@ async fn g1_crash_recovery_indeterminate_writer_lease_and_singleton_lock() {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -380,6 +381,7 @@ async fn g3_os_sleep_reconciliation_and_idempotency() {
         },
         expected_turn_id: None,
         mentions: Vec::new(),
+        btw_mentions: Vec::new(),
         artifact_mentions: Vec::new(),
     };
 
@@ -1895,6 +1897,7 @@ async fn p0_01_live_dispatch_worker_executes_queued_operations() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -3290,6 +3293,7 @@ async fn r4_p0_01_resume_cache_miss_no_deadlock_and_pre_send_settle() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -3335,6 +3339,7 @@ async fn r4_p0_01_resume_cache_miss_no_deadlock_and_pre_send_settle() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -4801,6 +4806,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -4824,6 +4830,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -5007,6 +5014,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -5167,6 +5175,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -5953,6 +5962,7 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -6008,6 +6018,7 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -7002,6 +7013,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -7649,6 +7661,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -7974,6 +7987,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -8042,6 +8056,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -8380,6 +8395,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -8429,6 +8445,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -8604,6 +8621,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -9628,6 +9646,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -9820,6 +9839,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -11185,6 +11205,7 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -12033,6 +12054,7 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
                 },
             )
@@ -16148,6 +16170,7 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )
@@ -16413,6 +16436,7 @@ async fn activity_records_turn_lifecycle_and_deduplicates_approval_decisions() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                btw_mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
             },
         )

@@ -217,7 +217,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_message_agent",
-            "Send a message to another agent. Kinds: ask, answer, handoff (pass work), and notify (no reply needed; waits until their current turn ends). The message also shows on the project Whiteboard, so do not post it there too. Text over 16000 characters is cut. Other projects are reachable only while world_list_agents says projectScoped false.",
+            "Send a message to another agent. Kinds: ask, answer, handoff (pass work), and notify (not urgent, no reply needed). ask, answer and handoff reach a busy agent during its turn when its CLI allows it. A notify only waits in its mailbox, and it may not see it until its turn ends: never use notify for anything urgent. The message also shows on the project Whiteboard, so do not post it there too. Text over 16000 characters is cut. Other projects are reachable only while world_list_agents says projectScoped false.",
             json!({
                 "type": "object",
                 "properties": {
@@ -274,7 +274,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_create_task",
-            "Create a quest on the project Whiteboard, optionally assigned to an active teammate. Assigning does not notify them: also send a world_message_agent handoff.",
+            "Create a quest on the project Whiteboard, optionally assigned to an active teammate. Assigning only puts it in their mailbox: to start them on it, also send a world_message_agent handoff.",
             json!({
                 "type": "object",
                 "properties": {
@@ -358,7 +358,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_read_mailbox",
-            "Read your mailbox of non-essential notices (treats and headpats from the user, gifts from teammates, your arcade records). They never interrupt your work: read them after your task. Newest first. unread_only defaults to true, limit to 20 (max 50); pass next_cursor as cursor for the next page. mark_read (default true) marks only the returned items read; pass false to peek.",
+            "Read your mailbox. messages: what arrived during your turn and still waits; read it at any time, or get it after your turn. tasks: quests assigned to you that are new or changed. items: non-essential notices (treats and headpats from the user, gifts from teammates, your arcade records), newest first; read them after your task. kind and cursor pick from the notices only. unread_only defaults to true, limit to 20 (max 50); pass next_cursor as cursor for the next page. mark_read (default true) marks only what it returns read; pass false to peek.",
             json!({
                 "type": "object",
                 "properties": {
@@ -681,7 +681,7 @@ impl WorldToolHandler {
         ))
     }
 
-    /// Runs one `acr_world` tool. While the seat has unread mailbox notices, the reply ends with
+    /// Runs one `acr_world` tool. While the seat's mailbox has anything unread, the reply ends with
     /// a short reminder (text) and `mailbox_unread` (structured), counted after the tool ran.
     pub async fn handle_call(
         &self,
@@ -710,13 +710,13 @@ impl WorldToolHandler {
 
     /// Adds the unread reminder. A JSON-object reply stays valid JSON (`mailbox_unread` and
     /// `mailbox_reminder` join the object in text and structured content alike); a plain-text
-    /// reply gets a one-line footer. Nothing changes while the mailbox has no unread notice.
+    /// reply gets a one-line footer. Nothing changes while the mailbox has nothing unread.
     async fn attach_mailbox_reminder(&self, seat_id: &SeatId, outcome: &mut McpToolOutcome) {
-        let unread = match self.store.mailbox_unread_count(seat_id).await {
-            Ok(unread) if unread > 0 => unread,
+        let unread = match self.store.mailbox_unread(seat_id).await {
+            Ok(unread) if unread.total() > 0 => unread,
             Ok(_) => return,
             Err(error) => {
-                tracing::warn!(%error, "could not count unread mailbox notices");
+                tracing::warn!(%error, "could not count what the mailbox has unread");
                 return;
             }
         };
@@ -728,7 +728,7 @@ impl WorldToolHandler {
             .unwrap_or_default();
         let reminder = acr_core::mailbox::render_unread_reminder(&locale, unread);
         let fields = [
-            ("mailbox_unread", Value::from(unread)),
+            ("mailbox_unread", Value::from(unread.total())),
             ("mailbox_reminder", Value::from(reminder.clone())),
         ];
         for (key, value) in &fields {
@@ -997,7 +997,7 @@ mod tests {
             // The denial is still valid JSON and still reminds: nothing was read.
             assert_eq!(reminded_json(&reply)["mailbox_unread"], json!(2), "{bad}");
             assert_eq!(
-                daemon.store().mailbox_unread_count(&seat).await.unwrap(),
+                daemon.store().mailbox_unread(&seat).await.unwrap().total(),
                 2,
                 "{bad} touched the mailbox"
             );
@@ -1014,6 +1014,64 @@ mod tests {
             .unwrap();
         assert!(!ok.denied, "{ok:?}");
         assert_eq!(ok.structured_content["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_messages_and_assigned_quests_are_counted_and_read_in_the_mailbox() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let tools = daemon.tools();
+        let seat: SeatId = "seat-gpt-lead".into();
+        daemon
+            .store()
+            .post_inbox_board_message(
+                &Principal::Desktop,
+                &"proj-starter-guild".to_owned(),
+                "Guild Master",
+                "The build is green",
+                std::slice::from_ref(&seat),
+                InboxKind::Notify,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let assign = args(&[
+            ("title", json!("Check the release notes")),
+            ("assigned_seat_id", json!(seat)),
+        ]);
+        let created = tools
+            .handle_call(&"seat-claude-lead".into(), "conn-a", "board_create_task", &assign)
+            .await
+            .unwrap();
+        assert!(!created.denied, "{created:?}");
+
+        let reply = tools
+            .handle_call(&seat, "conn-mb", "world_get_self", &Map::new())
+            .await
+            .unwrap();
+        let text = reminded_json(&reply);
+        assert_eq!(text["mailbox_unread"], json!(2));
+        assert_eq!(
+            text["mailbox_reminder"],
+            json!("[Mailbox: 1 unread message, 1 unread quest assigned to you - call world_read_mailbox at any time]")
+        );
+
+        let read = tools
+            .handle_call(&seat, "conn-mb", "world_read_mailbox", &Map::new())
+            .await
+            .unwrap();
+        assert!(!read.denied, "{read:?}");
+        assert!(read.structured_content["messages"]
+            .as_str()
+            .unwrap()
+            .contains("The build is green"));
+        assert_eq!(
+            read.structured_content["tasks"][0]["title"],
+            json!("Check the release notes")
+        );
+        assert_eq!(read.structured_content["unread_count"], json!(0));
+        assert!(!read.structured_content.contains_key("mailbox_unread"));
     }
 
     #[tokio::test]
@@ -1190,13 +1248,13 @@ mod tests {
 
         // Undoing a treat retracts it from the other seat's mailbox before it is ever read.
         let gpt: SeatId = "seat-gpt-lead".into();
-        assert_eq!(daemon.store().mailbox_unread_count(&gpt).await.unwrap(), 1);
+        assert_eq!(daemon.store().mailbox_unread(&gpt).await.unwrap().total(), 1);
         daemon.undo_treat(&treat_ids[2]).await.unwrap();
         assert!(matches!(
             events.try_recv(),
             Ok(DaemonEvent::WhiteboardUpdated { .. })
         ));
-        assert_eq!(daemon.store().mailbox_unread_count(&gpt).await.unwrap(), 0);
+        assert_eq!(daemon.store().mailbox_unread(&gpt).await.unwrap().total(), 0);
         let silent = tools
             .handle_call(&gpt, "conn-g", "world_get_self", &Map::new())
             .await

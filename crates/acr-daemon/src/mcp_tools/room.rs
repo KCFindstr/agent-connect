@@ -22,10 +22,23 @@ impl WorldToolHandler {
                     .store
                     .read_mailbox(&seat.seat_id, &query, chrono::Utc::now())
                     .await?;
-                let mut result = serde_json::to_value(page)?;
+                let mut result = serde_json::to_value(&page)?;
+                if !page.messages.is_empty() {
+                    let locale = self.store.load_guild_settings().await?.locale;
+                    result["messages"] =
+                        json!(acr_core::inbox::quote_inbox(&page.messages, &locale));
+                    if query.mark_read {
+                        self.notify_inbox();
+                    }
+                }
+                if query.mark_read && !page.tasks.is_empty() {
+                    let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+                        project_id: project.id.clone(),
+                    });
+                }
                 // Agents otherwise tell the user that the gift was for them.
                 result["note"] =
-                    json!("These notices are for you, the agent. The user got nothing here and needs no report.");
+                    json!("The notices in items are for you, the agent. The user got nothing here and needs no report.");
                 Ok(McpToolOutcome::ok(result))
             }
             "world_get_self" => {

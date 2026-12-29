@@ -1,11 +1,11 @@
 import { resolveShortcutChord, runIdeShortcut } from "../palette/useIdeShortcuts";
 import { parsePersistedUi, parsePersistedWorkbench, useUiStore } from "../../stores/uiStore";
 import {
-  btwTabSeatIds,
   closeAllTabs,
   closeOtherTabs,
   closeTab,
   closeTabsToRight,
+  closeTabsWhere,
   createInitialWorkbenchState,
   cycleActiveGroupTab,
   duplicateTab,
@@ -22,7 +22,6 @@ import {
   splitTabRight,
   switchTabKind,
   toggleSoloGroup,
-  withoutEphemeralTabs,
 } from "./workbenchReducer";
 import {
   clearWorkbenchScrollSnapshots,
@@ -32,7 +31,7 @@ import {
   shouldBypassSavedScrollForFocus,
   workbenchScrollTabKey,
 } from "./workbenchScroll";
-import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX, isEphemeralWorkbenchTabKind, parseDiffSource } from "./workbenchTypes";
+import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX, parseDiffSource } from "./workbenchTypes";
 import { reconcilePanes } from "./workbenchPanes";
 import type { OpenWorkbenchTabInput } from "./workbenchReducer";
 
@@ -531,42 +530,23 @@ export function runWorkbenchReducerTests(): { passed: number } {
     passed += 1;
   }
 
-  // 11. `/btw` tabs: one per seat, session-only (never persisted or restored), and never a conversation of their own.
+  // 11. `/btw` tabs: one per side chat, saved with the layout, and never a conversation of their own.
   {
-    const btw = (seatId: string): OpenWorkbenchTabInput => ({ kind: "btw", seatId, title: seatId });
+    const btw = (btwId: string, seatId = "s1"): OpenWorkbenchTabInput => ({ kind: "btw", btwId, seatId, title: btwId });
     let state = openTab(createInitialWorkbenchState(), { kind: "seat_chat", seatId: "s1", title: "Gemini" }, { preview: false });
-    state = openTab(state, btw("s1"), { preview: false });
-    state = openTab(state, btw("s1"), { preview: false });
-    state = openTab(state, btw("s2"), { preview: false });
-    const tabs = state.groups[0]!.tabs;
-    assert(tabs.filter((tab) => tab.kind === "btw").map((tab) => tab.id).join() === "btw:s1,btw:s2", "each seat reuses its single /btw tab");
-    assert(state.groups[0]!.activeTabId === "btw:s2", "asking focuses the seat's /btw tab");
-    assert([...btwTabSeatIds(state)].sort().join() === "s1,s2", "btw seats are tracked per tab");
-    assert(isEphemeralWorkbenchTabKind("btw") && !isEphemeralWorkbenchTabKind("seat_chat"), "only /btw tabs are session-only");
-
-    const saved = withoutEphemeralTabs(state);
-    assert(saved.groups.length === 1 && saved.groups[0]!.tabs.map((tab) => tab.id).join() === "seat:s1", "saving drops /btw tabs");
-    assert(saved.groups[0]!.activeTabId === "seat:s1", "the active tab falls back to the conversation");
-    assert(withoutEphemeralTabs(saved) === saved, "a workbench without /btw tabs saves as is");
-    const onlyBtw = withoutEphemeralTabs(openTab(createInitialWorkbenchState(), btw("s3"), { preview: false }));
-    assert(onlyBtw.mode === "closed" && onlyBtw.groups.length === 0, "a workbench holding only /btw tabs saves closed");
-    const loneBtw = openTab(createInitialWorkbenchState(), btw("s4"), { preview: false });
-    assert(splitTabRight(loneBtw) === loneBtw, "splitTabRight does not clone a lone /btw tab");
-    assert(duplicateTab(loneBtw, loneBtw.groups[0]!.id, "btw:s4") === loneBtw, "duplicateTab does not clone a /btw tab");
-    const twoBtws = openTab(loneBtw, btw("s4b"), { preview: false });
-    const split = splitTabRight(twoBtws);
-    assert(split.groups.length === 2 && withoutEphemeralTabs(split).groups.length === 0, "splitting a multi-tab /btw group moves without cloning and drops all /btw columns on save");
+    for (const id of ["b1", "b1", "b2"]) state = openTab(state, btw(id), { preview: false });
+    assert(state.groups[0]!.tabs.map((tab) => tab.id).join() === "seat:s1,btw:b1,btw:b2" && state.groups[0]!.activeTabId === "btw:b2", "each side chat of a seat has its own tab, and the newest is focused");
+    const closed = closeTabsWhere(state, (tab) => tab.btwId === "b2");
+    assert(closed.groups[0]!.tabs.map((tab) => tab.id).join() === "seat:s1,btw:b1" && closeTabsWhere(closed, (tab) => tab.btwId === "b2") === closed, "closing by side chat takes only its tab");
 
     const chatTarget = resolveActiveConversationTarget(state);
     assert(chatTarget?.kind === "seat" && chatTarget.seatId === "s1", "an open conversation still wins over a focused /btw tab");
-    const alone = resolveActiveConversationTarget(openTab(createInitialWorkbenchState(), btw("s5"), { preview: false }));
+    const alone = resolveActiveConversationTarget(openTab(createInitialWorkbenchState(), btw("b5", "s5"), { preview: false }));
     assert(alone?.kind === "seat" && alone.seatId === "s5", "a lone /btw tab still targets its seat for seat actions");
 
-    const restored = parsePersistedWorkbench(
-      JSON.stringify({ mode: "docked", activeGroupId: "group-1", groups: [{ id: "group-1", activeTabId: "btw:s1", weight: 1, tabs: [{ id: "btw:s1", kind: "btw", title: "s1", seatId: "s1" }, { id: "keep", kind: "roster", title: "Roster" }] }] }),
-      480,
-    );
-    assert(restored.groups[0]?.tabs.map((tab) => tab.id).join() === "keep" && restored.groups[0]?.activeTabId === "keep", "stored /btw tabs are never restored");
+    const tabs = [{ id: "btw:s1", kind: "btw", title: "s1", seatId: "s1" }, { id: "btw:b1", kind: "btw", title: "b1", seatId: "s1", btwId: "b1" }];
+    const restored = parsePersistedWorkbench(JSON.stringify({ mode: "docked", activeGroupId: "group-1", groups: [{ id: "group-1", activeTabId: "btw:b1", weight: 1, tabs }] }), 480);
+    assert(restored.groups[0]?.tabs.map((tab) => tab.btwId).join() === "b1", "a saved tab comes back with its side chat; one without an id does not");
     passed += 1;
   }
 

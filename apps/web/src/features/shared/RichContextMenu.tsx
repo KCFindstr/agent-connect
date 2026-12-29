@@ -28,7 +28,11 @@ interface RichContextMenuRequest {
   id: number;
   x: number;
   y: number;
-  target: RichMenuTarget;
+  /** `null` when `items` is the whole menu. */
+  target: RichMenuTarget | null;
+  items?: readonly GuildMenuEntry[];
+  /** Open dialogs when the menu opened: one more or one less dismisses it. */
+  modals: number;
   opener: HTMLElement | null;
   /** Caller-specific entries before the shared ones (full screen). */
   lead?: readonly GuildMenuItem[];
@@ -113,8 +117,8 @@ function useRichMenuCapabilities(): RichMenuCapabilities {
   );
 }
 
-function hasOpenModal(): boolean {
-  return useFocusScopeStore.getState().stack.some((entry) => entry.scope === "modal");
+function countOpenModals(): number {
+  return useFocusScopeStore.getState().stack.filter((entry) => entry.scope === "modal").length;
 }
 
 /** Text the user selected inside `element`: right-clicking it keeps the native Copy menu. */
@@ -134,12 +138,22 @@ function isEditableTarget(target: EventTarget | null): boolean {
  * editable, a modal is open, or the target offers nothing on this host.
  */
 export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target: RichMenuTarget, options: Pick<RichMenuEntryOptions, "lead" | "extra"> = {}): void {
-  if (event.defaultPrevented || hasOpenModal() || isEditableTarget(event.target) || hasSelectionWithin(event.currentTarget)) return;
+  if (event.defaultPrevented || countOpenModals() > 0 || isEditableTarget(event.target) || hasSelectionWithin(event.currentTarget)) return;
   const caps = currentRichMenuCapabilities();
   const artifact = target.kind === "artifact" ? resolveMenuArtifact(target) : undefined;
   const extra = options.extra && options.extra.length > 0 ? options.extra : undefined;
   const lead = options.lead && options.lead.length > 0 ? options.lead : undefined;
   if (!lead && !extra && richMenuActions(target, caps, artifact ? { artifact } : {}).length === 0) return;
+  openAtPointer(event, { target, ...(lead ? { lead } : {}), ...(extra ? { extra } : {}) });
+}
+
+/** `onContextMenu` handler for a menu of the caller's own entries. Also works on a row inside a dialog. */
+export function openItemsContextMenu(event: ReactMouseEvent<HTMLElement>, items: readonly GuildMenuEntry[]): void {
+  if (event.defaultPrevented || items.length === 0 || hasSelectionWithin(event.currentTarget)) return;
+  openAtPointer(event, { target: null, items });
+}
+
+function openAtPointer(event: ReactMouseEvent<HTMLElement>, request: Pick<RichContextMenuRequest, "target" | "items" | "lead" | "extra">): void {
   event.preventDefault();
   const opener = event.currentTarget;
   // The context-menu key and Shift+F10 report (0, 0): anchor under the element instead.
@@ -148,10 +162,9 @@ export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target:
   useRichContextMenuStore.getState().open({
     x: fromKeyboard ? rect.left : event.clientX,
     y: fromKeyboard ? rect.bottom : event.clientY,
-    target,
+    modals: countOpenModals(),
     opener,
-    ...(lead ? { lead } : {}),
-    ...(extra ? { extra } : {}),
+    ...request,
   });
 }
 
@@ -168,11 +181,11 @@ function RichContextMenuBody({ request }: { request: RichContextMenuRequest }): 
   const menuRef = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
   const [probedDir, setProbedDir] = useState<{ requestId: number; directory: boolean } | null>(null);
-  const modalOpen = useFocusScopeStore((state) => state.stack.some((entry) => entry.scope === "modal"));
+  const modalChanged = useFocusScopeStore((state) => state.stack.filter((entry) => entry.scope === "modal").length !== request.modals);
   useRegisterFocusScope("composer", true);
 
   const absProbeTarget =
-    request.target.kind === "file" &&
+    request.target?.kind === "file" &&
     request.target.directory === undefined &&
     request.target.projectId !== undefined &&
     caps.workspaceFileRead &&
@@ -206,22 +219,25 @@ function RichContextMenuBody({ request }: { request: RichContextMenuRequest }): 
     };
   }, [absProbeTarget, request.id]);
 
-  const effectiveTarget = useMemo<RichMenuTarget>(() => {
-    if (request.target.kind === "file" && probedDir !== null && probedDir.requestId === request.id) {
+  const effectiveTarget = useMemo<RichMenuTarget | null>(() => {
+    if (request.target?.kind === "file" && probedDir !== null && probedDir.requestId === request.id) {
       return { ...request.target, directory: probedDir.directory };
     }
     return request.target;
   }, [request.target, request.id, probedDir]);
 
   const entries = useMemo(
-    () => buildRichMenuEntries(t, effectiveTarget, caps, { ...(request.lead ? { lead: request.lead } : {}), ...(request.extra ? { extra: request.extra } : {}) }),
-    [t, effectiveTarget, caps, request.lead, request.extra],
+    () =>
+      effectiveTarget
+        ? buildRichMenuEntries(t, effectiveTarget, caps, { ...(request.lead ? { lead: request.lead } : {}), ...(request.extra ? { extra: request.extra } : {}) })
+        : (request.items ?? []),
+    [t, effectiveTarget, caps, request.items, request.lead, request.extra],
   );
   const empty = entries.length === 0;
 
   useEffect(() => {
-    if (modalOpen || empty) close();
-  }, [modalOpen, empty, close]);
+    if (modalChanged || empty) close();
+  }, [modalChanged, empty, close]);
 
   // Measure, then clamp inside the window so a right-click near an edge never clips the menu.
   useLayoutEffect(() => {

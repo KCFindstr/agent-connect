@@ -2,7 +2,8 @@
 import type { DevLogEntry, DevLogPage } from "@acr/shared-types";
 
 import { dropClientLog, pendingClientLog, recordClientLog, traceRequest } from "../../services/clientLog";
-import { MAX_SHOWN_ENTRIES, addNewerEntries, addOlderEntries, logFileName, readAllEntries, toJsonLines } from "./devLogModel";
+import { MAX_SHOWN_ENTRIES, addNewerEntries, addOlderEntries, logFileName, readAllEntries, readEntriesAround, toJsonLines } from "./devLogModel";
+import { addDevLogTerm, idFieldNames, matchesDevLogSearch, parseDevLogSearch } from "./devLogSearch";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`devLog: ${message}`);
@@ -60,6 +61,46 @@ export async function runDevLogTests(): Promise<{ passed: number }> {
   assert((await readAllEntries(read, 100)).map(({ seq }) => seq).join() === stored.map(({ seq }) => seq).join(), "every entry in order");
   assert((await readAllEntries(read, 15)).map(({ seq }) => seq).join() === range(11, 25).map(({ seq }) => seq).join(), "the newest up to the cap");
   assert(toJsonLines(range(1, 2)).split("\n").length === 3 && logFileName(new Date(2026, 0, 2, 3, 4)) === "acr-log-20260102-0304.jsonl", "one line per entry");
+  passed += 1;
+
+  // 5. The search text holds `name=value` terms next to a phrase.
+  const search = parseDevLogSearch('lost  connection seat_id=s-1 -target="a \\"b\\" \\\\c" x= "a=b"');
+  assert(search.phrase === 'lost connection x= "a=b"', `the rest is one phrase: ${search.phrase}`);
+  assert(JSON.stringify(search.terms) === JSON.stringify([{ name: "seat_id", value: "s-1", hide: false }, { name: "target", value: 'a "b" \\c', hide: true }]), "terms with and without quotes");
+  for (const value of ["plain", "two words", 'C:\\a "b"', "a=b", "", "/api/v1/snapshot"]) {
+    assert(parseDevLogSearch(addDevLogTerm("", { name: "k", value, hide: true })).terms[0]?.value === value, `the value comes back: ${value}`);
+  }
+  assert(parseDevLogSearch('message="Slow tu').terms.length === 0, "a quote still being typed is no term");
+  passed += 1;
+
+  // 6. A new term replaces what it contradicts and leaves the rest.
+  const only = (value: string) => ({ name: "seat_id", value, hide: false });
+  const hide = (value: string) => ({ name: "seat_id", value, hide: true });
+  assert(addDevLogTerm("slow seat_id=a op_id=1", only("b")) === "slow op_id=1 seat_id=b", "one value to keep per name");
+  assert(addDevLogTerm("-seat_id=a -seat_id=b", only("a")) === "-seat_id=b seat_id=a", "showing a hidden value");
+  assert(addDevLogTerm("seat_id=a -seat_id=b", hide("a")) === "-seat_id=b -seat_id=a", "hiding a shown value");
+  assert(addDevLogTerm("seat_id=a", only("a")) === "seat_id=a", "the same term once");
+  passed += 1;
+
+  // 7. Terms compare whole values of fields and of the entry's own columns.
+  const seat: DevLogEntry = { ...entry(1), message: "Turn failed", fields: { seat_id: "s-1", status: 500, requestId: 7 } };
+  const matches = (text: string): boolean => matchesDevLogSearch(seat, parseDevLogSearch(text));
+  assert(matches("seat_id=s-1") && matches("status=500") && matches('message="turn failed"') && matches("level=info failed"), "kept");
+  assert(!matches("seat_id=s") && !matches("-status=500") && !matches("missing=1") && !matches("seat_id=s-1 other"), "dropped");
+  assert(matches("-missing=1") && matches("-seat_id=s-2"), "hiding what an entry does not have keeps it");
+  assert(idFieldNames(seat).join() === "seat_id,requestId", "fields that name an agent, operation or request");
+  passed += 1;
+
+  // 8. A context has the entries on both sides, and the entry itself even when a filter drops it.
+  const around = async (seq: number, limit: number) =>
+    readEntriesAround(entry(seq), ({ beforeSeq, afterSeq }, count) => {
+      const held = stored.filter((one) => one.seq !== seq && (beforeSeq === undefined || one.seq < beforeSeq) && (afterSeq === undefined || one.seq > afterSeq));
+      return Promise.resolve({ entries: beforeSeq === undefined ? held.slice(0, count) : held.slice(-count), hasMore: held.length > count });
+    }, limit);
+  const middle = await around(12, 3);
+  assert(middle.entries.map(({ seq }) => seq).join() === "9,10,11,12,13,14,15" && middle.hasMore && middle.hasNewer, "both sides");
+  const last = await around(25, 3);
+  assert(last.entries.at(-1)?.seq === 25 && !last.hasNewer, "nothing after the newest entry");
   passed += 1;
 
   return { passed };

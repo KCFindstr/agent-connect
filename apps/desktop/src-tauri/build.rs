@@ -145,6 +145,7 @@ fn main() {
             "predict_next_prompt",
             "start_btw_question",
             "cancel_btw_question",
+            "list_btws",
             "read_btw",
             "close_btw",
             "list_activity",

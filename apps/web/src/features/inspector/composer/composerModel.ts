@@ -4,10 +4,12 @@ import {
   MAX_ATTRIBUTED_BLOCKS,
   MAX_ATTRIBUTED_BLOCK_BYTES,
   MAX_ATTRIBUTED_TOTAL_BYTES,
+  MAX_BTW_MENTIONS,
 } from "@acr/shared-types";
 import type {
   ArtifactMention,
   AttributedContextBlock,
+  BtwMention,
   ClientRequestId,
   CommandEntry,
   DispatchTarget,
@@ -20,7 +22,7 @@ import type {
 import { ARTIFACT_LEAD, mentionStarts, mentionToken, resolveMention, urlEnd, type MentionDirectoryEntry } from "../../../services/mentions";
 import { isAllowedExternalUrl } from "../../../services/externalLinks";
 import { mentionText, namesFileAt } from "./attachmentModel";
-import type { ArtifactDraftRef, DraftImageAnnotation, DraftLineComment } from "./drafts";
+import type { ArtifactDraftRef, BtwDraftRef, DraftImageAnnotation, DraftLineComment } from "./drafts";
 
 export type DraftHighlight = { start: number; end: number; kind: "command" | "mention" | "file" | "link" };
 
@@ -74,6 +76,8 @@ const MAX_COMMANDS = 60;
 const MAX_MENTIONS = 6;
 const MAX_ARTIFACTS = 8;
 const MIN_ARTIFACT_MENTION_RESERVE_BYTES = 512;
+/** Room kept for what was said in a mentioned side chat; the daemon gives it more when there is some left. */
+const BTW_MENTION_RESERVE_BYTES = 8 * 1024;
 const UTF8_ENCODER = new TextEncoder();
 
 function utf8Bytes(text: string): number {
@@ -208,6 +212,12 @@ export function filterArtifacts(
     .map((item) => item.artifact);
 }
 
+/** Open side chats for `@query`; `@btw` lists them all. */
+export function filterBtws(btws: readonly BtwDraftRef[], query: string): BtwDraftRef[] {
+  const needle = query.trim().toLowerCase();
+  return btws.filter(({ title }) => "btw".startsWith(needle) || title.toLowerCase().includes(needle));
+}
+
 export function toArtifactDraftRef(artifact: WhiteboardArtifact): ArtifactDraftRef {
   return {
     artifactId: artifact.artifactId,
@@ -224,6 +234,20 @@ export interface ArtifactChipInsertResult {
   artifactMentions: ArtifactDraftRef[];
   added: boolean;
   atLimit: boolean;
+}
+
+/** Takes the `#query` or `@query` that led to a chip back out, without a doubled space around the gap. */
+export function withoutToken(value: string, token: { start: number; end: number }): { value: string; caret: number } {
+  const start = Math.min(Math.max(0, token.start), value.length);
+  const before = value.slice(0, start);
+  const after = value.slice(Math.max(start, Math.min(token.end, value.length)));
+  if (before === "" && /^[ \t]+/.test(after)) return { value: after.replace(/^[ \t]+/, ""), caret: 0 };
+  if (/[ \t]$/.test(before) && /^[ \t]/.test(after)) return { value: `${before}${after.replace(/^[ \t]+/, "")}`, caret: before.length };
+  if (/[ \t]$/.test(before) && /^\r?\n/.test(after)) {
+    const trimmed = before.replace(/[ \t]+$/, "");
+    return { value: `${trimmed}${after}`, caret: trimmed.length };
+  }
+  return { value: `${before}${after}`, caret: before.length };
 }
 
 /**
@@ -255,32 +279,7 @@ export function insertArtifactChipReference(
     return { value, caret: value.length, artifactMentions, added, atLimit };
   }
 
-  const start = Math.min(Math.max(0, token.start), value.length);
-  const end = Math.max(start, Math.min(token.end, value.length));
-  const before = value.slice(0, start);
-  const after = value.slice(end);
-
-  let nextValue: string;
-  let nextCaret: number;
-
-  if (before === "" && /^[ \t]+/.test(after)) {
-    const trimmedAfter = after.replace(/^[ \t]+/, "");
-    nextValue = trimmedAfter;
-    nextCaret = 0;
-  } else if (/[ \t]$/.test(before) && /^[ \t]/.test(after)) {
-    const trimmedAfter = after.replace(/^[ \t]+/, "");
-    nextValue = `${before}${trimmedAfter}`;
-    nextCaret = before.length;
-  } else if (/[ \t]$/.test(before) && /^\r?\n/.test(after)) {
-    const trimmedBefore = before.replace(/[ \t]+$/, "");
-    nextValue = `${trimmedBefore}${after}`;
-    nextCaret = trimmedBefore.length;
-  } else {
-    nextValue = `${before}${after}`;
-    nextCaret = before.length;
-  }
-
-  return { value: nextValue, caret: nextCaret, artifactMentions, added, atLimit };
+  return { ...withoutToken(value, token), artifactMentions, added, atLimit };
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
@@ -427,6 +426,7 @@ export interface BuildOperationAdmissionRequestParams {
   attachmentIds?: readonly string[];
   fileMentions?: readonly string[];
   artifactMentions?: readonly ArtifactDraftRef[];
+  btwMentions?: readonly BtwDraftRef[];
   lineComments?: readonly DraftLineComment[];
   imageAnnotations?: readonly DraftImageAnnotation[];
   extraAttributedContext?: readonly AttributedContextBlock[];
@@ -435,7 +435,7 @@ export interface BuildOperationAdmissionRequestParams {
 /**
  * Assemble a canonical `OperationAdmissionRequest` carrying deduplicated `attachmentIds`, file `mentions`,
  * capped `artifactMentions`, and UTF-8-bounded P1.15 `attributedContext` blocks for line comments and image annotations.
- * Reserves block slots and byte budget for daemon-appended `artifact_mention` blocks so requests never trip daemon caps.
+ * Reserves block slots and byte budget for daemon-appended `artifact_mention` and `btw_mention` blocks so requests never trip daemon caps.
  */
 export function buildOperationAdmissionRequest(
   params: BuildOperationAdmissionRequestParams,
@@ -443,7 +443,7 @@ export function buildOperationAdmissionRequest(
   return preparePromptSubmission(params).request;
 }
 
-type ReviewContext = Pick<BuildOperationAdmissionRequestParams, "artifactMentions" | "lineComments" | "imageAnnotations">;
+type ReviewContext = Pick<BuildOperationAdmissionRequestParams, "artifactMentions" | "btwMentions" | "lineComments" | "imageAnnotations">;
 
 function prepareAttributedContext(params: ReviewContext & Pick<BuildOperationAdmissionRequestParams, "extraAttributedContext">) {
   const uniqueArtifactRefs: ArtifactDraftRef[] = [];
@@ -456,8 +456,10 @@ function prepareAttributedContext(params: ReviewContext & Pick<BuildOperationAdm
   }
   const artifactMentions: ArtifactMention[] = uniqueArtifactRefs.map(({ artifactId }) => ({ artifactId }));
 
-  const reservedBlocks = artifactMentions.length;
-  const reservedBytes = uniqueArtifactRefs.reduce((sum, ref) => sum + reservedArtifactMentionBytes(ref), 0);
+  const btwMentions: BtwMention[] = [...new Set(params.btwMentions?.map(({ btwId }) => btwId))].slice(0, MAX_BTW_MENTIONS).map((btwId) => ({ btwId }));
+
+  const reservedBlocks = artifactMentions.length + btwMentions.length;
+  const reservedBytes = uniqueArtifactRefs.reduce((sum, ref) => sum + reservedArtifactMentionBytes(ref), btwMentions.length * BTW_MENTION_RESERVE_BYTES);
   const maxClientBlocks = Math.max(0, MAX_ATTRIBUTED_BLOCKS - reservedBlocks);
   const maxClientBytes = Math.max(0, MAX_ATTRIBUTED_TOTAL_BYTES - reservedBytes);
 
@@ -472,7 +474,7 @@ function prepareAttributedContext(params: ReviewContext & Pick<BuildOperationAdm
     return capped?.content === block.content && capped.sourceLabel === block.sourceLabel;
   });
 
-  return { artifactMentions, attributedContext, contextFits };
+  return { artifactMentions, btwMentions, attributedContext, contextFits };
 }
 
 export function reviewContextFits(review: ReviewContext): boolean {
@@ -480,7 +482,7 @@ export function reviewContextFits(review: ReviewContext): boolean {
 }
 
 export function firstReviewBatch(review: Required<ReviewContext>) {
-  const { artifactMentions, lineComments, imageAnnotations } = review;
+  const { artifactMentions, btwMentions, lineComments, imageAnnotations } = review;
   const items = [...lineComments, ...imageAnnotations];
   const referenced = new Set(items.map(({ artifactId }) => artifactId));
   const standalone = new Set(artifactMentions.filter(({ artifactId }) => !referenced.has(artifactId)).map(({ artifactId }) => artifactId));
@@ -489,6 +491,7 @@ export function firstReviewBatch(review: Required<ReviewContext>) {
     const batch = {
       count,
       artifactMentions: artifactMentions.filter(({ artifactId }) => included.has(artifactId) || standalone.has(artifactId)),
+      btwMentions,
       lineComments: lineComments.slice(0, count),
       imageAnnotations: imageAnnotations.slice(0, Math.max(0, count - lineComments.length)),
     };
@@ -505,7 +508,7 @@ export function preparePromptSubmission(params: BuildOperationAdmissionRequestPa
   const mentions: FileMention[] = [...new Set((params.fileMentions ?? []).filter((path) => path.length > 0))].map(
     (path) => ({ path }),
   );
-  const { artifactMentions, attributedContext, contextFits } = prepareAttributedContext(params);
+  const { artifactMentions, btwMentions, attributedContext, contextFits } = prepareAttributedContext(params);
   const request: OperationAdmissionRequest = {
     clientRequestId: params.clientRequestId,
     target: params.target,
@@ -518,6 +521,7 @@ export function preparePromptSubmission(params: BuildOperationAdmissionRequestPa
     ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
     ...(mentions.length > 0 ? { mentions } : {}),
     ...(artifactMentions.length > 0 ? { artifactMentions } : {}),
+    ...(btwMentions.length > 0 ? { btwMentions } : {}),
   };
   return { request, contextFits };
 }

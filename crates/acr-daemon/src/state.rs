@@ -932,7 +932,10 @@ impl DaemonHandle {
             }
         }
 
-        if !request.mentions.is_empty() || !request.artifact_mentions.is_empty() {
+        if !request.mentions.is_empty()
+            || !request.artifact_mentions.is_empty()
+            || !request.btw_mentions.is_empty()
+        {
             use acr_core::domain::DispatchTarget;
             let (project, seat) = match &request.target {
                 DispatchTarget::Seat { seat_id }
@@ -958,8 +961,13 @@ impl DaemonHandle {
                 self.validate_mentions(principal, &project, seat.as_deref(), &request.mentions)
                     .await?;
             }
-            if !request.artifact_mentions.is_empty() {
+            if !request.artifact_mentions.is_empty() || !request.btw_mentions.is_empty() {
                 use acr_core::commands::{CommandArgs, PromptInputEnvelope};
+                let unsupported_msg = if !request.artifact_mentions.is_empty() {
+                    "This command cannot receive artifacts"
+                } else {
+                    "This command cannot receive side chats"
+                };
                 let attributed_context = match &mut request.input {
                     PromptInputEnvelope::LiteralPrompt {
                         attributed_context, ..
@@ -984,14 +992,30 @@ impl DaemonHandle {
                     _ => {
                         return Err(CoreError::rejected(
                             RejectionCode::InvalidInput,
-                            "This command cannot receive artifacts",
+                            unsupported_msg,
                         ))
                     }
                 };
-                let blocks = self
-                    .resolve_artifact_mentions_for_project(&project, &request.artifact_mentions)
-                    .await?;
-                attributed_context.extend(blocks);
+                if !request.artifact_mentions.is_empty() {
+                    let blocks = self
+                        .resolve_artifact_mentions_for_project(&project, &request.artifact_mentions)
+                        .await?;
+                    attributed_context.extend(blocks);
+                }
+                if !request.btw_mentions.is_empty() {
+                    // Resolve btwMentions AFTER all other attributed blocks (including
+                    // artifact_mentions) are placed so they evenly split the remaining total
+                    // budget without causing long side chats to reject the message.
+                    let blocks = self
+                        .resolve_btw_mentions_for_project(
+                            principal,
+                            &project,
+                            &request.btw_mentions,
+                            attributed_context,
+                        )
+                        .await?;
+                    attributed_context.extend(blocks);
+                }
             }
         }
         if let acr_core::commands::PromptInputEnvelope::LiteralPrompt {
@@ -1585,6 +1609,7 @@ impl DaemonHandle {
                     expected_turn_id: None,
                     mentions: Vec::new(),
                     artifact_mentions: Vec::new(),
+                    btw_mentions: Vec::new(),
                 },
             )
             .await?;
@@ -1941,13 +1966,120 @@ impl DaemonHandle {
         Ok(blocks)
     }
 
-    /// Starts an ephemeral read-only `/btw` side chat or asks a follow-up in an existing one
-    /// (`request.btw_id`) without touching SQLite chat/operation state or blocking any active turn.
+    async fn resolve_btw_mentions_for_project(
+        &self,
+        principal: &Principal,
+        project_id: &str,
+        btw_mentions: &[acr_core::policy::BtwMention],
+        existing_blocks: &[acr_core::commands::AttributedContextBlock],
+    ) -> CoreResult<Vec<acr_core::commands::AttributedContextBlock>> {
+        if btw_mentions.len() > acr_core::policy::MAX_BTW_MENTIONS {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!(
+                    "btwMentions exceeds maximum of {} items",
+                    acr_core::policy::MAX_BTW_MENTIONS
+                ),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut unique_ids = Vec::with_capacity(btw_mentions.len());
+        for mention in btw_mentions {
+            acr_core::ids::validate_single_component_id("btwId", &mention.btw_id)?;
+            if seen.insert(mention.btw_id.clone()) {
+                unique_ids.push(mention.btw_id.clone());
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(unique_ids.len());
+        for btw_id in unique_ids {
+            let Some((btw_project_id, chat, entries_with_turns)) =
+                self.runtime.load_btw_chat_with_live(&btw_id).await?
+            else {
+                return Err(CoreError::rejected(
+                    RejectionCode::NotFound,
+                    format!("side chat `{btw_id}` not found"),
+                ));
+            };
+            if btw_project_id != project_id {
+                return Err(CoreError::rejected(
+                    RejectionCode::CrossProjectDenied,
+                    format!("side chat `{btw_id}` belongs to another project"),
+                ));
+            }
+            crate::runtime_manager::btw::authorize_btw_resource_scope(
+                principal,
+                &btw_project_id,
+                &chat.summary.seat_id,
+            )?;
+            resolved.push((btw_id, chat, entries_with_turns));
+        }
+
+        let mut used_bytes: usize = existing_blocks
+            .iter()
+            .map(|block| {
+                block
+                    .source_kind
+                    .len()
+                    .saturating_add(block.source_label.len())
+                    .saturating_add(block.content.len())
+            })
+            .sum();
+
+        let total_resolved = resolved.len();
+        let mut blocks = Vec::with_capacity(total_resolved);
+        for (idx, (btw_id, chat, entries_with_turns)) in resolved.into_iter().enumerate() {
+            let remaining_count = total_resolved - idx;
+            let remaining_total =
+                acr_core::policy::MAX_ATTRIBUTED_TOTAL_BYTES.saturating_sub(used_bytes);
+            let per_block_cap = acr_core::policy::MAX_ATTRIBUTED_BLOCK_BYTES
+                .min(remaining_total / remaining_count);
+
+            let source_kind = "btw_mention".to_string();
+            let mut source_label = if chat.summary.title.is_empty() {
+                btw_id
+            } else {
+                chat.summary.title
+            };
+            if per_block_cap >= source_kind.len()
+                && source_kind.len().saturating_add(source_label.len()) > per_block_cap
+            {
+                let mut max_label = per_block_cap - source_kind.len();
+                while max_label > 0 && !source_label.is_char_boundary(max_label) {
+                    max_label -= 1;
+                }
+                source_label.truncate(max_label);
+            }
+            let overhead = source_kind.len().saturating_add(source_label.len());
+            let content_budget = per_block_cap.saturating_sub(overhead);
+            let content = crate::runtime_manager::btw::format_btw_qa_context(
+                &entries_with_turns,
+                chat.summary.phase,
+                chat.summary.turn,
+                content_budget,
+                None,
+                true,
+            );
+            used_bytes = used_bytes
+                .saturating_add(overhead)
+                .saturating_add(content.len());
+            blocks.push(acr_core::commands::AttributedContextBlock {
+                source_kind,
+                source_label,
+                content,
+            });
+        }
+        Ok(blocks)
+    }
+
+    /// Starts a durable read-only `/btw` side chat or asks a follow-up in an existing one
+    /// (`request.btw_id`) without touching main-conversation `operations` / `chat_entries` or
+    /// blocking any active turn.
     pub async fn start_btw(
         &self,
         principal: &Principal,
         seat_id: &SeatId,
-        mut request: acr_core::btw::BtwStartRequest,
+        request: acr_core::btw::BtwStartRequest,
     ) -> CoreResult<acr_core::btw::BtwStartResult> {
         let seat = self
             .conversation_tool_seat(principal, seat_id, request.expected_daemon_epoch)
@@ -1963,20 +2095,27 @@ impl DaemonHandle {
             self.validate_mentions(principal, &seat.project_id, Some(&seat.seat_id), &request.mentions)
                 .await?;
         }
-        if !request.artifact_mentions.is_empty() {
+        let artifact_blocks_json = if !request.artifact_mentions.is_empty() {
             let blocks = self
                 .resolve_artifact_mentions_for_project(&seat.project_id, &request.artifact_mentions)
                 .await?;
             validate_attributed_context_caps(&blocks)?;
-            if !blocks.is_empty() {
-                let json = serde_json::to_string(&blocks)
-                    .map_err(|err| CoreError::Storage(err.to_string()))?;
-                request.prompt =
-                    acr_drivers::ndjson::compose_literal_prompt(trimmed, Some(&json));
+            if blocks.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&blocks)
+                        .map_err(|err| CoreError::Storage(err.to_string()))?,
+                )
             }
-        }
+        } else {
+            None
+        };
+        // Keep `request.prompt` untouched so saved entries, title, reopen background, and main-chat
+        // `btwMentions` all preserve the user's raw prompt text; `artifact_blocks_json` is merged
+        // into the driver prompt only.
         self.runtime
-            .start_btw_question(principal, &seat, request)
+            .start_btw_question(principal, &seat, request, artifact_blocks_json)
             .await
     }
 
@@ -1994,6 +2133,8 @@ impl DaemonHandle {
             acr_core::btw::BtwStartRequest {
                 prompt,
                 btw_id: None,
+                create: false,
+                replace_newest: false,
                 attachment_ids: Vec::new(),
                 mentions: Vec::new(),
                 artifact_mentions: Vec::new(),
@@ -2003,7 +2144,7 @@ impl DaemonHandle {
         .await
     }
 
-    /// Stops ONLY the active turn in an ephemeral `/btw` side chat; the fork stays open.
+    /// Stops ONLY the active turn in a `/btw` side chat; the side chat stays open.
     /// When `turn` is `Some(n)`, only cancels if the currently running turn matches `n`.
     pub async fn cancel_btw_question(
         &self,
@@ -2017,21 +2158,53 @@ impl DaemonHandle {
             .await
     }
 
-    /// The newest question of an open `/btw` side chat as one `BtwUpdated` event, so a client can
-    /// catch up after its connection was down.
+    /// Lists every open `/btw` side chat the caller may see, oldest first.
+    pub async fn list_btws(
+        &self,
+        principal: &Principal,
+    ) -> CoreResult<Vec<acr_core::btw::BtwSummary>> {
+        self.require_btw_read_principal(principal).await?;
+        self.runtime.list_btws(principal).await
+    }
+
+    /// Reads one open `/btw` side chat with every question and answer, oldest first (including
+    /// in-progress content if currently answering).
     pub async fn read_btw(
         &self,
         principal: &Principal,
         btw_id: &str,
-    ) -> CoreResult<crate::events::DaemonEvent> {
-        self.require_btw_write_principal(principal).await?;
+    ) -> CoreResult<acr_core::btw::BtwChat> {
+        self.require_btw_read_principal(principal).await?;
         self.runtime.read_btw(principal, btw_id).await
     }
 
-    /// Permanently closes an open ephemeral `/btw` side chat and removes its fork.
+    /// Permanently closes an open `/btw` side chat, deletes its persisted records, and removes
+    /// any live fork.
     pub async fn close_btw(&self, principal: &Principal, btw_id: &str) -> CoreResult<()> {
         self.require_btw_write_principal(principal).await?;
         self.runtime.close_btw(principal, btw_id).await
+    }
+
+    async fn require_btw_read_principal(&self, principal: &Principal) -> CoreResult<()> {
+        if !matches!(
+            principal,
+            Principal::Desktop | Principal::RemoteDevice { .. }
+        ) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "Reading side chats requires desktop or Companion authority",
+            ));
+        }
+        self.verify_remote_principal_active(principal).await?;
+        if let Principal::RemoteDevice { scopes, .. } = principal {
+            if !acr_core::policy::scopes_permit_action(scopes, "companion:read") {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    "Companion device grant lacks companion:read scope",
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn require_btw_write_principal(&self, principal: &Principal) -> CoreResult<()> {
@@ -4801,6 +4974,7 @@ mod command_catalog_tests {
                         expected_turn_id: None,
                         mentions: Vec::new(),
                         artifact_mentions: Vec::new(),
+                        btw_mentions: Vec::new(),
                     },
                 )
                 .await
@@ -5396,6 +5570,7 @@ mod acp_control_command_tests {
                         expected_turn_id: None,
                         mentions: Vec::new(),
                         artifact_mentions: Vec::new(),
+                        btw_mentions: Vec::new(),
                         attachment_ids: Vec::new(),
                     },
                 )

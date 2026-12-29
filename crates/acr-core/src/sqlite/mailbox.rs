@@ -1,5 +1,6 @@
 //! Agent mailbox storage and Whiteboard notices (GitHub issue #32). Writing a notice touches only
 //! `whiteboard_posts` and `agent_mailbox_items`: never the inbox, the prompt queue or a turn.
+//! Reading the mailbox also delivers the messages waiting in the inbox and marks quests seen.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -10,8 +11,8 @@ use crate::error::CoreResult;
 use crate::ids::SeatId;
 use crate::mailbox::{
     encode_cursor, render_notice_text, MailboxItem, MailboxKind, MailboxPage, MailboxQuery,
-    NewNotice, NoticeDelivery, NoticeNames, NoticeRetraction, WhiteboardNotice, MAILBOX_MAX_LIMIT,
-    MAILBOX_RETENTION_PER_SEAT,
+    MailboxUnread, NewNotice, NoticeDelivery, NoticeNames, NoticeRetraction, WhiteboardNotice, MAILBOX_MAX_LIMIT,
+    MAILBOX_RETENTION_PER_SEAT, MAILBOX_TASKS,
 };
 use crate::whiteboard::{WhiteboardChannel, WhiteboardPost};
 
@@ -60,7 +61,7 @@ impl SqliteStore {
     }
 
     /// Reads one newest-first page of the seat's mailbox. With `mark_read`, exactly the returned
-    /// unread items are marked read in the same transaction.
+    /// unread items, messages and quests are marked read in the same transaction.
     pub async fn read_mailbox(
         &self,
         seat_id: &SeatId,
@@ -123,9 +124,17 @@ impl SqliteStore {
                 item.read_at = Some(parse_rfc3339(&read_at)?);
             }
         }
-        let unread_count = unread_count_tx(&mut tx, seat_id).await?;
+        let (mut messages, mut tasks) = (Vec::new(), Vec::new());
+        if query.kind.is_none() && query.before_seq.is_none() && !is_silent(&mut tx, seat_id).await?
+        {
+            messages = Self::read_waiting_messages(&mut tx, seat_id, query.mark_read, now).await?;
+            tasks = Self::read_unseen_tasks(&mut tx, seat_id, MAILBOX_TASKS, query.mark_read).await?;
+        }
+        let unread_count = unread_tx(&mut tx, seat_id).await?.total();
         tx.commit().await.map_err(storage)?;
         Ok(MailboxPage {
+            messages,
+            tasks,
             items,
             unread_count,
             total_matching,
@@ -134,16 +143,35 @@ impl SqliteStore {
         })
     }
 
-    /// Unread notices in the seat's mailbox.
-    pub async fn mailbox_unread_count(&self, seat_id: &SeatId) -> CoreResult<i64> {
+    /// What the seat has not read in its mailbox.
+    pub async fn mailbox_unread(&self, seat_id: &SeatId) -> CoreResult<MailboxUnread> {
         let mut conn = self.pool.acquire().await.map_err(storage)?;
-        unread_count_tx(&mut conn, seat_id).await
+        unread_tx(&mut conn, seat_id).await
     }
 }
 
-async fn unread_count_tx(conn: &mut SqliteConnection, seat_id: &str) -> CoreResult<i64> {
-    sqlx::query_scalar(
+async fn unread_tx(conn: &mut SqliteConnection, seat_id: &str) -> CoreResult<MailboxUnread> {
+    let notices = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_mailbox_items WHERE seat_id = ? AND read_at IS NULL",
+    )
+    .bind(seat_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(storage)?;
+    if is_silent(conn, seat_id).await? {
+        return Ok(MailboxUnread { notices, ..MailboxUnread::default() });
+    }
+    Ok(MailboxUnread {
+        messages: SqliteStore::count_waiting_messages(conn, seat_id).await?,
+        tasks: SqliteStore::count_unseen_tasks(conn, seat_id).await?,
+        notices,
+    })
+}
+
+/// Silent agents get no messages and no Whiteboard, in the mailbox either.
+async fn is_silent(conn: &mut SqliteConnection, seat_id: &str) -> CoreResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM seat_instances WHERE seat_id = ? AND autonomy_mode = 'silent')",
     )
     .bind(seat_id)
     .fetch_one(conn)

@@ -1,18 +1,19 @@
 /** `/btw` composer route, side-question card, and desktop `/btw` workbench tab: runs beside a turn, never enters the chat or the queue. */
-import type { BtwStartResult, CampusSnapshot, CommandEntry, SeatInstance } from "@acr/shared-types";
+import type { BtwStartResult, CampusSnapshot, ChatWireEntry, CommandEntry, SeatInstance } from "@acr/shared-types";
 import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { DaemonClient } from "../../services";
 import type { BtwEntry, BtwUpdatedEvent } from "../../stores";
-import { appendPlainBtwUpdate, btwQuestionEntry, deliverBtwQuestion, settleBtwEntries } from "../../stores/btwConversation";
-import { askBtw, openBtwWorkbenchTab, useBtwStore, useGuildStore, useUiStore } from "../../stores";
+import { btwQuestionEntry, mergeBtwEntries, settleBtwEntries } from "../../stores/btwConversation";
+import { openBtw, useBtwStore, useGuildStore, useUiStore } from "../../stores";
 import { getClient, installClient } from "../../stores/guild/support";
 import { useWorkbenchTabMeta } from "../workbench/WorkbenchTabIcon";
 import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
 import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
 import type { WorkbenchTab } from "../workbench/workbenchTypes";
 import { BtwChatView } from "./BtwPanel";
+import { BtwStrip } from "./BtwStrip";
 import type { CommandMatch } from "./composer/composerModel";
 import { btwQuestionFor, btwQuestionText, seatSupportsBtw } from "./composer/composerModel";
 
@@ -35,16 +36,35 @@ interface EntryInput {
   error?: string;
   forkedFromSession?: boolean | null;
 }
+const wire = (seq: number, body: Partial<ChatWireEntry> & { kind: ChatWireEntry["kind"] }): ChatWireEntry =>
+  ({ id: `b1-${seq}`, seq, seatId: SEAT, projectId: "pod-btw", threadKey: SEAT, turnId: "b1", createdAt: AT, updatedAt: AT, turnStatus: "streaming", truncated: false, ...body }) as ChatWireEntry;
+const said = (text: string, tool?: string): ChatWireEntry[] => [
+  wire(1, { kind: "user", text: QUESTION, clientRequestId: null }),
+  ...(tool ? [wire(2, { kind: "tool_call", toolName: tool, input: "", output: null, succeeded: null })] : []),
+  ...(text ? [wire(3, { kind: "assistant", text, authorLabel: "Grok" })] : []),
+];
 const entry = ({ phase = "streaming", text = "", tool, error, forkedFromSession = true }: EntryInput): BtwEntry => {
   const asked = [btwQuestionEntry(1, QUESTION, AT)];
-  const answered = phase === "starting" ? asked : appendPlainBtwUpdate(deliverBtwQuestion(asked), { btwId: "b1", seatId: SEAT, deltaText: text, toolActivity: tool }, AT);
-  const settled = phase === "completed" || phase === "cancelled" || phase === "failed" ? settleBtwEntries(answered, phase, error ?? null, 1, AT) : answered;
-  return { btwId: "b1", seatId: SEAT, phase, entries: phase === "idle" ? [] : settled, asked: {}, readyMade: false, startedAt: AT, forkedFromSession, open: true, requestSeq: 1, chatSeq: 1, turn: 1, interrupted: false };
+  const answered = phase === "starting" ? asked : mergeBtwEntries(asked, said(text, tool));
+  const settled = phase === "completed" || phase === "cancelled" || phase === "failed" ? settleBtwEntries(answered, phase, error ?? null, AT) : answered;
+  return { btwId: "b1", seatId: SEAT, title: QUESTION, createdAt: AT, phase, entries: phase === "idle" ? [] : settled, asked: {}, startedAt: AT, forkedFromSession, requestSeq: 1, turn: 1, saved: phase !== "idle", loaded: true, loadError: null, interrupted: false };
 };
 
 const answer = (value: BtwEntry | null | undefined): string => (value?.entries ?? []).flatMap((item) => (item.kind === "message" && item.author === "agent" ? [item.text] : [])).join("|");
-const render = (value: BtwEntry): string =>
-  renderToStaticMarkup(<BtwChatView seat={SEAT_VIEW} entry={value} canAsk lead={null} actions={null} />);
+/** The server render reads the store's first state, so the side chat is put there. */
+const render = (value: BtwEntry, view: ReactElement = <BtwChatView btwId={value.btwId} seat={SEAT_VIEW} lead={null} />): string => {
+  const initial = useBtwStore.getInitialState();
+  const guild = useGuildStore.getInitialState();
+  const before = { byId: initial.byId, capabilities: guild.capabilities };
+  Object.assign(initial, { byId: { [value.btwId]: value } });
+  Object.assign(guild, { capabilities: { ...before.capabilities, btwQuestion: true } });
+  try {
+    return renderToStaticMarkup(view);
+  } finally {
+    Object.assign(initial, { byId: before.byId });
+    Object.assign(guild, { capabilities: before.capabilities });
+  }
+};
 
 export async function runBtwPanelTests(): Promise<{ passed: number }> {
   let passed = 0;
@@ -84,15 +104,19 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   const starting = render(entry({ phase: "starting" }));
   assert(starting.includes("Sending…") && starting.includes("Working…"), "a question on its way reads like a prompt on its way");
   const done = render(entry({ phase: "completed", text: "Done.", forkedFromSession: false }));
-  assert(done.includes("Fresh read-only") && done.includes("Start over") && !done.includes('aria-label="Stop"') && !done.includes("Working…"), "a settled answer takes a follow-up or starts over");
-  assert(!done.includes("Approval mode") && !done.includes("has ended"), "the seat's mode is not offered in the side chat");
+  assert(done.includes("Fresh read-only") && done.includes("Adds these questions") && done.includes('aria-label="New side chat"') && !done.includes('aria-label="Stop"') && !done.includes("Working…"), "a settled answer takes a follow-up, can be mentioned in the chat, and leaves room for another side chat");
+  assert(!done.includes("Approval mode"), "the seat's mode is not offered in the side chat");
   const idle = render(entry({ phase: "idle", forkedFromSession: null }));
-  assert(idle.includes("Ask a read-only side question…") && idle.includes("Ask Grok a side question") && !idle.includes("Start over") && !idle.includes("Read-only fork"), "an empty side chat invites the first question");
+  assert(idle.includes("Ask a read-only side question…") && idle.includes("Ask Grok a side question") && !idle.includes("Adds these questions") && !idle.includes("Read-only fork"), "an empty side chat invites the first question");
+  const list = render(entry({ text: "Part" }), <BtwStrip seatId={SEAT} />);
+  assert(list.includes('aria-label="Side chats"') && list.includes(QUESTION) && list.includes("Answering") && list.includes('aria-label="Close side chat"'), "the chat lists it with its question, says that it answers, and can close it");
+  assert(render(entry({ phase: "idle" }), <BtwStrip seatId={SEAT} />) === "" && render(entry({}), <BtwStrip seatId="seat-other" />) === "", "an empty side chat and another agent's are not in the list");
+  assert(render({ ...entry({ phase: "completed" }), entries: [], loaded: false }).includes("Loading"), "one known from the list only says that it loads");
+  assert(render({ ...entry({ phase: "completed" }), entries: [], loaded: false, loadError: "Seat is offline" }).includes("Seat is offline"), "one that cannot be read says why");
   const failed = render(entry({ phase: "failed", error: "Seat is offline" }));
   assert(failed.includes("role=\"alert\"") && failed.includes("Seat is offline") && failed.includes('aria-label="Retry"'), "a failed side question shows the chat's error card and Retry");
   const cancelled = render(entry({ phase: "cancelled", text: "Partial" }));
   assert(cancelled.includes("Partial") && cancelled.includes('aria-label="Retry"'), "a stopped answer keeps its partial text and can be asked again");
-  assert(render({ ...entry({ phase: "completed", text: "Done." }), phase: "ended" }).includes("This side chat has ended"), "an ended side chat says what the next question does");
   passed += 1;
 
   // Sending `/btw` while the seat's turn runs: an immediate side question, no turn, no chat entry.
@@ -100,9 +124,9 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   const client = {
     subscribe: () => () => undefined,
     dispose: () => undefined,
-    startBtwQuestion: (_seatId: string, request: { prompt: string }): Promise<BtwStartResult> => {
+    startBtwQuestion: (_seatId: string, request: { prompt: string; btwId: string }): Promise<BtwStartResult> => {
       calls.starts.push(request.prompt);
-      return Promise.resolve({ btwId: "ui-1", seatId: SEAT, forkedFromSession: true });
+      return Promise.resolve({ btwId: request.btwId, seatId: SEAT, forkedFromSession: true, turn: 1 });
     },
     cancelBtwQuestion: () => Promise.resolve({ cancelled: true }),
     submitPrompt: () => {
@@ -138,25 +162,24 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   try {
     const question = btwQuestionFor("/btw what does the retry do?", match("btw", "what does the retry do?"), on);
     assert(question !== null, "the draft routes to /btw");
-    askBtw(SEAT, question ?? "");
+    const btwId = useBtwStore.getState().startBtw(SEAT, question ?? "");
     await tick();
     const event: BtwUpdatedEvent = {
       kind: "btw_updated",
       daemonEpoch: 1 as BtwUpdatedEvent["daemonEpoch"],
-      btwId: "ui-1",
+      btwId,
       seatId: SEAT,
       phase: "completed",
-      finalText: "It retries three times.",
+      turn: 1,
+      entries: [wire(1, { kind: "user", text: "what does the retry do?", clientRequestId: null }), wire(3, { kind: "assistant", text: "It retries three times.", authorLabel: "Grok" })],
       forkedFromSession: true,
     };
     useGuildStore.getState().applyClientEvent(event);
-    const card = useBtwStore.getState().bySeat[SEAT];
+    const card = useBtwStore.getState().byId[btwId];
     assert(calls.starts.join() === "what does the retry do?", "the side question starts at once");
     assert(calls.submits === 0 && calls.invokes === 0, "no prompt is submitted and no slash command is invoked");
     assert(card?.phase === "completed" && answer(card) === "It retries three times.", "the daemon event reaches the card through the client event switch");
     assert(useGuildStore.getState().chatByThread === chatBefore && useGuildStore.getState().pendingSubmitByThread === pendingBefore, "the chat threads and pending turns are untouched");
-    askBtw(SEAT, "  ");
-    assert(calls.starts.length === 1 && useBtwStore.getState().bySeat[SEAT]?.open === true, "a bare /btw keeps the open card without a new call");
     passed += 1;
   } finally {
     useBtwStore.getState().resetAll();
@@ -164,20 +187,20 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
     if (previous) installClient(previous, () => undefined);
   }
 
-  // Desktop: `/btw` opens its own workbench tab, spacious and full height, and closing it cancels the answer.
-  const tabCalls = { starts: 0, cancels: [] as string[] };
+  // Desktop: every side chat opens its own workbench tab, and closing the tab leaves the answer running.
+  const tabCalls = { cancels: 0, closes: 0 };
   const tabClient = {
     subscribe: () => () => undefined,
     dispose: () => undefined,
-    startBtwQuestion: (): Promise<BtwStartResult> => {
-      tabCalls.starts += 1;
-      return Promise.resolve({ btwId: `tab-${tabCalls.starts}`, seatId: SEAT, forkedFromSession: true });
-    },
-    cancelBtwQuestion: (btwId: string) => {
-      tabCalls.cancels.push(btwId);
+    startBtwQuestion: (_seatId: string, request: { btwId: string }): Promise<BtwStartResult> => Promise.resolve({ btwId: request.btwId, seatId: SEAT, forkedFromSession: true, turn: 1 }),
+    cancelBtwQuestion: () => {
+      tabCalls.cancels += 1;
       return Promise.resolve({ cancelled: true });
     },
-    closeBtw: () => Promise.resolve(),
+    closeBtw: () => {
+      tabCalls.closes += 1;
+      return Promise.resolve();
+    },
   };
   const guildBefore = useGuildStore.getState();
   const uiBefore = useUiStore.getState();
@@ -189,58 +212,34 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   });
   const tabState = (): WorkbenchTab[] => useUiStore.getState().workbench.groups.flatMap((group) => group.tabs);
   try {
-    useUiStore.setState({ workbenchHosted: false, workbench: createInitialWorkbenchState() });
-    assert(!openBtwWorkbenchTab(SEAT) && tabState().length === 0, "the Pocket Companion shows it in place of the chat: no workbench tab");
-
-    useUiStore.setState({ workbenchHosted: true });
+    useUiStore.setState({ workbenchHosted: true, workbench: createInitialWorkbenchState() });
     useUiStore.getState().openWorkbenchTab({ kind: "seat_chat", seatId: SEAT, title: "Grok" }, { preview: false });
-    askBtw(SEAT, "Where is the retry limit set?");
-    assert(openBtwWorkbenchTab(SEAT) && openBtwWorkbenchTab(SEAT), "the desktop opens the seat's /btw tab");
+    const first = useBtwStore.getState().startBtw(SEAT, QUESTION);
+    openBtw(first);
+    const second = useBtwStore.getState().startBtw(SEAT, "And the backoff?");
+    openBtw(second);
     await tick();
-    assert(tabState().filter((tab) => tab.kind === "btw").length === 1, "asking again reuses the seat's one /btw tab");
-    const btwTab = tabState().find((tab) => tab.kind === "btw");
-    if (!btwTab) throw new Error("btwPanel: the /btw tab opened");
-    assert(btwTab.id === `btw:${SEAT}` && activeWorkbenchTab(useUiStore.getState().workbench)?.id === btwTab.id, "the /btw tab is focused");
+    assert(tabState().map((tab) => tab.id).join() === `seat:${SEAT},btw:${first},btw:${second}`, "a second /btw opens beside the first one");
+    const btwTab = tabState()[1]!;
+    useUiStore.getState().focusWorkbenchTab(useUiStore.getState().workbench.groups[0]!.id, btwTab.id);
+    assert(activeWorkbenchTab(useUiStore.getState().workbench)?.btwId === first, "both can be looked at");
 
-    useBtwStore.getState().applyBtwEvent({
-      kind: "btw_updated",
-      daemonEpoch: 1 as BtwUpdatedEvent["daemonEpoch"],
-      btwId: "tab-1",
-      seatId: SEAT,
-      phase: "streaming",
-      deltaText: "Retries: **3**",
-      toolActivity: "Read src/config.ts",
-      forkedFromSession: true,
-    });
-    const live = useBtwStore.getState().bySeat[SEAT] ?? null;
-    assert(live?.phase === "streaming" && answer(live) === "Retries: **3**", "the answer streams into the seat's entry");
-    const group = useUiStore.getState().workbench.groups[0]!;
-    const pane = render(live!);
-    const questionAt = pane.indexOf(QUESTION);
+    const live = entry({ text: "Retries: **3**", tool: "Read src/config.ts" });
+    assert(answer(live) === "Retries: **3**", "the answer streams into the side chat");
+    const pane = render(live);
+    const questionAt = pane.indexOf(`>${QUESTION}`);
     const toolAt = pane.indexOf("Read src/config.ts");
     assert(questionAt > 0 && toolAt > questionAt && pane.indexOf("<strong") > toolAt && pane.includes("Working…"), "question, tool call, answer and the running row follow each other in the chat timeline");
     assert(pane.includes("Ask a follow-up…"), "the message box is docked at the bottom");
-    const label = renderToStaticMarkup(<TabLabel tab={btwTab} />);
-    assert(label.includes("/btw · Grok"), "the tab reads /btw · <seat>");
+    const label = renderToStaticMarkup(<TabLabel tab={{ ...btwTab, title: "Grok" }} />);
+    assert(label.includes("/btw · Grok"), "a tab without a question reads /btw · <seat>");
 
     const chatBefore = useGuildStore.getState().chatByThread;
-    useUiStore.getState().closeWorkbenchTab(group.id, btwTab.id);
-    assert(tabCalls.cancels.length === 0 && tabState().some((tab) => tab.id === btwTab.id), "closing a side chat with a question asks first");
-    useBtwStore.getState().answerClose(false);
-    assert(tabState().some((tab) => tab.id === btwTab.id) && useBtwStore.getState().bySeat[SEAT] !== undefined, "Cancel keeps the tab and its answer");
-    useUiStore.getState().closeWorkbenchTab(group.id, btwTab.id);
-    useBtwStore.getState().answerClose(true);
-    assert(tabCalls.cancels.join() === "tab-1", "closing the tab stops the running side question");
-    assert(useBtwStore.getState().bySeat[SEAT] === undefined, "closing the tab clears the side question");
-    assert(tabState().map((tab) => tab.kind).join() === "seat_chat", "the conversation tab stays");
-    assert(useGuildStore.getState().chatByThread === chatBefore, "the chat history is never touched");
-
-    askBtw(SEAT, "And the backoff?");
-    openBtwWorkbenchTab(SEAT);
-    await tick();
     useUiStore.getState().closeOtherWorkbenchTabs(useUiStore.getState().workbench.groups[0]!.id, `seat:${SEAT}`);
-    useBtwStore.getState().answerClose(true);
-    assert(useBtwStore.getState().bySeat[SEAT] === undefined && tabCalls.cancels.join() === "tab-1,tab-2", "Close Others on the menu cancels it too");
+    assert(tabState().map((tab) => tab.kind).join() === "seat_chat" && useBtwStore.getState().closing === null, "the tabs close without asking");
+    const { byId } = useBtwStore.getState();
+    assert(byId[first] !== undefined && byId[second] !== undefined && tabCalls.cancels + tabCalls.closes === 0, "the side chats stay, and so do their running answers");
+    assert(useGuildStore.getState().chatByThread === chatBefore, "the chat history is never touched");
     passed += 1;
   } finally {
     useBtwStore.getState().resetAll();
