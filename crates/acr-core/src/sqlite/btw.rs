@@ -3,12 +3,13 @@
 //! streaming).
 
 use chrono::{DateTime, Utc};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 use crate::btw::{BtwChat, BtwPhase, BtwSummary};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ProjectId, SeatId};
-use crate::sqlite::chat::ChatEntry;
+use crate::policy::BtwMention;
+use crate::sqlite::chat::{ChatBtwMention, ChatEntry};
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
@@ -91,6 +92,31 @@ fn phase_sql_str(phase: BtwPhase) -> CoreResult<String> {
         ));
     }
     enum_str(&phase)
+}
+
+/// The mentioned side chats with their titles, once each. A message keeps this copy, so it can name
+/// a side chat that is closed later.
+pub(super) async fn name_btw_mentions(
+    conn: &mut SqliteConnection,
+    mentions: &[BtwMention],
+) -> CoreResult<Vec<ChatBtwMention>> {
+    let mut named: Vec<ChatBtwMention> = Vec::with_capacity(mentions.len());
+    for BtwMention { btw_id } in mentions {
+        if named.iter().any(|mention| mention.btw_id == *btw_id) {
+            continue;
+        }
+        let title: Option<String> =
+            sqlx::query_scalar("SELECT title FROM btw_chats WHERE btw_id = ?")
+                .bind(btw_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(storage)?;
+        named.extend(title.map(|title| ChatBtwMention {
+            btw_id: btw_id.clone(),
+            title,
+        }));
+    }
+    Ok(named)
 }
 
 impl SqliteStore {
@@ -514,6 +540,9 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::PromptInputEnvelope;
+    use crate::domain::DispatchTarget;
+    use crate::policy::{OperationAdmissionRequest, Principal};
     use crate::sqlite::chat::{ChatContent, ChatTurnStatus, ChatUserDelivery};
     use std::path::Path;
 
@@ -541,6 +570,7 @@ mod tests {
                 text: text.into(),
                 client_request_id: None,
                 delivery: Some(ChatUserDelivery::Delivered),
+                btw_mentions: Vec::new(),
             },
         }
     }
@@ -626,6 +656,58 @@ mod tests {
         assert_eq!(loaded.summary.turn, 2);
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].id, u2.id);
+
+        // A message that mentions it names it for good, also after it is closed.
+        let mention = |id: &str| BtwMention { btw_id: id.into() };
+        let op_id = store
+            .admit_operation(
+                &Principal::Desktop,
+                &OperationAdmissionRequest {
+                    client_request_id: "req-mention".into(),
+                    target: DispatchTarget::Seat {
+                        seat_id: "seat-claude-lead".into(),
+                    },
+                    input: PromptInputEnvelope::LiteralPrompt {
+                        text: "Use the side chat".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                    btw_mentions: vec![mention(btw_id), mention(btw_id), mention("btw-gone")],
+                    attachment_ids: Vec::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .ack
+            .operation_id;
+        store.delete_btw_chat(btw_id).await.unwrap().unwrap();
+        let sent = store.chat_user_entry(&op_id).await.unwrap().unwrap();
+        let ChatContent::User { btw_mentions, .. } = &sent.content else {
+            panic!("expected the user message");
+        };
+        assert_eq!(
+            *btw_mentions,
+            [ChatBtwMention {
+                btw_id: btw_id.into(),
+                title: "Second Q".into(),
+            }]
+        );
+        store
+            .create_btw_chat(&NewBtwChatRecord {
+                btw_id,
+                seat_id: "seat-gpt-lead",
+                project_id: "proj-starter-guild",
+                title: "First Q",
+                forked_from_session: true,
+                next_seq: 1,
+                user_entry: &u1,
+                attachment_ids: &[],
+                now,
+            })
+            .await
+            .unwrap();
 
         // Cascade delete when seat is deleted.
         sqlx::query("DELETE FROM seat_instances WHERE seat_id = 'seat-gpt-lead'")

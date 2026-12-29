@@ -57,6 +57,7 @@ import type {
 } from "../../campus/types";
 import type { ArtifactDraftRef, BtwDraftRef, DraftImageAnnotation, DraftLineComment } from "../../features/inspector/composer/drafts";
 import type { Conversation } from "../../features/shared/conversations";
+import type { ParkedCli } from "../selectors";
 import type {
   ApprovalDeliveryOutcome,
   BuildEditRequest,
@@ -223,7 +224,10 @@ export interface GuildSeatActions {
   setSeatApprovalMode: (seatId: SeatId, mode: ApprovalMode) => Promise<void>;
   setSeatAutonomyMode: (seatId: SeatId, mode: AutonomyMode) => Promise<void>;
   setSeatAwake: (seatId: SeatId, awake: boolean) => Promise<void>;
-  stopSeatBackgroundTasks: (seatId: SeatId) => Promise<void>;
+  /** Closes this CLI, which a seat keeps open between turns, with every background task in it. A newer one stays open. */
+  releaseCli: (seatId: SeatId, cli: ParkedCli) => Promise<void>;
+  /** Closes these CLIs so an action that needs their folder or session can run. Closes none and says so (false) while one is at work. */
+  releaseIdleClis: (seatIds: readonly SeatId[]) => Promise<boolean>;
   /** Stop the turn of one conversation, or without one the turn the seat runs in any of them. */
   interruptSeat: (seatId: SeatId, conversation?: Conversation) => Promise<void>;
   /** Whether a stopped turn continues when the usage limit resets. Shows at once; reverts if the daemon refuses. */

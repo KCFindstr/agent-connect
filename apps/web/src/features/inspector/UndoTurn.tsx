@@ -6,10 +6,11 @@ import { useEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
-import { useGuildStore, useRuntime, useUiStore } from "../../stores";
+import { useGuildStore, useOpenClis, useRuntime, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { GuildButton, GuildModal, GuildToggle, GuildTooltip, pushToast } from "../../ui";
 import { MESSAGE_ACTION_BTN_CLASS, MESSAGE_ACTION_BTN_DISABLED_CLASS } from "../shared/ChatEntryCard";
+import { ReleaseCliNote } from "../shared/ReleaseCliNote";
 import { draftKey, restoreDraftText } from "./composer/drafts";
 import type { ChangedSince } from "./undoModel";
 import { CHANGES_LIMIT, changedSince, conversationOnly } from "./undoModel";
@@ -118,6 +119,8 @@ function UndoDialog({ seat, point, support, onClose }: { seat: SeatInstance; poi
   const [files, setFiles] = useState(canFiles);
   const [busy, setBusy] = useState(false);
   const epoch = useGuildStore((state) => state.confirmedEpoch);
+  const clis = useOpenClis([seat.seatId]);
+  const releaseIdleClis = useGuildStore((state) => state.releaseIdleClis);
   const review = (turnId: string | null): void => {
     onClose();
     openInspector(seat.seatId, { tab: "artifacts", turnId });
@@ -126,6 +129,8 @@ function UndoDialog({ seat, point, support, onClose }: { seat: SeatInstance; poi
     if (epoch === null) return;
     setBusy(true);
     try {
+      // A CLI that is open holds the conversation in memory, so it has to go first.
+      if (!(await releaseIdleClis([seat.seatId]))) return;
       const result = await getClient().rewindSeat({ seatId: seat.seatId, turnId: point.turnId, conversation, files, expectedDaemonEpoch: epoch });
       if (result.outcome === "rewound" || result.outcome === "partial") {
         if (conversation) {
@@ -173,7 +178,7 @@ function UndoDialog({ seat, point, support, onClose }: { seat: SeatInstance; poi
           <GuildButton variant="ghost" onClick={onClose}>
             {t("common.cancel")}
           </GuildButton>
-          <GuildButton variant="rose" leadingIcon={<Undo2 />} disabled={busy || (!conversation && !files)} onClick={() => void undo()}>
+          <GuildButton variant="rose" leadingIcon={<Undo2 />} disabled={busy || clis.busy.length > 0 || (!conversation && !files)} onClick={() => void undo()}>
             {t("undo.confirm")}
           </GuildButton>
         </>
@@ -186,6 +191,7 @@ function UndoDialog({ seat, point, support, onClose }: { seat: SeatInstance; poi
         {canConversation && !together && !onlyConversation ? <GuildToggle checked={conversation} onChange={setConversation} label={t("undo.conversation")} description={t("undo.conversation.hint")} /> : null}
         {canFiles && !together ? <GuildToggle checked={files} onChange={setFiles} label={t("undo.files")} description={t("undo.files.hint")} /> : null}
         {onlyConversation ? <FilesStayNote cli={t(`settings.harness.name.${seat.harness}`)} changed={changed} onReview={reviewing ? review : null} /> : null}
+        <ReleaseCliNote {...clis} />
       </div>
     </GuildModal>
   );

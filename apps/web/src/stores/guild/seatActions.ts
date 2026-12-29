@@ -4,6 +4,7 @@ import type {
   ApprovalId,
   ApprovalModeOutcome,
   ClientRequestId,
+  ConnectionId,
   RejectionCode,
   SeatId,
   SeatInstance,
@@ -45,6 +46,8 @@ import {
   findPod,
   findRuntime,
   findSeat,
+  isCliOpen,
+  parkedCli,
   viewMatchesApproval,
 } from "../selectors";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
@@ -97,6 +100,16 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
     if (get().capabilities[key]) return true;
     reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("errors.unsupported", { operation })));
     return false;
+  };
+
+  const closeCli = async (seatId: SeatId, connectionId: ConnectionId, idleOnly: boolean): Promise<boolean> => {
+    try {
+      await getClient().stopSeatBackgroundTasks(seatId, connectionId, idleOnly);
+      return true;
+    } catch (error) {
+      reportError(error, findSeat(get().snapshot, seatId)?.displayName);
+      return false;
+    }
   };
 
   /**
@@ -365,13 +378,22 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       await optimisticSeat(seatId, { userAsleep: !awake }, (client) => client.setSeatAwake(seatId, awake));
     },
 
-    stopSeatBackgroundTasks: async (seatId) => {
-      if (!capable("seatLifecycle", translateCurrent("chat.backgroundTasks.stopAll"))) return;
-      try {
-        await getClient().stopSeatBackgroundTasks(seatId);
-      } catch (err) {
-        reportError(err, translateCurrent("chat.backgroundTasks.stopAll"));
+    // Work the person was not told about, because it began since, makes the daemon refuse.
+    releaseCli: async (seatId, { connectionId, busy }) => {
+      if (capable("seatLifecycle", translateCurrent("cli.release"))) await closeCli(seatId, connectionId, !busy);
+    },
+
+    releaseIdleClis: async (seatIds) => {
+      const open = seatIds.map((seatId) => findRuntime(get().snapshot, seatId)).filter(isCliOpen);
+      const idle = open.map((runtime) => ({ seatId: runtime.seatId, cli: parkedCli(runtime) })).filter(({ cli }) => cli?.busy === false);
+      if (idle.length < open.length) {
+        reportError(new DaemonClientError("CONFLICT", translateCurrent("errors.code.CONFLICT")));
+        return false;
       }
+      for (const { seatId, cli } of idle) {
+        if (cli && !(await closeCli(seatId, cli.connectionId, true))) return false;
+      }
+      return true;
     },
 
     interruptSeat: async (seatId, conversation) => {

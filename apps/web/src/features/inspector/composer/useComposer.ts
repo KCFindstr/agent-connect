@@ -93,6 +93,7 @@ import {
   subscribeStashedDraft,
 } from "./promptHistory";
 import { recordRecentCommand, getRecentCommands } from "./recentCommands";
+import { isOnEdgeRow } from "./textRows";
 import { useAttachments } from "./useAttachments";
 import { useProjectFiles } from "./useProjectFiles";
 
@@ -867,8 +868,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
       const selectionStart = event.currentTarget.selectionStart ?? 0;
       const selectionEnd = event.currentTarget.selectionEnd ?? selectionStart;
       if (event.key === "ArrowUp") {
-        const onFirstLine = selectionStart === selectionEnd && !value.slice(0, selectionStart).includes("\n");
-        if (value.length === 0 || onFirstLine) {
+        if (value.length === 0 || (selectionStart === selectionEnd && isOnEdgeRow(event.currentTarget, selectionStart, "first"))) {
           const history = getPromptHistory(threadKey, getDevicePref("chat.historySize"));
           if (history.length > 0) {
             event.preventDefault();
@@ -889,7 +889,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
         }
       } else {
         const currentIndex = historyIndexRef.current;
-        if (currentIndex !== null && selectionStart === selectionEnd && !value.slice(selectionEnd).includes("\n")) {
+        if (currentIndex !== null && selectionStart === selectionEnd && isOnEdgeRow(event.currentTarget, selectionEnd, "last")) {
           event.preventDefault();
           const history = getPromptHistory(threadKey, getDevicePref("chat.historySize"));
           if (currentIndex + 1 < history.length) {

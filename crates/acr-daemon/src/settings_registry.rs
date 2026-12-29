@@ -170,6 +170,7 @@ pub fn default_active_settings() -> ActiveSettingSpecs {
     active.enable_global("remote.maxConnections");
 
     // Runtime & process management (wired in runtime_manager, acr-drivers, harness_health.rs).
+    active.enable_global("runtime.memorySaver");
     active.enable_global("runtime.idleSeconds");
     active.enable_global("runtime.steerAckSeconds");
     active.enable_global("runtime.portStart");
@@ -858,6 +859,7 @@ mod tests {
             "review.prompt",
             "desktop.installOnQuit",
             "remote.maxConnections",
+            "runtime.memorySaver",
             "runtime.idleSeconds",
             "runtime.steerAckSeconds",
             "runtime.portStart",

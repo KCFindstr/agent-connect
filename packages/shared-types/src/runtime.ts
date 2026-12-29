@@ -313,6 +313,16 @@ export interface SeatRuntimeSnapshot {
   workspace?: SeatWorkspaceView | null;
   nextScheduledWakeAt?: IsoTimestamp | null;
   quotaResume?: QuotaResume | null;
+  /** Work of any kind waits until the user closes the open CLI, because new settings need a new one. */
+  cliRestartPending?: boolean;
+}
+
+export interface StopSeatBackgroundTasksRequest {
+  /** The connection the person saw; a newer one is never closed by a late request. */
+  expectedConnectionId: ConnectionId;
+  /** Refused while the CLI still has a turn, background tasks, or approvals of its own. */
+  idleOnly: boolean;
+  expectedDaemonEpoch: DaemonEpoch;
 }
 
 export type WorkspaceKind = "repository" | "worktree" | "app_folder";

@@ -151,6 +151,11 @@ export function runChatHistoryTests(): number {
   check(upsertThreadEntry(reconciled, threadKey, { ...optimistic, delivery: "queued" })[threadKey]?.[0]?.id === user.id, "an admission ack cannot replace an already settled prompt");
   check(mergeThreads({ [threadKey]: [settled] }, local)[threadKey]?.length === 1, "history hydration also reconciles the prompt");
   check(settled.seq === user.seq, "chatEntryForUi preserves positive finite seq");
+  const btwMentions = [{ btwId: "btw-1", title: "Why three?" }];
+  const mentioning: ChatWireEntry = { ...user, btwMentions };
+  const mentioned = chatEntryForUi(mentioning);
+  check(mentioned.kind === "message" && mentioned.btwMentions === btwMentions && isChatEntry(mentioning), "a sent message names the side chats that went along");
+  check(isChatEntry(user) && !isChatEntry({ ...user, btwMentions: [{ btwId: "btw-1" }] }), "a side chat without a title is refused, none at all is fine");
 
   // Timeline ordering: seq takes precedence over timestamps, and whole-second Z sorts before fractional .123Z.
   const earlierSeqLaterClock = chatEntryForUi({ ...user, id: "seq-10", seq: 10, createdAt: "2026-12-02T00:00:05.000Z" });

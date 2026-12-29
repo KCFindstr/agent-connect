@@ -7,7 +7,7 @@ import { useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { SeatRelocationStrategy } from "../../services";
-import { findPod, findRuntime, findSeat, isSeatActive, useGuildStore, useUiStore } from "../../stores";
+import { findPod, findRuntime, findSeat, isSeatActive, parkedCli, useGuildStore, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 
 /** True when the seat is running a turn or waiting on an approval, so Summary Fork would conflict. */
@@ -25,13 +25,15 @@ interface OptionProps {
   icon: LucideIcon;
   title: string;
   description: string;
+  hint?: string | null;
+  /** Why it cannot be chosen now. */
   note?: string | null;
   disabled?: boolean;
   busy: boolean;
   onChoose: () => void;
 }
 
-function MoveOption({ icon: Icon, title, description, note, disabled = false, busy, onChoose }: OptionProps): ReactElement {
+function MoveOption({ icon: Icon, title, description, hint, note, disabled = false, busy, onChoose }: OptionProps): ReactElement {
   return (
     <button
       type="button"
@@ -48,6 +50,7 @@ function MoveOption({ icon: Icon, title, description, note, disabled = false, bu
       <span className="min-w-0">
         <span className="pcr-display block text-[14px] text-ink">{title}</span>
         <span className="block text-[12.5px] leading-snug text-ink-soft">{description}</span>
+        {hint ? <span className="mt-1 block text-[12px] leading-snug text-ink-soft">{hint}</span> : null}
         {note ? <span className="mt-1 block text-[12px] font-bold text-rose-deep">{note}</span> : null}
       </span>
     </button>
@@ -61,6 +64,7 @@ export function SeatMoveConfirmModal(): ReactElement {
   const cancelSeatMove = useUiStore((state) => state.cancelSeatMove);
   const snapshot = useGuildStore((state) => state.snapshot);
   const relocateSeat = useGuildStore((state) => state.relocateSeat);
+  const releaseIdleClis = useGuildStore((state) => state.releaseIdleClis);
   const [busy, setBusy] = useState<SeatRelocationStrategy | null>(null);
   const seat = findSeat(snapshot, request?.seatId ?? null);
   const fromPod = findPod(snapshot, seat?.projectId ?? null);
@@ -81,7 +85,8 @@ export function SeatMoveConfirmModal(): ReactElement {
   const runtime = findRuntime(snapshot, seat?.seatId ?? null);
   const active = seat ? isSeatActive(seat, runtime) : false;
   const seatBusy = isSeatBusyForFork(runtime);
-  const forkUnavailable = targetUnavailable || seatBusy;
+  const cli = parkedCli(runtime);
+  const forkUnavailable = targetUnavailable || seatBusy || cli?.busy === true;
   const close = (): void => {
     if (busy !== null) return;
     cancelSeatMove();
@@ -89,15 +94,15 @@ export function SeatMoveConfirmModal(): ReactElement {
 
   const choose = async (strategy: SeatRelocationStrategy): Promise<void> => {
     if (!request || busy !== null || targetUnavailable) return;
-    if (strategy === "summary_fork" && seatBusy) return;
+    if (strategy === "summary_fork" && forkUnavailable) return;
     const origin = request;
     setBusy(strategy);
-    const ok = await relocateSeat({
+    const ok = (strategy !== "summary_fork" || (await releaseIdleClis([origin.seatId]))) && (await relocateSeat({
       seatId: origin.seatId,
       targetProjectId: origin.targetProjectId,
       targetObjectId: origin.targetObjectId ?? null,
       strategy,
-    });
+    }));
     setBusy(null);
     // Only dismiss if this exact request is still active (never race a newer confirmation dialog).
     if (ok && useUiStore.getState().seatMoveRequest === origin) {
@@ -106,7 +111,7 @@ export function SeatMoveConfirmModal(): ReactElement {
   };
 
   const targetNote = targetOccupant ? t("dragGuard.occupied", { name: targetOccupant.displayName }) : null;
-  const forkNote = targetNote ?? (seatBusy ? t("dragGuard.fork.busy") : null);
+  const forkNote = targetNote ?? (seatBusy ? t("dragGuard.fork.busy") : cli?.busy ? t("cli.release.wait", { names: seat?.displayName ?? "" }) : null);
 
   return (
     <GuildModal open={request !== null} onClose={close} size="md" title={t("dragGuard.title")} subtitle={t("dragGuard.subtitle")} tone="sky">
@@ -130,6 +135,7 @@ export function SeatMoveConfirmModal(): ReactElement {
             icon={GitFork}
             title={t("dragGuard.fork.title")}
             description={t("dragGuard.fork.description", { from: fromPod.name, to: toPod.name })}
+            hint={cli && !forkUnavailable ? t("cli.release.first", { names: seat.displayName }) : null}
             note={forkNote}
             disabled={forkUnavailable}
             busy={busy !== null}

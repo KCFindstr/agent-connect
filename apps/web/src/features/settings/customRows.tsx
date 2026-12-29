@@ -1,7 +1,7 @@
 /** Rows that need more than one value or a control of their own. */
 import type { CliEnvVar, HarnessKind, ModelDefault, ModelDefaults, PromptPredictionCapability } from "@acr/shared-types";
 import type { ComponentType, ReactElement } from "react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -9,12 +9,12 @@ import { PERSONA_LIMITS, cleanText, limitText } from "../../persona";
 import { toDaemonClientError } from "../../services";
 import { isPredictionEnabled, useGuildStore, usePromptPredictionStore, withPredictionChoice } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { GuildButton, GuildPopover, GuildTextField } from "../../ui";
+import { GuildButton, GuildTextField } from "../../ui";
 import { ChainList } from "../chains";
 import { useClientQuery } from "../shared/useClientQuery";
 import { LightingChoices, ThemeChoices } from "./AppearanceChoices";
+import { ConfirmSwitchTile } from "./ConfirmSwitchTile";
 import { NoticeKindChoices } from "./NoticeKindChoices";
-import { SwitchTile } from "./SettingRow";
 import { SoundChoicesList } from "./SoundChoicesList";
 import type { RowContext } from "./boundRows";
 import { useChimeConfig } from "./boundRows";
@@ -83,42 +83,18 @@ function PredictionSwitch({ capability }: { capability: PromptPredictionCapabili
   const settings = useGuildStore((state) => state.settings);
   const canEdit = useGuildStore((state) => state.capabilities.settingsEdit);
   const updateSettings = useGuildStore((state) => state.updateSettings);
-  const anchorRef = useRef<HTMLDivElement>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  const [confirming, setConfirming] = useState(false);
   const name = t(`settings.harness.name.${capability.harness}`);
-  const save = (enabled: boolean): void => {
-    setConfirming(false);
-    void updateSettings({ promptPredictions: withPredictionChoice(settings?.promptPredictions, capability, enabled) });
-  };
   return (
-    <div ref={anchorRef} className="grid min-w-0">
-      <SwitchTile
-        id={id}
-        icon={TILE_ICONS["cli.prediction"]}
-        label={t("setting.cli.prediction")}
-        hint={t("setting.cli.prediction.hint")}
-        checked={isPredictionEnabled(capability, settings)}
-        disabled={settings === null || !canEdit}
-        onChange={(enabled) => (enabled && capability.confirmUsage ? setConfirming(true) : save(enabled))}
-      />
-      <GuildPopover open={confirming} onClose={() => setConfirming(false)} anchorRef={anchorRef} initialFocusRef={cancelRef} align="end" label={t("settings.prediction.confirm.title", { name })} className="w-[19rem] max-w-[calc(100vw-1rem)]">
-        <div className="flex flex-col gap-2.5 p-3">
-          <div className="flex flex-col gap-1">
-            <p className="pcr-display text-[13px] leading-snug text-ink">{t("settings.prediction.confirm.title", { name })}</p>
-            <p className="text-[12px] leading-snug text-ink-soft">{t("settings.prediction.confirm.body")}</p>
-          </div>
-          <div className="flex flex-wrap items-center justify-end gap-1.5">
-            <GuildButton ref={cancelRef} size="xs" variant="ghost" onClick={() => setConfirming(false)}>
-              {t("common.cancel")}
-            </GuildButton>
-            <GuildButton size="xs" variant="gold" onClick={() => save(true)}>
-              {t("settings.prediction.confirm.action")}
-            </GuildButton>
-          </div>
-        </div>
-      </GuildPopover>
-    </div>
+    <ConfirmSwitchTile
+      id={id}
+      icon={TILE_ICONS["cli.prediction"]}
+      label={t("setting.cli.prediction")}
+      hint={t("setting.cli.prediction.hint")}
+      checked={isPredictionEnabled(capability, settings)}
+      disabled={settings === null || !canEdit}
+      confirm={capability.confirmUsage ? { title: t("settings.prediction.confirm.title", { name }), body: t("settings.prediction.confirm.body"), action: t("settings.prediction.confirm.action") } : null}
+      onChange={(enabled) => void updateSettings({ promptPredictions: withPredictionChoice(settings?.promptPredictions, capability, enabled) })}
+    />
   );
 }
 

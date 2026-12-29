@@ -6,6 +6,7 @@ import type {
   ApprovalRecord,
   CampusSnapshot,
   ChildAddressHandle,
+  ConnectionId,
   DispatchTarget,
   GuildSettings,
   HarnessKind,
@@ -67,9 +68,51 @@ export function seatsInPod(snapshot: CampusSnapshot | null, projectId: ProjectId
   return liveSeats(snapshot).filter((seat) => seat.projectId === projectId);
 }
 
-/** A seat counts as active while its transport is up and it is neither stopped nor asleep. */
+function runsTurn(runtime: SeatRuntimeSnapshot): boolean {
+  return runtime.activeOperation !== null || Boolean(runtime.activeAutonomousTurnId);
+}
+
+/** What a CLI goes on with between turns, all of which ends when it closes. */
+export interface BackgroundWork {
+  tasks: number;
+  subagents: number;
+  approvals: number;
+}
+
+/** A finished subagent stays listed as idle and does not count. */
+export function backgroundWork(runtime: SeatRuntimeSnapshot | null): BackgroundWork {
+  return {
+    tasks: (runtime?.backgroundTasks ?? []).filter(({ status }) => status === "running" || status === "waiting").length,
+    subagents: (runtime?.subagents ?? []).filter(({ lifecycleState }) => lifecycleState !== "idle").length,
+    approvals: (runtime?.pendingApprovals ?? []).filter(({ state }) => state === "pending").length,
+  };
+}
+
+function hasBackgroundWork(runtime: SeatRuntimeSnapshot): boolean {
+  const { tasks, subagents, approvals } = backgroundWork(runtime);
+  return tasks + subagents + approvals > 0;
+}
+
+export function isCliOpen(runtime: SeatRuntimeSnapshot | null): runtime is SeatRuntimeSnapshot {
+  return runtime?.transport === "connected" || runtime?.transport === "starting";
+}
+
+export interface ParkedCli {
+  connectionId: ConnectionId;
+  /** It still has background work, so only an explicit stop may close it. */
+  busy: boolean;
+}
+
+/** The CLI an agent keeps open between turns. Null during a turn and when no CLI is open. */
+export function parkedCli(runtime: SeatRuntimeSnapshot | null): ParkedCli | null {
+  if (runtime === null || runtime.transport !== "connected" || runsTurn(runtime)) return null;
+  const { connectionId } = runtime.fence;
+  return connectionId ? { connectionId, busy: hasBackgroundWork(runtime) } : null;
+}
+
+/** A seat counts as active while its CLI does something. A CLI that only stays open does not count. */
 export function isSeatActive(seat: SeatInstance, runtime: SeatRuntimeSnapshot | null): boolean {
-  return !seat.userPaused && !seat.userAsleep && runtime?.transport === "connected";
+  return !seat.userPaused && !seat.userAsleep && runtime?.transport === "connected" && (runsTurn(runtime) || hasBackgroundWork(runtime));
 }
 
 export function activeSeatCounts(snapshot: CampusSnapshot | null, projectId?: ProjectId): { active: number; total: number } {

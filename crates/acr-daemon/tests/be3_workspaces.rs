@@ -739,6 +739,43 @@ async fn without_worktrees_uses_the_folder_directly_and_keeps_a_worktree_a_seat_
 }
 
 #[tokio::test]
+async fn releasing_a_resident_cli_frees_its_worktree_before_the_reply() {
+    let fx = boot_with(vec![
+        Arc::new(FakeDriver::new(HarnessKind::ClaudeCode)),
+        Arc::new(FakeDriver::new(HarnessKind::Codex).with_idle_reuse()),
+    ])
+    .await;
+    let repo = fx.repo();
+    make_repo(&repo);
+    fx.bind(&repo).await;
+    fx.set_use_worktrees(true).await;
+    fx.run(CLAUDE, "main").await;
+    let op = fx.prompt(GPT, "resident").await.unwrap();
+    fx.reach(&op, OperationState::Completed).await;
+    let tree = fx.worktrees().await.remove(0);
+    assert!(tree.in_use);
+    let connection = fx
+        .daemon
+        .store()
+        .get_operation(&op)
+        .await
+        .unwrap()
+        .connection_id
+        .unwrap();
+    fx.daemon
+        .stop_seat_background_tasks(&LOCAL, GPT, &connection, true, fx.daemon.daemon_epoch())
+        .await
+        .unwrap();
+    // Reuse the very same confirmation, with no delay or retry for lease cleanup.
+    fx.daemon
+        .remove_worktree(&LOCAL, fx.removal(&tree))
+        .await
+        .unwrap();
+    assert!(fx.worktrees().await.is_empty());
+    fx.daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn worktrees_are_removed_only_when_nothing_can_be_lost() {
     let fx = boot(false).await;
     let repo = fx.repo();

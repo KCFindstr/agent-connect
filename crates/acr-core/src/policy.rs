@@ -301,6 +301,7 @@ pub enum PromptHold {
     Stopped,
     Asleep,
     UsageLimit,
+    CliRestart,
     Approval,
 }
 

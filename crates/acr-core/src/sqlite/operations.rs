@@ -97,6 +97,7 @@ macro_rules! ready_queued_operations {
                         AND (live.state IN ('dispatching', 'accepted', 'cancelling')
                              OR (live.state = 'indeterminate' AND live.process_ended = 0))
                   ) < p.max_concurrent_turns)
+                  AND o.seat_id NOT IN (SELECT value FROM json_each(?3))
                   AND (o.kind NOT IN ('user_prompt', 'agent_wake', 'scheduled_wake', 'quota_resume')
                        OR o.seat_id NOT IN (SELECT value FROM json_each(?1)))
                   AND NOT EXISTS (SELECT 1 FROM queued_after_cleanup steer
@@ -606,6 +607,8 @@ impl SqliteStore {
                     }
                     _ => seat_id.clone(),
                 };
+                let btw_mentions =
+                    super::btw::name_btw_mentions(&mut tx, &request.btw_mentions).await?;
                 write_chat_entry(
                     &mut tx,
                     &op_id,
@@ -630,6 +633,7 @@ impl SqliteStore {
                             text,
                             client_request_id: None,
                             delivery: None,
+                            btw_mentions,
                         },
                     },
                 )
@@ -679,6 +683,15 @@ impl SqliteStore {
 
     /// Reports whether a turn is live or the dispatcher can start queued work.
     pub async fn has_runnable_work(&self, quota_held_seats: &[SeatId]) -> CoreResult<bool> {
+        self.has_runnable_work_with_cli_holds(quota_held_seats, &[])
+            .await
+    }
+
+    pub async fn has_runnable_work_with_cli_holds(
+        &self,
+        quota_held_seats: &[SeatId],
+        restart_held_seats: &[SeatId],
+    ) -> CoreResult<bool> {
         sqlx::query_scalar(ready_queued_operations!(
             "SELECT EXISTS (SELECT 1 FROM operations
                             WHERE state IN ('dispatching', 'accepted', 'cancelling'))
@@ -686,6 +699,7 @@ impl SqliteStore {
         ))
         .bind(serde_json::to_string(quota_held_seats)?)
         .bind(self.daemon_epoch)
+        .bind(serde_json::to_string(restart_held_seats)?)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))
@@ -694,6 +708,14 @@ impl SqliteStore {
     pub async fn claim_next_ready_operation(
         &self,
         quota_held_seats: &[SeatId],
+    ) -> CoreResult<Option<(OperationRecord, PersistedDispatchIntent)>> {
+        self.claim_ready_with_cli_holds(quota_held_seats, &[]).await
+    }
+
+    pub async fn claim_ready_with_cli_holds(
+        &self,
+        quota_held_seats: &[SeatId],
+        restart_held_seats: &[SeatId],
     ) -> CoreResult<Option<(OperationRecord, PersistedDispatchIntent)>> {
         let mut tx = self
             .pool
@@ -784,6 +806,7 @@ impl SqliteStore {
         ))
         .bind(serde_json::to_string(quota_held_seats)?)
         .bind(self.daemon_epoch)
+        .bind(serde_json::to_string(restart_held_seats)?)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -864,13 +887,6 @@ impl SqliteStore {
         {
             *native_thread_id = Some(thread_id.clone());
         }
-        // Another turn of the agent takes over from the one that waits to continue.
-        if op_record.target_thread == ThreadScope::Lead
-            && op_record.kind != OperationKind::SlashCommand
-        {
-            super::quota_resume::drop_quota_resume_tx(&mut tx, &op_record.seat_id, Some(&op_id))
-                .await?;
-        }
         super::chat::reposition_chat_entry_tx(&mut tx, &op_id, Utc::now()).await?;
 
         tx.commit()
@@ -878,6 +894,56 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         Ok(Some((op_record, intent)))
+    }
+
+    /// A launch setting changed while the old CLI still owns the seat. Nothing has
+    /// been sent or claimed from the inbox. Preserve the original queue position.
+    pub async fn defer_for_cli_release(&self, op_id: &str) -> CoreResult<bool> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let now = Utc::now();
+        let result = sqlx::query(
+            "UPDATE operations
+             SET state = CASE WHEN stop_request_id IS NULL THEN 'queued' ELSE 'interrupted' END,
+                 terminal_at = CASE WHEN stop_request_id IS NOT NULL THEN ? END,
+                 terminal_at_ms = CASE WHEN stop_request_id IS NOT NULL THEN ? END
+             WHERE op_id = ? AND daemon_epoch = ? AND state = 'dispatching'
+               AND connection_id IS NULL AND queue_claimed_epoch IS NULL",
+        )
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .bind(op_id)
+        .bind(self.daemon_epoch)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        // The UI may have already received the dispatching entry. Publish a
+        // strictly newer version without moving the original queue position.
+        if result.rows_affected() == 1 {
+            let previous: Option<String> =
+                sqlx::query_scalar("SELECT updated_at FROM chat_entries WHERE id = ?")
+                    .bind(op_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if let Some(previous) = previous {
+                let updated =
+                    now.max(parse_rfc3339(&previous)? + chrono::Duration::microseconds(1));
+                sqlx::query("UPDATE chat_entries SET updated_at = ? WHERE id = ?")
+                    .bind(updated.to_rfc3339())
+                    .bind(op_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Explicit pre-send failure transition (`Dispatching -> Failed`) strictly when no live driver
@@ -961,7 +1027,7 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let row = sqlx::query(
-            "SELECT seat_id, state, connection_id, conn_gen FROM operations WHERE op_id = ?",
+            "SELECT seat_id, state, connection_id, conn_gen, target_thread_key, kind FROM operations WHERE op_id = ?",
         )
         .bind(op_id)
         .fetch_optional(&mut *tx)
@@ -1138,6 +1204,13 @@ impl SqliteStore {
         }
 
         if current == OperationState::Dispatching && next_state == OperationState::Accepted {
+            // A claim can be given back while waiting for the CLI to restart.
+            // Only an accepted lead turn actually supersedes a continuation.
+            if row.get::<&str, _>("target_thread_key") == "lead"
+                && row.get::<&str, _>("kind") != "slash_command"
+            {
+                super::quota_resume::drop_quota_resume_tx(&mut tx, &seat_id, Some(op_id)).await?;
+            }
             let custom_threshold = super::devices::load_guild_settings_from(&mut tx)
                 .await
                 .ok()

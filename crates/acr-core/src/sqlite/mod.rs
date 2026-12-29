@@ -787,6 +787,12 @@ const MIGRATIONS: &[MigrationStep] = &[
         sql: include_str!("../../migrations/0015_btw_chats.sql"),
         min_app_version: "0.2.0",
     },
+    MigrationStep {
+        version: 16,
+        name: "0016_cli_policy_revision",
+        sql: include_str!("../../migrations/0016_cli_policy_revision.sql"),
+        min_app_version: "0.2.0",
+    },
 ];
 
 enum ExistingSchemaState {

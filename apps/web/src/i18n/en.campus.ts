@@ -434,7 +434,7 @@ export const enCampus = {
   "showcase.identity.nameInvalid": "Project name must be a single line without control characters.",
   "showcase.identity.repoConfirm.changeTitle": "Change repository folder?",
   "showcase.identity.repoConfirm.clearTitle": "Clear repository folder?",
-  "showcase.identity.repoConfirm.body": "Active turns in this project will be interrupted, and workspace trust will reset.",
+  "showcase.identity.repoConfirm.body": "Workspace trust will reset.",
   "showcase.identity.repoConfirm.old": "Current",
   "showcase.identity.repoConfirm.new": "New",
   "showcase.identity.repoConfirm.changeAction": "Change folder",

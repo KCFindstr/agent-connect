@@ -970,8 +970,15 @@ pub(super) async fn get_project_tx(
     conn: &mut SqliteConnection,
     project_id: &str,
 ) -> CoreResult<ProjectPod> {
+    Ok(project_with_cli_policy_tx(conn, project_id).await?.0)
+}
+
+async fn project_with_cli_policy_tx(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+) -> CoreResult<(ProjectPod, crate::ids::PolicyRevision)> {
     let row = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, cli_policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, use_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
          FROM projects WHERE id = ?",
     )
     .bind(project_id)
@@ -980,7 +987,7 @@ pub(super) async fn get_project_tx(
     .map_err(|e| CoreError::Storage(e.to_string()))?
     .ok_or_else(|| CoreError::NotFound(format!("project `{project_id}`")))?;
 
-    row_to_project(&row)
+    Ok((row_to_project(&row)?, row.get("cli_policy_revision")))
 }
 
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
@@ -1738,6 +1745,15 @@ impl SqliteStore {
         list_projects_tx(&mut conn).await
     }
 
+    /// Load the project and its exact MCP fence from the same snapshot.
+    pub async fn project_with_cli_policy(
+        &self,
+        project_id: &ProjectId,
+    ) -> CoreResult<(ProjectPod, crate::ids::PolicyRevision)> {
+        let mut conn = self.pool.acquire().await.map_err(storage_error)?;
+        project_with_cli_policy_tx(&mut conn, project_id).await
+    }
+
     pub async fn get_project(&self, project_id: &ProjectId) -> CoreResult<ProjectPod> {
         let mut conn = self.pool.acquire().await.map_err(storage_error)?;
         get_project_tx(&mut conn, project_id).await
@@ -1921,10 +1937,8 @@ impl SqliteStore {
             ));
         }
         let repo_path_changed = next_repo_path != existing.repo_path;
-        let any_field_changed = next_name != existing.name
-            || repo_path_changed
-            || next_accent != existing.accent_color
-            || next_glyph != existing.shape_glyph
+        // Cosmetic edits don't invalidate the policy bound to a live MCP session.
+        let policy_changed = repo_path_changed
             || next_mode != existing.collaboration_mode
             || next_coordinator_seat_id != existing.coordinator_seat_id
             || next_agent_wakes != existing.agent_wakes
@@ -2043,7 +2057,11 @@ impl SqliteStore {
             .map_err(storage_error)?;
         }
 
-        if !any_field_changed {
+        if !policy_changed
+            && next_name == existing.name
+            && next_accent == existing.accent_color
+            && next_glyph == existing.shape_glyph
+        {
             let rug_bounds = load_project_rug_bounds_tx(&mut *tx, &[req.project_id.as_str()])
                 .await?
                 .remove(&req.project_id);
@@ -2073,7 +2091,8 @@ impl SqliteStore {
                  default_autonomy_mode = ?,
                  wake_debounce_seconds = ?,
                  max_concurrent_turns = ?,
-                 policy_revision = policy_revision + 1
+                 policy_revision = policy_revision + 1,
+                 session_neutral_updates = session_neutral_updates + ?
              WHERE id = ?",
         )
         .bind(&next_name)
@@ -2099,6 +2118,7 @@ impl SqliteStore {
         )
         .bind(next_wake_debounce_seconds)
         .bind(next_max_concurrent_turns)
+        .bind(!policy_changed)
         .bind(&req.project_id)
         .execute(&mut *tx)
         .await
@@ -3975,6 +3995,7 @@ impl SqliteStore {
                     model_change: Default::default(),
                     next_scheduled_wake_at: None,
                     quota_resume: None,
+                    cli_restart_pending: false,
                 }
             })
             .collect();

@@ -13,7 +13,7 @@
  * A dropped connection does not end an answer, because the daemon goes on with it. Once connected again,
  * `syncBtws` reads what the daemon has so far and later events continue from there.
  */
-import type { BtwChat, BtwPhase, BtwStartRequest, BtwSummary, BtwUpdatedEvent, IsoTimestamp, PromptAttachment, PromptExtras, SeatId } from "@acr/shared-types";
+import type { BtwChat, BtwPhase, BtwStartRequest, BtwSummary, BtwUpdatedEvent, ChatBtwMention, IsoTimestamp, PromptAttachment, PromptExtras, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import { translateCurrent } from "../i18n";
@@ -125,6 +125,12 @@ const loads = new Map<string, Promise<void>>();
 let nextRequestSeq = 0;
 /** Counts `resetAll`: a reply asked for before it belongs to another daemon or session. */
 let scope = 0;
+
+/** Those of a sent message's side chats that are still open: a closed one cannot go along again. */
+export function openBtwMentions(mentions: readonly ChatBtwMention[] = []): readonly ChatBtwMention[] {
+  const { byId } = useBtwStore.getState();
+  return mentions.filter(({ btwId }) => byId[btwId] !== undefined);
+}
 
 export function isBtwActive(entry: Pick<BtwEntry, "phase"> | null | undefined): boolean {
   return entry?.phase === "starting" || entry?.phase === "streaming";

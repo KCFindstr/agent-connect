@@ -27,7 +27,9 @@ import {
   findRuntime,
   findSeat,
   findSubagent,
+  isCliOpen,
   liveSeats,
+  parkedCli,
   seatApprovals,
   userNickname,
 } from "./selectors";
@@ -80,6 +82,19 @@ export function useSeatApprovals(seatId: SeatId | null, childId: string | null):
 export function useActiveSeatCounts(projectId?: ProjectId): { active: number; total: number } {
   const snapshot = useGuildStore((state) => state.snapshot);
   return useMemo(() => activeSeatCounts(snapshot, projectId), [snapshot, projectId]);
+}
+
+/** Which of these agents have a CLI open: at rest, so an action may close it first, or busy with a turn or background work. */
+export function useOpenClis(seatIds: readonly SeatId[]): { idle: SeatInstance[]; busy: SeatInstance[] } {
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const idle: SeatInstance[] = [];
+  const busy: SeatInstance[] = [];
+  for (const seatId of seatIds) {
+    const seat = findSeat(snapshot, seatId);
+    const runtime = findRuntime(snapshot, seatId);
+    if (seat && isCliOpen(runtime)) (parkedCli(runtime)?.busy === false ? idle : busy).push(seat);
+  }
+  return { idle, busy };
 }
 
 export function useChatThread(threadKey: ChatThreadKey | null): readonly ChatEntry[] {

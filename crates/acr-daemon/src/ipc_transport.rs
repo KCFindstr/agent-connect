@@ -116,7 +116,7 @@ impl LocalIpcRouter {
                     } = msg
                     {
                         // Call-time live fence + policy_revision check (P0-08): verify seat is active,
-                        // session is open, and project policy_revision has not regressed.
+                        // session is open, and the CLI policy revision still matches exactly.
                         let outcome = if let Err(fence_err) = self
                             .daemon
                             .store()

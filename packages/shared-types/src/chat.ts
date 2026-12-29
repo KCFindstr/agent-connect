@@ -103,8 +103,14 @@ export type ParsedToolOutput =
   | { kind: "text"; text: string; summary?: string }
   | { kind: "structured"; summary?: string; fields?: ToolField[]; unwrappedFromString?: boolean };
 
+/** A `/btw` side chat that went along with a message, as it was called then. It may be closed by now. */
+export interface ChatBtwMention {
+  btwId: string;
+  title: string;
+}
+
 export type ChatWireEntry = ChatWireEntryBase & (
-  | { kind: "user"; text: string; clientRequestId: string | null; delivery?: ChatUserDelivery }
+  | { kind: "user"; text: string; clientRequestId: string | null; delivery?: ChatUserDelivery; btwMentions?: ChatBtwMention[] }
   | { kind: "assistant"; text: string; authorLabel: string }
   | {
       kind: "tool_call";

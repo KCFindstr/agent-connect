@@ -91,7 +91,7 @@ impl DaemonHandle {
             })
             .await?;
         self.runtime().recompute_seat_scheduled_wake(seat_id).await;
-        self.runtime().notify_dispatch();
+        self.runtime().refresh_launch_options(seat_id).await;
         self.management_updated("seat_autonomy_mode_changed");
         Ok(())
     }
@@ -125,11 +125,14 @@ impl DaemonHandle {
         &self,
         principal: &Principal,
         seat_id: &str,
+        expected_connection_id: &str,
+        idle_only: bool,
         epoch: DaemonEpoch,
     ) -> CoreResult<()> {
         self.require_desktop(principal, Some(epoch))?;
-        self.runtime().stop_pinned_session(seat_id).await;
-        Ok(())
+        self.runtime()
+            .release_cli(seat_id, expected_connection_id, idle_only)
+            .await
     }
 
     pub async fn create_seat(
@@ -313,7 +316,8 @@ impl DaemonHandle {
                 .recompute_seat_scheduled_wake(&seat.seat_id)
                 .await;
         }
-        self.runtime().notify_dispatch();
+        drop(_policy);
+        self.runtime().refresh_launch_options(&seat.seat_id).await;
         self.management_updated("seat_updated");
         Ok(seat)
     }
@@ -329,6 +333,7 @@ impl DaemonHandle {
             .set_scoped_seat_model(principal, seat_id, request)
             .await?;
         self.runtime().reconcile_seat_model_auth(seat_id).await;
+        self.runtime().refresh_launch_options(seat_id).await;
         self.management_updated("seat_model_changed");
         Ok(())
     }
@@ -767,6 +772,10 @@ impl DaemonHandle {
                 });
             }
             drop(_policy);
+            for seat in &seats {
+                daemon.runtime().refresh_prompt_queue(&seat.seat_id).await;
+            }
+            daemon.runtime().notify_dispatch();
             if principal.has_desktop_authority() {
                 pod.project_settings =
                     crate::project_settings::status(daemon.store(), &pod, None).await;
@@ -1085,6 +1094,7 @@ mod fork_seat_tests {
                     text: "Hello world".into(),
                     client_request_id: Some("client-req-1".into()),
                     delivery: None,
+                    btw_mentions: Vec::new(),
                 },
             },
             ChatEntry {

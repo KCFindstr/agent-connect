@@ -120,7 +120,7 @@ export type {
   ParsedChatThreadKey,
 } from "./chatUnreadStore";
 
-export { isBtwActive, reduceBtwEvent, seatBtws, useBtwStore } from "./btwStore";
+export { isBtwActive, openBtwMentions, reduceBtwEvent, seatBtws, useBtwStore } from "./btwStore";
 export type { BtwActions, BtwAskOptions, BtwEntry, BtwEntryPhase, BtwState, BtwStore, BtwUpdatedEvent } from "./btwStore";
 export { isPredictionEnabled, usePromptPredictionStore, withPredictionChoice } from "./promptPredictionStore";
 export type { PromptPrediction, PromptPredictionState } from "./promptPredictionStore";

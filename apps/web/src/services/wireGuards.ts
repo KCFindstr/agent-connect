@@ -8,7 +8,7 @@ import type {
   ApprovalFullPayloadView, ApprovalMode, ApprovalModeOutcome, ApprovalRiskClass, ArtifactMention,
   ArtifactVersion, AttributedContextBlock, CancelQueuedPromptResult, CliEnvVar, DevLogEntry, DevLogPage, QuotaResetCredit, QuotaResets,
   SettingSpec, SettingValue, SettingValues, UseQuotaResetResult,
-  CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
+  CausalChain, ChatBtwMention, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, SetQuotaResumeResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
@@ -153,6 +153,7 @@ const isCompanionSeat = (v: unknown): boolean =>
   isRecord(v) && isNeStr(v.seatId) && isNeStr(v.projectId) && isStr(v.displayName) &&
   (v.activeTaskList == null || isLiveTaskList(v.activeTaskList)) &&
   (v.backgroundTasks === undefined || arrayOf(isBackgroundTaskSummary)(v.backgroundTasks)) &&
+  (v.cliRestartPending === undefined || isBool(v.cliRestartPending)) &&
   (!isRecord(v.workspace) || v.workspace.displayPath === undefined);
 
 const isPendingSummary = (v: unknown): boolean =>
@@ -472,11 +473,13 @@ function isParsedToolOutput(v: unknown): boolean {
   }
 }
 
+const isChatBtwMention: Guard<ChatBtwMention> = (v): v is ChatBtwMention => isRecord(v) && isNeStr(v.btwId) && isStr(v.title);
+
 export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
   isRecord(v) && isNeStr(v.id) && isPos(v.seq) && isNeStr(v.seatId) && isNeStr(v.projectId) &&
   isNeStr(v.threadKey) && isNeStr(v.turnId) && isTime(v.createdAt) && isTime(v.updatedAt) &&
   isStr(v.turnStatus) && isBool(v.truncated) && (
-    (v.kind === "user" && isStr(v.text)) ||
+    (v.kind === "user" && isStr(v.text) && (v.btwMentions === undefined || arrayOf(isChatBtwMention)(v.btwMentions))) ||
     (v.kind === "assistant" && isStr(v.text) && isStr(v.authorLabel)) ||
     (v.kind === "tool_call" && isStr(v.toolName) && isStr(v.input) &&
       (v.category === undefined || isStr(v.category)) &&

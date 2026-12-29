@@ -11,11 +11,12 @@ import { createContext, useContext, useEffect, useId, useRef, useState } from "r
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { hasProjectChanges, isValidProjectName } from "../../services";
-import { projectSavingKey, useGuildStore } from "../../stores";
+import { projectSavingKey, seatsInPod, useGuildStore, useOpenClis } from "../../stores";
 import { GuildBadge, GuildButton, GuildTextField, PodShapeGlyph, cx, toneClass } from "../../ui";
 import { recordRecentRepoPath } from "../shared/localPathSuggestions";
 import { AccentSwatchPicker, ShapeGlyphPicker } from "../shared/PodIdentityPickers";
 import { POD_NAME_MAX_LENGTH } from "../shared/podIdentityPalette";
+import { ReleaseCliNote } from "../shared/ReleaseCliNote";
 import { RepoPathInput } from "../shared/RepoPathInput";
 import type { IdentityDraft } from "./projectDrafts";
 import { identityDraftOf, identityPatch } from "./projectDrafts";
@@ -52,6 +53,7 @@ export function ProjectIdentityEditorProvider({ pod, confirmedKey, children }: {
   const { t } = useI18n();
   const demo = useGuildStore((state) => state.transportMode === "demo");
   const updateProject = useGuildStore((state) => state.updateProject);
+  const releaseIdleClis = useGuildStore((state) => state.releaseIdleClis);
   const editable = useGuildStore((state) => state.capabilities.projectEdit);
   const repoEditable = useGuildStore((state) => state.capabilities.projectRepoPathEdit);
   const sessionGen = useGuildStore((state) => state.sessionGen);
@@ -81,7 +83,9 @@ export function ProjectIdentityEditorProvider({ pod, confirmedKey, children }: {
     setConfirmingFrom(null);
     const submittedKey = savingKey;
     setBusyKey(submittedKey);
-    const updated = await updateProject(patch);
+    // An open CLI works in the old folder.
+    const released = patch.repoPath === undefined || (await releaseIdleClis(seatsInPod(useGuildStore.getState().snapshot, pod.id).map(({ seatId }) => seatId)));
+    const updated = released ? await updateProject(patch) : null;
     setBusyKey((current) => (current === submittedKey ? null : current));
     if (updated?.repoPath) {
       recordRecentRepoPath(updated.repoPath, demo);
@@ -128,6 +132,8 @@ function IdentitySaveBar({ origin }: { origin: SaveOrigin }): ReactElement {
   const { pod, dirty, busy, editable, nameError, confirmingFrom, nextRepoPath, confirmSave, cancelConfirm, reset } = useIdentityEditor();
   const confirming = confirmingFrom === origin && nextRepoPath !== undefined;
   const clearing = nextRepoPath === null;
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const clis = useOpenClis(confirming ? seatsInPod(snapshot, pod.id).map(({ seatId }) => seatId) : []);
   const confirmation = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!confirming) return;
@@ -158,11 +164,12 @@ function IdentitySaveBar({ origin }: { origin: SaveOrigin }): ReactElement {
             </dd>
           </dl>
           <p className="text-[12px] leading-snug text-ink-soft">{t("showcase.identity.repoConfirm.body")}</p>
+          <ReleaseCliNote {...clis} />
           <div className="flex flex-wrap justify-end gap-2">
             <GuildButton size="sm" variant="ghost" disabled={busy} onClick={cancelConfirm}>
               {t("common.cancel")}
             </GuildButton>
-            <GuildButton size="sm" variant="rose" loading={busy} onClick={() => void confirmSave()}>
+            <GuildButton size="sm" variant="rose" loading={busy} disabled={clis.busy.length > 0} onClick={() => void confirmSave()}>
               {t(clearing ? "showcase.identity.repoConfirm.clearAction" : "showcase.identity.repoConfirm.changeAction")}
             </GuildButton>
           </div>

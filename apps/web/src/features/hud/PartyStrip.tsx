@@ -1,6 +1,6 @@
 /**
  * CrossPet summon / party strip: mini portraits of Leads and their subagents. Click focuses the
- * camera and opens the Inspector; dragging past a small threshold hands off to the campus engine.
+ * camera and opens the Inspector; dragging scrolls the strip, and hands off to the campus engine outside it.
  */
 import type { DerivedAnimationState, SeatInstance, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 import type { KeyboardEvent, PointerEvent, ReactElement, RefObject } from "react";
@@ -357,7 +357,8 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
   const openInspector = useUiStore((state) => state.openInspector);
   const openSeatContextMenu = useUiStore((state) => state.openSeatContextMenu);
   const inspectorWidth = useUiStore((state) => state.inspectorWidthPx);
-  const press = useRef<{ pointerId: number; x: number; y: number; at: number; sessionId: number } | null>(null);
+  const press = useRef<{ pointerId: number; x: number; y: number; at: number; sessionId: number; scrollFrom: number | null } | null>(null);
+  const [scrolling, setScrolling] = useState(false);
   const suppressClick = useRef(false);
   const suppressClickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragSession = useRef(0);
@@ -372,9 +373,19 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     }
   };
 
+  /** The click that ends a drag or a hold comes after it. Later ones, from the keyboard too, must count again. */
+  const allowClickAfter = (ms: number): void => {
+    clearSuppressTimer();
+    suppressClickTimer.current = setTimeout(() => {
+      suppressClickTimer.current = null;
+      suppressClick.current = false;
+    }, ms);
+  };
+
   useEffect(() => {
     const onBlur = (): void => {
       press.current = null;
+      setScrolling(false);
       suppressClick.current = false;
       clearSuppressTimer();
     };
@@ -395,7 +406,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     suppressClick.current = false;
     clearSuppressTimer();
     const sessionId = ++dragSession.current;
-    press.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, sessionId };
+    press.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, sessionId, scrollFrom: null };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const onPointerMove = (event: PointerEvent<HTMLButtonElement>): void => {
@@ -406,11 +417,20 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
       event.currentTarget.releasePointerCapture?.(event.pointerId);
       return;
     }
-    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < DRAG_THRESHOLD_PX) return;
-    const { sessionId } = start;
-    press.current = null;
+    if (start.scrollFrom === null && Math.hypot(event.clientX - start.x, event.clientY - start.y) < DRAG_THRESHOLD_PX) return;
     suppressClick.current = true;
     clearSuppressTimer();
+    const strip = event.currentTarget.closest("ul");
+    const bounds = strip?.getBoundingClientRect();
+    if (strip && bounds && event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+      strip.scrollLeft += (start.scrollFrom ?? start.x) - event.clientX;
+      start.scrollFrom = event.clientX;
+      setScrolling(true);
+      return;
+    }
+    const { sessionId } = start;
+    press.current = null;
+    setScrolling(false);
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     canvasRef.current?.startExternalDrag(
       { seatId: seat.seatId, presetId: seat.presetId, family: seatVisualFamily(seat), displayName: seat.displayName },
@@ -420,32 +440,27 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
       () => {
         if (dragSession.current !== sessionId) return;
         press.current = null;
-        clearSuppressTimer();
-        // Reset after the current pointerup/click turn so Enter/Space keyboard activation is never swallowed.
-        suppressClickTimer.current = setTimeout(() => {
-          suppressClickTimer.current = null;
-          suppressClick.current = false;
-        }, 0);
+        allowClickAfter(0);
       },
     );
   };
   const clearPress = (event: PointerEvent<HTMLButtonElement>): void => {
     if (press.current?.pointerId === event.pointerId) {
-      event.currentTarget.releasePointerCapture?.(event.pointerId);
+      const scrolled = press.current.scrollFrom !== null;
       press.current = null;
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+      if (!scrolled) return;
+      setScrolling(false);
+      allowClickAfter(0);
     }
   };
   const onPointerUp = (event: PointerEvent<HTMLButtonElement>): void => {
     const start = press.current;
     clearPress(event);
-    if (event.pointerType === "mouse" || start?.pointerId !== event.pointerId || event.timeStamp - start.at < TOUCH_MENU_HOLD_MS) return;
+    if (event.pointerType === "mouse" || start?.pointerId !== event.pointerId || start.scrollFrom !== null || event.timeStamp - start.at < TOUCH_MENU_HOLD_MS) return;
     // Holding a finger only peeks at the hover card: its click, which arrives a little later, does nothing.
     suppressClick.current = true;
-    clearSuppressTimer();
-    suppressClickTimer.current = setTimeout(() => {
-      suppressClickTimer.current = null;
-      suppressClick.current = false;
-    }, HOLD_CLICK_MS);
+    allowClickAfter(HOLD_CLICK_MS);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
     if (event.key === "Enter" || event.key === " ") {
@@ -469,7 +484,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
   const unreadSuffix = seatUnread > 0 ? " · " + t("notices.new_message.unread", { count: seatUnread }) : "";
   return (
     <li className="flex items-end gap-0.5">
-      <GuildTooltip content={tooltipContent} side="top" variant="card">
+      <GuildTooltip content={tooltipContent} side="top" variant="card" disabled={scrolling}>
         <button
           type="button"
           aria-label={t("campus.overlay.inspect", { name: seat.displayName }) + unreadSuffix + " · " + usage.label}

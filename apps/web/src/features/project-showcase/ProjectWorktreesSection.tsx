@@ -1,16 +1,17 @@
 /** Separate copies of the repository this app made so two agents can write at the same time, how to remove one, and the
  * "Use worktrees" switch; off, agents share the folder and take turns instead. */
-import type { ProjectPod, ProjectWorktree } from "@acr/shared-types";
+import type { ProjectPod, ProjectWorktree, SeatId } from "@acr/shared-types";
 import { BrushCleaning, ClipboardCopy, GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore } from "../../stores";
+import { findRuntime, parkedCli, useGuildStore, useOpenClis, useRuntime } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
 import { GuildBadge, GuildButton, GuildToggle, pushToast } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
+import { ReleaseCliNote } from "../shared/ReleaseCliNote";
 import { useClientQuery } from "../shared/useClientQuery";
 import { ShowcaseSection } from "./ShowcaseSection";
 
@@ -19,9 +20,14 @@ function holdsWork(tree: ProjectWorktree): boolean {
   return tree.dirty !== false || tree.unmergedCommits !== 0;
 }
 
-/** Matches daemon `prune_clean_worktrees`: idle, clean, and fully merged. */
-function isPruneEligible(tree: ProjectWorktree): boolean {
-  return !tree.inUse && tree.dirty === false && tree.unmergedCommits === 0;
+/** With `inUse` false as well, matches daemon `prune_clean_worktrees`: idle, clean, and fully merged. */
+function isClean(tree: ProjectWorktree): boolean {
+  return tree.dirty === false && tree.unmergedCommits === 0;
+}
+
+/** Agents whose open CLI is all that keeps a clean worktree from being pruned. */
+function heldSeats(trees: readonly ProjectWorktree[]): SeatId[] {
+  return [...new Set(trees.filter((tree) => tree.inUse && isClean(tree)).map(({ seatId }) => seatId))];
 }
 
 function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: () => void }): ReactElement {
@@ -32,6 +38,15 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
   const [asking, setAsking] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [busy, setBusy] = useState(false);
+  const workspace = useRuntime(tree.seatId)?.workspace;
+  // The list is as old as its last load, and the agent may have started here since.
+  const worksHere = tree.inUse || (workspace?.kind === "worktree" && workspace.branch === tree.branch);
+  const clis = useOpenClis(worksHere ? [tree.seatId] : []);
+  const releaseIdleClis = useGuildStore((state) => state.releaseIdleClis);
+  // Held only by the CLI its agent keeps open, which can be closed first.
+  const resting = clis.idle.length > 0;
+  const working = clis.busy.length > 0;
+  const held = working || (tree.inUse && !resting);
   const risky = holdsWork(tree);
   const dirty = !tree.missing && tree.dirty !== false;
   const mayDeleteBranch = tree.branch.startsWith("acr/") && (tree.unmergedCommits === 0 || tree.unmergedCommits === null);
@@ -44,9 +59,10 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
         : "showcase.worktrees.ask";
 
   const remove = async (): Promise<void> => {
-    if (dirty && !confirmDiscard) return;
+    if (working || (dirty && !confirmDiscard)) return;
     setBusy(true);
     try {
+      if (resting && !(await releaseIdleClis([tree.seatId]))) return;
       await getClient().removeWorktree({
         worktreeId: tree.worktreeId,
         expectedHead: tree.headOid,
@@ -72,7 +88,7 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
           <GitBranch size={13} aria-hidden="true" className="flex-none text-ink-muted" />
           <span className="truncate" title={tree.branch}>{tree.branch}</span>
         </span>
-        {tree.inUse ? <GuildBadge size="sm" tone="sky">{t("showcase.worktrees.inUse")}</GuildBadge> : null}
+        {held ? <GuildBadge size="sm" tone="sky">{t("showcase.worktrees.inUse")}</GuildBadge> : null}
         {tree.missing ? <GuildBadge size="sm" tone="rose">{t("showcase.worktrees.missing")}</GuildBadge> : null}
         {!tree.missing && tree.dirty ? <GuildBadge size="sm" tone="gold">{t("showcase.worktrees.dirty")}</GuildBadge> : null}
         {!tree.missing && tree.unmergedCommits !== null && tree.unmergedCommits > 0 ? (
@@ -101,6 +117,7 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
       {asking ? (
         <div role="alertdialog" aria-labelledby={titleId} className="flex min-w-0 flex-col gap-2 rounded-lg border-2 border-rose/50 bg-rose/8 px-2.5 py-2">
           <p id={titleId} className="text-[12.5px] leading-snug text-ink">{t(askKey)}</p>
+          <ReleaseCliNote {...clis} />
           {dirty ? (
             <label className="flex cursor-pointer items-center gap-2 text-[12px] font-bold text-ink">
               <input
@@ -125,7 +142,7 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
             >
               {t("common.cancel")}
             </GuildButton>
-            <GuildButton size="xs" variant="rose" loading={busy} disabled={dirty && !confirmDiscard} onClick={() => void remove()}>
+            <GuildButton size="xs" variant="rose" loading={busy} disabled={working || (dirty && !confirmDiscard)} onClick={() => void remove()}>
               {t(dirty ? "showcase.worktrees.discardAndRemove" : risky ? "showcase.worktrees.removeRisky" : "showcase.worktrees.remove")}
             </GuildButton>
           </div>
@@ -135,7 +152,7 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
           size="xs"
           variant="ghost"
           leadingIcon={<Trash2 />}
-          disabled={tree.inUse}
+          disabled={held}
           className="self-start"
           onClick={() => {
             setConfirmDiscard(false);
@@ -156,18 +173,30 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
   const updateProject = useGuildStore((state) => state.updateProject);
   const desktop = useGuildStore((state) => state.capabilities.projectRepoPathEdit);
   const pruneProjectWorktrees = useGuildStore((state) => state.pruneProjectWorktrees);
+  const releaseIdleClis = useGuildStore((state) => state.releaseIdleClis);
   const [pruning, setPruning] = useState(false);
+  // The agents whose CLIs the person was asked about; nobody is added to them afterwards.
+  const [asked, setAsked] = useState<readonly SeatId[]>([]);
   const query = useClientQuery(`worktrees:${pod.id}`, supported, (client) => client.listProjectWorktrees(pod.id));
   const trees = query.data ?? [];
+  const clean = trees.filter(isClean);
+  const { idle } = useOpenClis(heldSeats(trees));
+  const asking = useOpenClis(asked).idle;
   // Only a project with its own folder can be split.
   const switchable = pod.repoPath !== null;
   if (!supported || (!switchable && trees.length === 0 && query.error === null)) return null;
-  const canPrune = desktop && editable && pod.orphanedAt === null && trees.some(isPruneEligible);
+  const canPrune = desktop && editable && pod.orphanedAt === null && (idle.length > 0 || clean.some(({ inUse }) => !inUse));
 
   const prune = async (): Promise<void> => {
     if (pruning) return;
     setPruning(true);
     try {
+      if (asking.length > 0) {
+        // A turn since the list was loaded may have left changes, and such a worktree stays anyway.
+        const held = new Set(heldSeats(await getClient().listProjectWorktrees(pod.id)));
+        const resting = asking.map(({ seatId }) => seatId).filter((seatId) => held.has(seatId) && parkedCli(findRuntime(useGuildStore.getState().snapshot, seatId))?.busy === false);
+        if (!(await releaseIdleClis(resting))) return;
+      }
       const result = await pruneProjectWorktrees(pod.id);
       if (!result) return;
       if (result.errors.length > 0 || result.skippedDirtyCount > 0) {
@@ -180,7 +209,10 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
           ].filter((line): line is string => line !== null).join(" ") || undefined,
         });
       }
+    } catch (error) {
+      reportError(error);
     } finally {
+      setAsked([]);
       setPruning(false);
       query.reload();
     }
@@ -215,9 +247,23 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
         </ul>
       ) : null}
       {desktop && trees.length > 0 ? (
-        <GuildButton size="xs" variant="ghost" leadingIcon={<BrushCleaning />} loading={pruning} disabled={!canPrune} className="self-start" onClick={() => void prune()}>
-          {t("projectSettings.worktreePolicy.prune")}
-        </GuildButton>
+        asking.length > 0 ? (
+          <div role="alertdialog" aria-label={t("projectSettings.worktreePolicy.prune")} className="flex min-w-0 flex-col gap-2 rounded-lg border-2 border-gold/60 bg-gold/8 px-2.5 py-2">
+            <ReleaseCliNote idle={asking} busy={[]} />
+            <div className="flex flex-wrap justify-end gap-2">
+              <GuildButton size="xs" variant="ghost" disabled={pruning} onClick={() => setAsked([])}>
+                {t("common.cancel")}
+              </GuildButton>
+              <GuildButton size="xs" variant="wood" leadingIcon={<BrushCleaning />} loading={pruning} onClick={() => void prune()}>
+                {t("projectSettings.worktreePolicy.prune")}
+              </GuildButton>
+            </div>
+          </div>
+        ) : (
+          <GuildButton size="xs" variant="ghost" leadingIcon={<BrushCleaning />} loading={pruning} disabled={!canPrune} className="self-start" onClick={() => (idle.length > 0 ? setAsked(idle.map(({ seatId }) => seatId)) : void prune())}>
+            {t("projectSettings.worktreePolicy.prune")}
+          </GuildButton>
+        )
       ) : null}
     </ShowcaseSection>
   );

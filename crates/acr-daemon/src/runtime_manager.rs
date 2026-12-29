@@ -186,8 +186,8 @@ pub struct RuntimeManager {
     peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry,
     /// Shared live driver & child-process settings synchronized from `GuildSettings` + `CliEnvStore`.
     driver_settings: acr_drivers::DriverRuntimeSettingsHandle,
-    /// Runtime settings atomics synced from `GuildSettings`.
-    idle_grace_secs: AtomicU64,
+    /// None keeps healthy, reusable CLIs connected. Changes wake already parked sessions.
+    idle_policy: tokio::sync::watch::Sender<Option<std::time::Duration>>,
     steer_ack_secs: AtomicU64,
     port_base_start: AtomicU16,
     ports_per_agent: AtomicU16,
@@ -294,7 +294,7 @@ impl RuntimeManager {
             quota_reset_locks: Mutex::new(HashMap::new()),
             peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry::default(),
             driver_settings: acr_drivers::DriverRuntimeSettingsHandle::default(),
-            idle_grace_secs: AtomicU64::new(2),
+            idle_policy: tokio::sync::watch::channel(None).0,
             steer_ack_secs: AtomicU64::new(QUEUED_STEER_CONFIRM_TIMEOUT.as_secs()),
             port_base_start: AtomicU16::new(43000),
             ports_per_agent: AtomicU16::new(16),
@@ -440,10 +440,18 @@ impl RuntimeManager {
             settings.effective_bool("peer.readSession", None),
             settings.effective_string_list("peer.protectedFiles", None),
         );
-        self.idle_grace_secs.store(
-            settings.effective_u64("runtime.idleSeconds", None).clamp(0, 900),
-            Ordering::Relaxed,
-        );
+        let idle_timeout = settings
+            .effective_bool("runtime.memorySaver", None)
+            .then(|| {
+                std::time::Duration::from_secs(
+                    settings.effective_u64("runtime.idleSeconds", None).min(900),
+                )
+            });
+        self.idle_policy.send_if_modified(|current| {
+            let changed = *current != idle_timeout;
+            *current = idle_timeout;
+            changed
+        });
         self.steer_ack_secs.store(
             settings
                 .effective_u64("runtime.steerAckSeconds", None)
@@ -477,10 +485,6 @@ impl RuntimeManager {
             settings.effective_str("autoWake.missed", None) == "catch_up",
             Ordering::Relaxed,
         );
-    }
-
-    pub(super) fn idle_grace(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.idle_grace_secs.load(Ordering::Relaxed).clamp(0, 900))
     }
 
     pub(super) fn steer_ack_timeout(&self) -> std::time::Duration {
@@ -951,7 +955,6 @@ impl RuntimeManager {
         previous_mode: acr_core::domain::ApprovalMode,
         mode: acr_core::domain::ApprovalMode,
     ) -> acr_core::policy::ApprovalModeAppliesFrom {
-        use acr_core::domain::ApprovalMode;
         use acr_core::policy::ApprovalModeAppliesFrom;
         let live = self.live_sessions.read().await.get(seat_id).map(|handle| {
             (
@@ -982,12 +985,9 @@ impl RuntimeManager {
             )
             .await
             .is_ok_and(|result| result.is_ok());
-        if current == ApprovalMode::FullControl && !applied_live {
+        if !applied_live {
             self.signal_policy_stop(&fence, &stop, RejectionCode::ApprovalModeDowngraded);
             return ApprovalModeAppliesFrom::TurnInterrupted;
-        }
-        if !applied_live {
-            return ApprovalModeAppliesFrom::NextTurn;
         }
         if let Some(handle) = self
             .live_sessions
@@ -1143,15 +1143,11 @@ impl RuntimeManager {
                 workspace: None,
                 next_scheduled_wake_at: None,
                 quota_resume: None,
+                cli_restart_pending: false,
             });
         snapshot.user_paused = seat.user_paused;
         snapshot.quota_resume = quota_resume;
-        snapshot.derived_animation = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
-            snapshot.transport,
-            snapshot.active_operation.as_ref(),
-            &snapshot.pending_approvals,
-            stay_awake,
-        );
+        snapshot.derived_animation = snapshot.animation_for_activity(stay_awake);
         snapshot.updated_at = now;
         let derived_animation = snapshot.derived_animation;
         drop(seats);
@@ -1208,12 +1204,7 @@ impl RuntimeManager {
             let mut map = self.seats.write().await;
             map.get_mut(seat_id).and_then(|entry| {
                 entry.user_paused = user_paused;
-                let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
-                    entry.transport,
-                    entry.active_operation.as_ref(),
-                    &entry.pending_approvals,
-                    stay_awake,
-                );
+                let derived = entry.animation_for_activity(stay_awake);
                 if entry.derived_animation != derived {
                     entry.derived_animation = derived;
                     entry.updated_at = now;
@@ -1231,17 +1222,14 @@ impl RuntimeManager {
         }
     }
 
-    /// Returns true if any active turn or parked pinned session is currently running inside `folder`.
+    /// Idle CLI connections keep their lease but don't block ordinary Git actions.
     pub async fn has_active_turn_in_folder(&self, folder: &std::path::Path) -> bool {
-        if self.has_pinned_session_in_folder(folder).await {
-            return true;
-        }
         let canonical_target =
             std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
         let active_seats: Vec<(SeatId, Option<String>)> = {
             let map = self.seats.read().await;
             map.iter()
-                .filter(|(_, snap)| snap.active_operation.is_some())
+                .filter(|(_, snap)| snap.active_operation.is_some() || snap.has_background_work())
                 .map(|(seat_id, snap)| {
                     (
                         seat_id.clone(),
@@ -1352,7 +1340,10 @@ impl RuntimeManager {
         {
             let mut map = self.seats.write().await;
             for (seat_id, entry) in map.iter_mut() {
-                if entry.transport != TransportState::Stopped {
+                if !matches!(
+                    entry.transport,
+                    TransportState::Stopped | TransportState::Connected
+                ) {
                     continue;
                 }
                 let user_asleep = asleep_map.get(seat_id).copied().unwrap_or(false);
@@ -1368,12 +1359,7 @@ impl RuntimeManager {
                         }),
                     }
                 };
-                let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
-                    entry.transport,
-                    entry.active_operation.as_ref(),
-                    &entry.pending_approvals,
-                    stay_awake,
-                );
+                let derived = entry.animation_for_activity(stay_awake);
                 if entry.derived_animation != derived {
                     entry.derived_animation = derived;
                     entry.updated_at = now;
@@ -1417,6 +1403,9 @@ impl RuntimeManager {
         self.stop_pinned_session(seat_id).await;
         let lock = self.seat_supervisor_lock(seat_id).await;
         let _guard = lock.lock_owned().await;
+        // A terminal may have won the race with the retirement signal and parked
+        // the session while we were waiting for its supervisor.
+        self.stop_pinned_handle_only(seat_id).await;
         self.retirement_signals.lock().await.remove(seat_id);
         let _policy_guard = self.lock_project_policy(&existing.project_id).await;
         // A queue refresh that read the agent before this must not bring its snapshot back after it.
@@ -1858,16 +1847,87 @@ impl RuntimeManager {
         }
     }
 
+    // Unlike a quota hold, a CLI restart holds every kind of operation.
+    // A wake, command or project message may have no ordinary prompt card.
+    async fn restart_held_seats(&self, publish: bool) -> Vec<SeatId> {
+        // A prompt can arrive between reading the queue and claiming an operation.
+        // Parked seats without a checked queue wait for the next dispatch notification.
+        let mut excluded: std::collections::HashSet<_> =
+            self.pinned_sessions.lock().await.keys().cloned().collect();
+        let mut pending = Vec::new();
+        if !excluded.is_empty() {
+            if let Ok(queued) = self.store.queued_cli_seats().await {
+                for (seat, revision) in queued {
+                    if !excluded.contains(&seat.seat_id) {
+                        continue;
+                    }
+                    if self.needs_cli_release(&seat, revision).await {
+                        pending.push(seat.seat_id);
+                    } else {
+                        excluded.remove(&seat.seat_id);
+                    }
+                }
+            }
+        }
+        if publish {
+            self.publish_restart_holds(&pending).await;
+        }
+        excluded.into_iter().collect()
+    }
+
+    async fn publish_restart_holds(&self, held: &[SeatId]) {
+        let mut changed = Vec::new();
+        {
+            let mut seats = self.seats.write().await;
+            for (id, runtime) in seats.iter_mut() {
+                let pending = runtime.transport == TransportState::Connected && held.contains(id);
+                if runtime.cli_restart_pending != pending {
+                    runtime.cli_restart_pending = pending;
+                    changed.push(id.clone());
+                }
+            }
+        }
+        // Publishes both the runtime flag and the updated hold on each queued prompt.
+        for id in changed {
+            self.refresh_prompt_queue(&id).await;
+        }
+    }
+
+    pub(crate) async fn has_runnable_work(&self) -> bool {
+        self.store
+            .has_runnable_work_with_cli_holds(
+                &self.quota_held_seats().await,
+                &self.restart_held_seats(false).await,
+            )
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(crate) async fn refresh_launch_options(&self, seat_id: &str) {
+        self.refresh_prompt_queue(seat_id).await;
+        self.notify_dispatch();
+    }
+
     pub(crate) async fn list_queued_prompts(
         &self,
         principal: &acr_core::policy::Principal,
         seat_id: &str,
     ) -> CoreResult<Vec<acr_core::policy::QueuedPrompt>> {
         let mut prompts = self.store.list_queued_prompts(principal, seat_id).await?;
-        if self.is_seat_quota_held(seat_id).await {
+        if prompts.is_empty() {
+            return Ok(prompts);
+        }
+        let hold = if self.cli_restart_pending(seat_id).await {
+            Some(acr_core::policy::PromptHold::CliRestart)
+        } else if self.is_seat_quota_held(seat_id).await {
+            Some(acr_core::policy::PromptHold::UsageLimit)
+        } else {
+            None
+        };
+        if let Some(hold) = hold {
             for prompt in &mut prompts {
                 if prompt.held.is_none() {
-                    prompt.held = Some(acr_core::policy::PromptHold::UsageLimit);
+                    prompt.held = Some(hold);
                 }
             }
         }
@@ -1922,12 +1982,9 @@ impl RuntimeManager {
         // When no turn is live and the user explicitly retries a quota-held queued prompt (e.g.
         // after using a reset card or enabling overage), allow a manual dispatch attempt if
         // nothing else blocks the seat. Mid-turn steering still refuses while quota-held.
-        let manual_quota_retry = target.is_none() && quota_held;
-        let held = if manual_quota_retry {
-            false
-        } else {
-            quota_held
-        };
+        let restart_pending = self.cli_restart_pending(&seat).await;
+        let manual_quota_retry = target.is_none() && quota_held && !restart_pending;
+        let held = restart_pending || (quota_held && !manual_quota_retry);
         let files_steerable = live
             .as_ref()
             .is_some_and(|(session, _, _, _, _)| session.prompt_steer_options().files);
@@ -2280,8 +2337,13 @@ impl RuntimeManager {
                         manager.close_all_btws().await;
                         return;
                     }
-                    let quota_held = manager.quota_held_seats().await;
-                    match manager.store.claim_next_ready_operation(&quota_held).await {
+                    let held = manager.quota_held_seats().await;
+                    let restart = manager.restart_held_seats(true).await;
+                    match manager
+                        .store
+                        .claim_ready_with_cli_holds(&held, &restart)
+                        .await
+                    {
                         Ok(Some((op, intent))) => {
                             let mgr = Arc::clone(&manager);
                             let op_id = op.op_id.clone();
@@ -2898,7 +2960,7 @@ impl RuntimeManager {
         &self,
         seat_id: &SeatId,
         op_id: &str,
-        mut current_state: OperationState,
+        current_state: OperationState,
         target_state: Option<OperationState>,
         active_turn_id: Option<&str>,
         error_detail: Option<&str>,
@@ -2986,6 +3048,40 @@ impl RuntimeManager {
             target_state
         };
 
+        let completed = self
+            .settle_dispatched_operation(
+                seat_id,
+                op_id,
+                current_state,
+                effective_target,
+                active_turn_id,
+                error_detail,
+                fence,
+                reap_verified_dead && lease_released_cleanly,
+            )
+            .await;
+        // 5. Close harness session & remove temp MCP bootstrap config / world skill dir.
+        let _ = self.store.close_harness_session(&fence.connection_id).await;
+        cleanup_temp_mcp_config(mcp_config_path);
+        cleanup_temp_world_skill_dir(world_skill_dir);
+        self.finalize_stopped_seat_axes(seat_id, fence.clone())
+            .await;
+        completed
+    }
+
+    /// Settle one operation independently of whether the transport is being reused.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_dispatched_operation(
+        &self,
+        seat_id: &SeatId,
+        op_id: &str,
+        mut current_state: OperationState,
+        effective_target: Option<OperationState>,
+        active_turn_id: Option<&str>,
+        error_detail: Option<&str>,
+        fence: &SessionFence,
+        operation_released: bool,
+    ) -> bool {
         let mut completed = false;
         if let Some(target) = effective_target {
             if current_state == OperationState::Dispatching && target == OperationState::Completed {
@@ -3070,18 +3166,14 @@ impl RuntimeManager {
             }
         }
 
-        // An unknown outcome then no longer blocks the seat.
-        if reap_verified_dead && lease_released_cleanly {
+        // An uncertain operation holds the slot until its process is verified dead.
+        if operation_released {
             let _ = self.store.mark_operation_process_ended(op_id).await;
         }
 
         if let Some(binding) = self.resume_bindings.read().await.get(seat_id) {
             crate::file_mentions::invalidate(std::path::Path::new(&binding.canonical_cwd));
         }
-        // 5. Close harness session & remove temp MCP bootstrap config / world skill dir.
-        let _ = self.store.close_harness_session(&fence.connection_id).await;
-        cleanup_temp_mcp_config(mcp_config_path);
-        cleanup_temp_world_skill_dir(world_skill_dir);
 
         // Only count as work ("Stay awake after work") and reset auto-wake timers when a turn
         // actually started (`Accepted`). Claim-time rejections / pre-send failures must not trigger
@@ -3092,8 +3184,6 @@ impl RuntimeManager {
             self.mark_scheduled_wake_dirty().await;
         }
 
-        self.finalize_stopped_seat_axes(seat_id, fence.clone())
-            .await;
         completed
     }
 
@@ -3103,28 +3193,24 @@ impl RuntimeManager {
         connection_id: &str,
         daemon_epoch: acr_core::ids::DaemonEpoch,
         conn_gen: acr_core::ids::ConnGen,
-        fallback_policy_revision: acr_core::ids::PolicyRevision,
-    ) -> (Option<PathBuf>, acr_core::ids::PolicyRevision) {
+        policy_revision: acr_core::ids::PolicyRevision,
+    ) -> Option<PathBuf> {
         let Some(acr_bin) = resolve_verified_acr_binary() else {
             tracing::warn!(
                 seat_id = %seat_id,
                 "verified native `acr` executable not found; skipping acr_world MCP config provisioning"
             );
-            return (None, fallback_policy_revision);
+            return None;
         };
-        match self
-            .provision_seat_mcp_config_inner(
-                seat_id,
-                connection_id,
-                daemon_epoch,
-                conn_gen,
-                &acr_bin,
-            )
-            .await
-        {
-            Some((path, pol_rev)) => (Some(path), pol_rev),
-            None => (None, fallback_policy_revision),
-        }
+        self.provision_seat_mcp_config_inner(
+            seat_id,
+            connection_id,
+            daemon_epoch,
+            conn_gen,
+            policy_revision,
+            &acr_bin,
+        )
+        .await
     }
 
     /// Provisions an owner-restricted per-session `acr_world` MCP config referencing a validated
@@ -3138,15 +3224,21 @@ impl RuntimeManager {
         acr_binary: &std::path::Path,
     ) -> Option<PathBuf> {
         let resolved = acr_drivers::discovery::validate_executable(acr_binary).ok()?;
+        let seat = self.store.get_seat(seat_id).await.ok()?;
+        let (_, revision) = self
+            .store
+            .project_with_cli_policy(&seat.project_id)
+            .await
+            .ok()?;
         self.provision_seat_mcp_config_inner(
             seat_id,
             connection_id,
             daemon_epoch,
             conn_gen,
+            revision,
             &resolved.canonical_path,
         )
         .await
-        .map(|(path, _)| path)
     }
 
     async fn provision_seat_mcp_config_inner(
@@ -3155,29 +3247,13 @@ impl RuntimeManager {
         connection_id: &str,
         daemon_epoch: acr_core::ids::DaemonEpoch,
         conn_gen: acr_core::ids::ConnGen,
+        pol_rev: acr_core::ids::PolicyRevision,
         verified_canon: &std::path::Path,
-    ) -> Option<(PathBuf, acr_core::ids::PolicyRevision)> {
+    ) -> Option<PathBuf> {
         let bin_str = verified_canon.to_str()?;
 
         let (ipc_auth, run_dir) = self.ipc_bootstrap.read().await.clone()?;
         acr_core::artifact_fs::reject_symlink_or_reparse_ancestors(&run_dir).ok()?;
-        let policy_revision = self
-            .store
-            .get_seat(seat_id)
-            .await
-            .ok()
-            .and_then(|s| Some(s.project_id))
-            .map(|pid| async move {
-                self.store
-                    .get_project(&pid)
-                    .await
-                    .map(|p| p.policy_revision)
-                    .unwrap_or(1)
-            });
-        let pol_rev = match policy_revision {
-            Some(fut) => fut.await,
-            None => 1,
-        };
         // Bind minted nonce to this daemon's OS process tree so unrelated local processes
         // cannot consume a supervised seat's bootstrap nonce (P0-08).
         let nonce = ipc_auth
@@ -3222,7 +3298,7 @@ impl RuntimeManager {
         let json_bytes = serde_json::to_string_pretty(&payload).ok()?;
         let _ = acr_core::artifact_fs::ensure_owner_dir(&run_dir);
         if crate::state::write_atomic_owner_file(&cfg_path, &json_bytes).is_ok() {
-            Some((cfg_path, pol_rev))
+            Some(cfg_path)
         } else {
             None
         }
@@ -3935,6 +4011,7 @@ impl RuntimeManager {
                     workspace: None,
                     next_scheduled_wake_at: None,
                     quota_resume,
+                    cli_restart_pending: false,
                 },
             );
         }
@@ -4228,6 +4305,7 @@ impl RuntimeManager {
                 workspace: None,
                 next_scheduled_wake_at: None,
                 quota_resume: None,
+                cli_restart_pending: false,
             });
         entry.transport = transport;
         entry.binding = binding;
@@ -4254,16 +4332,7 @@ impl RuntimeManager {
                 &subagent.child_id,
             );
         }
-        let effective_derived = if entry.active_operation.is_none()
-            && entry.active_autonomous_turn_id.is_some()
-            && entry.pending_approvals.is_empty()
-            && transport == TransportState::Connected
-            && binding == SessionBindingState::Bound
-        {
-            DerivedAnimationState::RunningTurn
-        } else {
-            derived
-        };
+        let effective_derived = entry.animation_for_activity(stay_awake);
         entry.derived_animation = effective_derived;
         entry.updated_at = Utc::now();
 
@@ -4368,10 +4437,12 @@ impl RuntimeManager {
                     workspace: None,
                     next_scheduled_wake_at: None,
                     quota_resume: None,
+                    cli_restart_pending: false,
                 });
             entry.transport = TransportState::Stopped;
             entry.binding = SessionBindingState::Unbound;
             entry.fence = fence;
+            entry.cli_restart_pending = false;
             entry.active_operation = None;
             entry.active_autonomous_turn_id = None;
             entry.pending_approvals.clear();
@@ -4457,17 +4528,15 @@ fn is_pinned_session_compatible(
     pinned: &pinned::PinnedSessionResources,
     seat: &SeatInstance,
     trust_profile: acr_core::domain::TrustProfile,
-    canonical_locale: &str,
     policy_revision: acr_core::ids::PolicyRevision,
-    prompt_suggestions: Option<bool>,
 ) -> bool {
-    prompt_suggestions.is_none_or(|enabled| enabled == pinned.prompt_suggestions)
-        && pinned.trust_profile == trust_profile
+    pinned.trust_profile == trust_profile
+        && pinned.seat.project_id == seat.project_id
+        && pinned.seat.driver_id == seat.driver_id
+        && pinned.seat.autonomy_mode == seat.autonomy_mode
         && pinned.seat.harness == seat.harness
-        && pinned.seat.model_slug == seat.model_slug
         && pinned.seat.effort == seat.effort
         && pinned.seat.approval_mode == seat.approval_mode
-        && pinned.locale == canonical_locale
         && pinned.policy_revision == policy_revision
 }
 
@@ -4975,10 +5044,17 @@ mod health_tests {
             )
             .await;
 
-        // Wait longer than the 2-second PINNED_IDLE_GRACE: session and task must stay alive!
+        // Opt-in idle reclamation and a release for a directory change must both spare this task.
+        runtime
+            .idle_policy
+            .send_replace(Some(std::time::Duration::from_secs(2)));
         tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
         assert!(runtime.has_active_background_tasks(&seat.seat_id).await);
         let snap = runtime.get_snapshot(&seat.seat_id).await.unwrap();
+        assert!(runtime
+            .release_cli(&seat.seat_id, &snap.fence.connection_id, true)
+            .await
+            .is_err());
         assert_eq!(snap.background_tasks.len(), 1);
         assert_eq!(
             snap.background_tasks[0].status,
@@ -5166,6 +5242,20 @@ mod health_tests {
             taken.is_some(),
             "pinned session was prematurely reaped while subagent was running"
         );
+
+        runtime
+            .apply_subagent_event(
+                &seat.seat_id,
+                &SubagentEvent::Updated {
+                    child_id: "child-1".into(),
+                    status_label: "Idle".into(),
+                    active_tool: None,
+                    lifecycle_state: Some(acr_core::domain::SubagentLifecycleState::Idle),
+                },
+            )
+            .await;
+        assert!(runtime.has_active_subagents(&seat.seat_id).await);
+        assert!(!runtime.should_keep_pinned(&seat.seat_id).await);
 
         // 5. Completing a parent subagent also retires any still-running nested descendants so
         // stale children cannot keep the session pinned indefinitely.
@@ -5761,13 +5851,13 @@ mod approval_mode_tests {
             (
                 ApprovalMode::Smart,
                 false,
-                ApprovalModeAppliesFrom::NextTurn,
+                ApprovalModeAppliesFrom::TurnInterrupted,
                 0,
             ),
             (
                 ApprovalMode::AutoWorkspace,
                 false,
-                ApprovalModeAppliesFrom::NextTurn,
+                ApprovalModeAppliesFrom::TurnInterrupted,
                 0,
             ),
             (
@@ -6566,15 +6656,10 @@ mod prompt_assembly_tests {
             &pinned,
             &seat,
             seat.trust_profile,
-            "zh-CN",
-            5,
-            Some(false)
-        ));
-        assert!(!is_pinned_session_compatible(
-            &pinned, &seat, seat.trust_profile, "zh-CN", 5, Some(true)
+            5
         ));
         assert!(
-            !is_pinned_session_compatible(&pinned, &seat, seat.trust_profile, "zh-CN", 6, Some(false)),
+            !is_pinned_session_compatible(&pinned, &seat, seat.trust_profile, 6),
             "bumped project policy_revision must force pinned session reconnect"
         );
     }

@@ -12,9 +12,10 @@ import type { DragEvent, ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { useSeat, useUiStore } from "../../stores";
+import { projectCoordinator, useGuildStore, useSeat, useUiStore } from "../../stores";
 import { GuildButton, cx } from "../../ui";
 import { CaretMenu } from "../shared/CaretMenu";
+import { CliRestartNotice } from "../shared/CliRestartNotice";
 import { ArtifactSuggestions } from "./composer/ArtifactSuggestions";
 import { DraftFiles } from "./composer/AttachmentStrip";
 import { CommandSuggestions } from "./composer/CommandSuggestions";
@@ -79,6 +80,12 @@ export function ComposerBar({
   const open = suggestions !== null;
   const seatId = target.kind === "seat" && !sideChat ? target.seatId : null;
   const seat = useSeat(seatId);
+  /** The agent whose CLI gets the message. A side chat has a CLI of its own. */
+  const receiverId = useGuildStore((state) => {
+    if (sideChat) return null;
+    if (target.kind === "project_talk") return projectCoordinator(state.snapshot, target.projectId)?.seatId ?? null;
+    return target.kind === "seat" ? target.seatId : target.parentSeatId;
+  });
   const queued = useQueuedPrompts(seatId);
   const prediction = usePromptPrediction(target, composer, queued.length === 0);
   const predictionId = `${listId}-prediction`;
@@ -192,6 +199,7 @@ export function ComposerBar({
           ))}
         </div>
       ) : null}
+      {receiverId === null ? null : <CliRestartNotice key={receiverId} seatId={receiverId} waiting={queued.some(({ held }) => held === "cli_restart")} />}
       {seatId === null ? null : <QueuedPrompts prompts={queued} running={composer.running} options={composer.promptOptions} />}
       <DraftContextStrip draftKey={composer.draftKey} context={composer.draftContext} projectId={composer.projectId} />
       {composer.blockedByReviewLimit ? (

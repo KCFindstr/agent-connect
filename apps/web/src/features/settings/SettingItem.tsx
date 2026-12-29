@@ -24,11 +24,12 @@ import type { BoundRow, RowContext } from "./boundRows";
 import { BOUND_ROWS } from "./boundRows";
 import type { CustomRow } from "./customRows";
 import { CUSTOM_ROWS } from "./customRows";
+import { ConfirmSwitchTile } from "./ConfirmSwitchTile";
 import type { SettingBinding } from "./settingControls";
 import { SettingControl, storesChoice } from "./settingControls";
-import { SettingRow, SwitchTile } from "./SettingRow";
+import { SettingRow } from "./SettingRow";
 import { TILE_ICONS, isTileSetting, isWideSetting } from "./settingLooks";
-import { SETTING_SHOWN_WHEN } from "./settingsLayout";
+import { SETTING_CONFIRM, SETTING_SHOWN_WHEN } from "./settingsLayout";
 import { rangeText, settingHint, settingLabel } from "./settingText";
 import type { ApprovalMode, GuildSettings } from "@acr/shared-types";
 
@@ -59,9 +60,11 @@ function BindingRow({ binding, hint, modelId }: { binding: SettingBinding; hint?
   const { t, locale } = useI18n();
   const id = useId();
   const { spec, label, changed } = binding;
-  const note = changed && spec.applies !== "now" ? t(`setting.applies.${spec.applies}`) : null;
+  const applies = spec.applies === "next_session" && spec.key.startsWith("remote.") ? "next_connection" : spec.applies;
+  const note = changed && applies !== "now" ? t(`setting.applies.${applies}`) : null;
   if (isTileSetting(spec)) {
-    return <SwitchTile id={id} icon={TILE_ICONS[spec.key]} label={label} hint={hint} note={note} checked={binding.value === true} disabled={binding.disabled} disabledReason={binding.disabledReason} onChange={binding.set} />;
+    const ask = SETTING_CONFIRM[spec.key];
+    return <ConfirmSwitchTile confirm={ask === undefined ? null : { title: t(ask.title), body: t(ask.body), action: t(ask.action) }} id={id} icon={TILE_ICONS[spec.key]} label={label} hint={hint} note={note} checked={binding.value === true} disabled={binding.disabled} disabledReason={binding.disabledReason} onChange={binding.set} />;
   }
   return (
     <SettingRow

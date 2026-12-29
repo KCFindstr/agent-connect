@@ -618,11 +618,7 @@ impl DaemonHandle {
 
     /// Returns true when any seat currently has active runnable work (used by `desktop.closeAction = "ask"`).
     pub async fn has_active_work(&self) -> bool {
-        let held = self.runtime.quota_held_seats().await;
-        self.store
-            .has_runnable_work(&held)
-            .await
-            .unwrap_or(false)
+        self.runtime.has_runnable_work().await
     }
 
     /// Returns the effective per-file prompt attachment size cap for `principal` in bytes.
@@ -1033,12 +1029,13 @@ impl DaemonHandle {
                 validate_attributed_context_caps(blocks)?;
             }
         }
-        let quota_held = match &request.target {
+        let held = match &request.target {
             acr_core::domain::DispatchTarget::Seat { seat_id } => {
                 self.runtime
                     .sweep_expired_quota_holds_for_seat(seat_id)
                     .await;
                 self.runtime.is_seat_quota_held(seat_id).await
+                    || self.runtime.cli_restart_pending(seat_id).await
             }
             _ => false,
         };
@@ -1046,12 +1043,12 @@ impl DaemonHandle {
             self.store
                 .admit_action_step(principal, &request, action)
                 .await?
-        } else if request.attachment_ids.is_empty() && !quota_held {
+        } else if request.attachment_ids.is_empty() && !held {
             self.store.admit_operation(principal, &request).await?
         } else {
             let support = self.runtime.attachment_support_for_admission().await;
             self.store
-                .admit_operation_with_hold(principal, &request, support, quota_held)
+                .admit_operation_with_hold(principal, &request, support, held)
                 .await?
         };
         if !admitted.ack.deduplicated {
@@ -1188,6 +1185,7 @@ impl DaemonHandle {
                 s.model_change = runtime.model_change;
                 s.next_scheduled_wake_at = runtime.next_scheduled_wake_at;
                 s.quota_resume = runtime.quota_resume;
+                s.cli_restart_pending = runtime.cli_restart_pending;
             }
             s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
@@ -1738,6 +1736,8 @@ impl DaemonHandle {
             .runtime
             .apply_live_approval_mode(seat_id, previous_mode, mode)
             .await;
+        drop(_policy);
+        self.runtime.refresh_launch_options(seat_id).await;
         Ok(acr_core::policy::ApprovalModeOutcome { applies_from })
     }
 
@@ -2301,9 +2301,11 @@ impl DaemonHandle {
         project_id: &ProjectId,
         mode: CollaborationMode,
     ) -> CoreResult<()> {
+        let _policy = self.runtime.lock_project_policy(project_id).await;
         self.store
             .set_pod_collaboration_mode(project_id, mode)
             .await?;
+        self.runtime.notify_dispatch();
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "pod_collaboration_mode_changed".to_string(),
@@ -2389,27 +2391,9 @@ impl DaemonHandle {
         }
         let project_id = request.project_id.clone();
         let _policy = self.runtime.lock_project_policy(&project_id).await;
-        let first = self.store.update_project(principal, &request).await;
-        let (mut updated, repo_path_changed, rug_bounds) = match first {
-            Err(CoreError::Rejected { code: RejectionCode::Conflict, ref message })
-                if principal.has_desktop_authority() && message == "cannot change or clear project repoPath while seats have active sessions, live operations, or held worktree leases" =>
-            {
-                let project = self.store.get_project(&project_id).await?;
-                self.store.save_project_trust(&project, None, None, &Default::default()).await?;
-                self.runtime.interrupt_project_for_trust(&project_id).await?;
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
-                loop {
-                    match self.store.update_project(principal, &request).await {
-                        Err(CoreError::Rejected { code: RejectionCode::Conflict, ref message })
-                            if message == "cannot change or clear project repoPath while seats have active sessions, live operations, or held worktree leases" && tokio::time::Instant::now() < deadline => {
-                                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                            }
-                        result => break result?,
-                    }
-                }
-            }
-            result => result?,
-        };
+        // A failed folder change must leave both trust and running work untouched.
+        let (mut updated, repo_path_changed, rug_bounds) =
+            self.store.update_project(principal, &request).await?;
         if repo_path_changed {
             self.runtime
                 .invalidate_project_resume_bindings(&project_id)

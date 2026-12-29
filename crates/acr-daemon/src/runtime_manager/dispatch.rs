@@ -13,6 +13,7 @@ struct Dispatch {
     intent: PersistedDispatchIntent,
     seat: SeatInstance,
     project: ProjectPod,
+    cli_policy_revision: acr_core::ids::PolicyRevision,
     trust_profile: TrustProfile,
     locale: String,
     prompt_suggestions: bool,
@@ -30,6 +31,7 @@ struct TurnSignals {
 }
 
 struct Settlement {
+    ready: bool,
     current_state: OperationState,
     target: Option<OperationState>,
     turn_id: Option<String>,
@@ -74,13 +76,9 @@ impl RuntimeManager {
         let signals = self
             .register_dispatch(&ctx.op, &res, retirement, policy_guard)
             .await;
-        let Some(settlement) = self
+        let settlement = self
             .run_managed_turn(&ctx, &mut res, signals, &mut shutdown_rx)
-            .await
-        else {
-            // Inbox admission failed and the session was already torn down.
-            return;
-        };
+            .await;
         self.finish_dispatch(&ctx.op, res, settlement, shutdown_rx)
             .await;
     }
@@ -98,7 +96,11 @@ impl RuntimeManager {
                 return None;
             }
         };
-        let project = match self.store.get_project(&seat.project_id).await {
+        let (project, cli_policy_revision) = match self
+            .store
+            .project_with_cli_policy(&seat.project_id)
+            .await
+        {
             Ok(p) => p,
             Err(err) => {
                 self.settle_pre_send_failure(&op.op_id, &format!("project lookup failed: {err}"))
@@ -206,16 +208,7 @@ impl RuntimeManager {
         let trust_profile = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
         // Load persisted GuildSettings.locale for localized World Skill, Project-Talk & relay prompts (#11).
         let settings = self.store.load_guild_settings().await.unwrap_or_default();
-        let prompt_suggestions = self
-            .drivers
-            .read()
-            .await
-            .get(seat.harness)
-            .and_then(|driver| driver.manifest().prediction)
-            .is_some_and(|mode| {
-                mode == acr_drivers::prediction::PredictionMode::NativePush
-                    && prediction::enabled(&settings, seat.harness, mode)
-            });
+        let prompt_suggestions = self.native_suggestions(seat.harness, &settings).await;
         let locale = settings.locale;
         let persona = self
             .store
@@ -234,6 +227,7 @@ impl RuntimeManager {
             intent,
             seat,
             project,
+            cli_policy_revision,
             trust_profile,
             locale,
             prompt_suggestions,
@@ -328,7 +322,8 @@ impl RuntimeManager {
         mut shutdown_rx: broadcast::Receiver<()>,
     ) {
         let Settlement {
-            mut current_state,
+            ready,
+            current_state,
             target,
             turn_id,
             terminal_error_detail,
@@ -342,83 +337,53 @@ impl RuntimeManager {
             }
             _ => false,
         };
-        let keep_pinned = target == Some(OperationState::Completed)
-            && (native_pending || self.should_keep_pinned(&seat.seat_id).await)
-            && !seat.user_paused
-            && !seat.user_asleep
-            && shutdown_rx.try_recv().is_err();
-        if keep_pinned {
-            if current_state == OperationState::Dispatching {
-                if self
-                    .store
-                    .transition_operation(
-                        &op.op_id,
-                        Some(OperationState::Dispatching),
-                        OperationState::Accepted,
-                        Some(&fence.connection_id),
-                        Some(fence.conn_gen),
-                        fence.harness_session_id.as_deref(),
-                        turn_id.as_deref(),
-                    )
-                    .await
-                    .is_ok()
-                {
-                    current_state = OperationState::Accepted;
-                }
-            }
-            if self
-                .store
-                .transition_operation(
-                    &op.op_id,
-                    Some(current_state),
-                    OperationState::Completed,
-                    Some(&fence.connection_id),
-                    Some(fence.conn_gen),
-                    fence.harness_session_id.as_deref(),
-                    turn_id.as_deref(),
-                )
+        let keep_pinned = ready
+            && (res.session.supports_idle_reuse()
+                || native_pending
+                || self.should_keep_pinned(&seat.seat_id).await)
+            && !self
+                .seat_user_asleep
+                .read()
                 .await
-                .is_ok()
-            {
-                record_and_broadcast_activity(
-                    &self.store,
-                    &self.events_tx,
-                    ActivityKind::TurnCompleted,
-                    None,
-                    Some(&seat.seat_id),
-                    "Turn finished",
-                    Some("completed".to_owned()),
-                )
-                .await;
-            }
-            let _ = self.store.mark_operation_process_ended(&op.op_id).await;
-            if let Some(binding) = self.resume_bindings.read().await.get(&seat.seat_id) {
-                crate::file_mentions::invalidate(std::path::Path::new(&binding.canonical_cwd));
-            }
+                .get(&seat.seat_id)
+                .copied()
+                .unwrap_or(seat.user_asleep)
+            && matches!(
+                shutdown_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+        let completed = if keep_pinned {
+            self.settle_dispatched_operation(
+                &seat.seat_id,
+                &op.op_id,
+                current_state,
+                target,
+                turn_id.as_deref(),
+                terminal_error_detail.as_deref(),
+                fence,
+                true,
+            )
+            .await
         } else {
             self.clear_background_tasks(&seat.seat_id).await;
             self.clear_seat_subagents(&seat.seat_id).await;
-            let completed = self
-                .teardown_and_finalize(
-                    &seat.seat_id,
-                    &op.op_id,
-                    current_state,
-                    target,
-                    turn_id.as_deref(),
-                    terminal_error_detail.as_deref(),
-                    &res.session,
-                    fence,
-                    res.leased_worktree,
-                    res.mcp_config_path.as_deref(),
-                    res.world_skill_dir.as_deref(),
-                )
-                .await;
-            if completed && matches!(op.target_thread, ThreadScope::Lead) {
-                self.notify_coin_turn_completed(
-                    &seat.seat_id,
-                    turn_id.as_deref().unwrap_or(&op.op_id),
-                );
-            }
+            self.teardown_and_finalize(
+                &seat.seat_id,
+                &op.op_id,
+                current_state,
+                target,
+                turn_id.as_deref(),
+                terminal_error_detail.as_deref(),
+                &res.session,
+                fence,
+                res.leased_worktree,
+                res.mcp_config_path.as_deref(),
+                res.world_skill_dir.as_deref(),
+            )
+            .await
+        };
+        if completed && matches!(op.target_thread, ThreadScope::Lead) {
+            self.notify_coin_turn_completed(&seat.seat_id, turn_id.as_deref().unwrap_or(&op.op_id));
         }
         if seat.harness == HarnessKind::ClaudeCode && turn_id.as_deref().is_some() {
             if let Some(session_id) = conversation.as_deref() {
@@ -428,7 +393,7 @@ impl RuntimeManager {
                     .await;
             }
         }
-        if conversation.is_some() {
+        if turn_id.is_some() && conversation.is_some() {
             let _ = self.store.clear_seat_fork_origin(&seat.seat_id).await;
         }
         if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
@@ -436,14 +401,6 @@ impl RuntimeManager {
         }
 
         if keep_pinned {
-            self.on_seat_turn_finished(&seat.seat_id, Utc::now()).await;
-            if matches!(op.target_thread, ThreadScope::Lead) {
-                self.notify_coin_turn_completed(
-                    &seat.seat_id,
-                    turn_id.as_deref().unwrap_or(&op.op_id),
-                );
-            }
-
             res.conversation = conversation;
             self.park_pinned_session(res, shutdown_rx).await;
         }

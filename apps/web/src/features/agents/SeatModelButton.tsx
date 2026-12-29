@@ -4,7 +4,7 @@ import { Cpu } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
-import { healthFor, useGuildStore, useHarnessHealth, useRuntime } from "../../stores";
+import { healthFor, isCliOpen, useGuildStore, useHarnessHealth, useRuntime } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
 import { GuildBadgeMenu, type BadgeSize, type BadgeVariant, type ToneName, cx } from "../../ui";
 import { defaultEffortOf, defaultModelLabel, modelLabel } from "../harness/harnessModel";
@@ -46,7 +46,8 @@ export interface SeatModelButtonProps {
 export function SeatModelButton({ seat, prefer = "below", size = "md", tone = "neutral", variant = "outline", showIcon = true, title, className }: SeatModelButtonProps): ReactElement {
   const { t } = useI18n();
   const editable = canEditSeatModel(useGuildStore((state) => state.capabilities.seatModel), seat);
-  const newSession = useRuntime(seat.seatId)?.modelChange === "new_session";
+  const runtime = useRuntime(seat.seatId);
+  const newSession = runtime?.modelChange === "new_session";
   const usedModels = useUsedModels(seat.harness);
   const effort = seat.effort ?? "";
   const health = healthFor(useHarnessHealth((state) => state.health), seat.harness);
@@ -93,7 +94,8 @@ export function SeatModelButton({ seat, prefer = "below", size = "md", tone = "n
           void getClient().setSeatModel(seat.seatId, modelId, nextLevel).catch((error: unknown) => reportError(error, seat.displayName));
         }}
       />
-      {newSession ? <p className="px-2.5 py-1 text-[11.5px] text-ink-muted">{t("agents.model.newSession")}</p> : null}
+      {newSession ? <p className="px-2.5 py-1 text-[11.5px] leading-snug text-ink-muted">{t("agents.model.newSession")}</p> : null}
+      {isCliOpen(runtime) ? <p className="px-2.5 py-1 text-[11.5px] leading-snug text-ink-muted">{t("cli.restarts")}</p> : null}
     </GuildBadgeMenu>
   );
 }

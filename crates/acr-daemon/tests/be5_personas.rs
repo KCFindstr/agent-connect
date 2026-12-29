@@ -449,6 +449,302 @@ async fn a_change_reaches_a_running_conversation_once_and_never_the_history() {
 }
 
 #[tokio::test]
+async fn idle_cli_survives_two_turns_and_only_its_own_release() {
+    use acr_core::runtime::{DerivedAnimationState, TransportState};
+    let fixture = boot().await;
+    let daemon = &fixture.daemon;
+    let runtime = daemon.runtime();
+    let seat = "seat-gpt-lead";
+    let epoch = daemon.daemon_epoch();
+    runtime
+        .register_driver(Arc::new(
+            FakeDriver::new(HarnessKind::Codex).with_idle_reuse(),
+        ))
+        .await
+        .unwrap();
+    runtime.apply_stay_awake_setting(Some(0)).await;
+    let run_one = |id: &'static str| async move {
+        submit_to(daemon, seat, id).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let connection: Option<String> = sqlx::query_scalar(
+                    "SELECT connection_id FROM operations WHERE client_request_id = ? AND state = 'completed'"
+                ).bind(id).fetch_optional(daemon.db_pool()).await.unwrap();
+                let snapshot = runtime.get_snapshot(seat).await.unwrap();
+                if connection.as_ref() == Some(&snapshot.fence.connection_id)
+                    && snapshot.active_operation.is_none() && snapshot.transport == TransportState::Connected
+                {
+                    assert_eq!(snapshot.derived_animation, DerivedAnimationState::IdleSleeping);
+                    break snapshot.fence.connection_id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("connected idle session after completion")
+    };
+    let first = run_one("resident-a").await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(
+        !runtime
+            .has_active_turn_in_folder(&fixture.root.join("folder"))
+            .await
+    );
+    // Startup defaults apply on the next launch, never block a hot connection.
+    daemon
+        .patch_settings(
+            &LOCAL,
+            serde_json::from_value(json!({
+                "harness": "codex", "set": {"codex.unloadWaitSeconds": 60}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let original_policy = daemon
+        .store()
+        .get_project(&PROJECT.into())
+        .await
+        .unwrap()
+        .policy_revision;
+    let renamed = daemon
+        .update_project(
+            &LOCAL,
+            serde_json::from_value(json!({
+                "projectId": PROJECT, "name": "Renamed", "accentColor": "#2563EB"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.policy_revision, original_policy + 1);
+    assert_eq!(run_one("resident-b").await, first);
+    daemon
+        .stop_seat_background_tasks(&LOCAL, seat, &first, true, epoch)
+        .await
+        .unwrap();
+    // No extra poll after release: granting trust checks open sessions and writer leases.
+    assert!(!daemon.store().seat_rewind_busy(seat).await.unwrap());
+    let review = daemon.inspect_project_trust(&LOCAL, PROJECT).await.unwrap();
+    daemon
+        .set_project_trust(&LOCAL, PROJECT, Some(&review.settings_hash), true, epoch)
+        .await
+        .unwrap();
+    use acr_core::domain::ApprovalMode;
+    daemon
+        .set_seat_approval_mode(&seat.into(), ApprovalMode::AutoWorkspace)
+        .await
+        .unwrap();
+    let second = run_one("resident-c").await;
+    assert_ne!(first, second);
+    let (_, cli_policy) = daemon
+        .store()
+        .project_with_cli_policy(&PROJECT.into())
+        .await
+        .unwrap();
+    let mode = daemon
+        .set_project_approval_mode(&LOCAL, PROJECT, Some(ApprovalMode::Manual), epoch)
+        .await
+        .unwrap();
+    assert_eq!(
+        mode.seats
+            .iter()
+            .find(|entry| entry.seat_id == seat)
+            .unwrap()
+            .applies_from,
+        Some(acr_core::policy::ProjectApprovalModeAppliesFrom::Now)
+    );
+    assert_eq!(run_one("after-live-downgrade").await, second);
+    daemon
+        .set_project_approval_mode(&LOCAL, PROJECT, None, epoch)
+        .await
+        .unwrap();
+    let check_mcp = |revision| async move {
+        let fence = runtime.get_snapshot(seat).await.unwrap().fence;
+        daemon
+            .store()
+            .verify_seat_mcp_fence_with_policy(
+                &seat.into(),
+                &fence.connection_id,
+                epoch,
+                fence.conn_gen,
+                Some(revision),
+            )
+            .await
+    };
+    check_mcp(cli_policy).await.unwrap();
+    assert_eq!(run_one("after-clearing-default").await, second);
+    assert_eq!(
+        code(
+            daemon
+                .stop_seat_background_tasks(&LOCAL, seat, &first, false, epoch)
+                .await
+        ),
+        RejectionCode::Conflict
+    );
+    assert_eq!(
+        runtime
+            .get_snapshot(seat)
+            .await
+            .unwrap()
+            .fence
+            .connection_id,
+        second
+    );
+    // A change needing a restart must neither kill a background process nor
+    // send the prompt to a CLI using the old settings.
+    let original = daemon.store().get_seat(seat).await.unwrap().autonomy_mode;
+    daemon
+        .set_seat_autonomy_mode(&LOCAL, seat, acr_core::domain::AutonomyMode::Silent, epoch)
+        .await
+        .unwrap();
+    submit_to(daemon, seat, "revert-settings").await;
+    assert_eq!(
+        daemon.list_queued_prompts(&LOCAL, seat).await.unwrap()[0].held,
+        Some(acr_core::policy::PromptHold::CliRestart)
+    );
+    daemon
+        .set_seat_autonomy_mode(&LOCAL, seat, original, epoch)
+        .await
+        .unwrap();
+    assert_eq!(run_one("after-revert").await, second);
+    let resumed: String = sqlx::query_scalar(
+        "SELECT connection_id FROM operations WHERE client_request_id = 'revert-settings' AND state = 'completed'"
+    ).fetch_one(daemon.db_pool()).await.unwrap();
+    assert_eq!(resumed, second);
+    daemon
+        .set_seat_autonomy_mode(&LOCAL, seat, acr_core::domain::AutonomyMode::Silent, epoch)
+        .await
+        .unwrap();
+    submit_to(daemon, seat, "new-settings").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let queue = daemon.list_queued_prompts(&LOCAL, seat).await.unwrap();
+            if queue
+                .first()
+                .is_some_and(|p| p.held == Some(acr_core::policy::PromptHold::CliRestart))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("settings change leaves prompt queued");
+    daemon
+        .stop_seat_background_tasks(&LOCAL, seat, &second, true, epoch)
+        .await
+        .unwrap();
+    let third = run_one("after-restart").await;
+    assert_ne!(third, second);
+    let sent: String = sqlx::query_scalar(
+        "SELECT connection_id FROM operations WHERE client_request_id = 'new-settings' AND state = 'completed'"
+    ).fetch_one(daemon.db_pool()).await.unwrap();
+    assert_eq!(sent, third);
+    // This adapter does not implement /model. Preserve the unsent prompt
+    // and let reverting the model unblock it without interrupting the CLI.
+    let previous = daemon.store().get_seat(seat).await.unwrap();
+    daemon
+        .set_seat_model(
+            &LOCAL,
+            seat,
+            acr_core::policy::SetSeatModelRequest {
+                expected_daemon_epoch: epoch,
+                model_id: "another-model".into(),
+                effort: daemon.store().get_seat(seat).await.unwrap().effort,
+            },
+        )
+        .await
+        .unwrap();
+    submit_to(daemon, seat, "model-switch").await;
+    let wait_for_restart = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime
+                .get_snapshot(seat)
+                .await
+                .unwrap()
+                .cli_restart_pending
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a blocked operation advertises its restart hold");
+        assert_eq!(
+            runtime
+                .get_snapshot(seat)
+                .await
+                .unwrap()
+                .fence
+                .connection_id,
+            third
+        );
+    };
+    wait_for_restart().await;
+    daemon
+        .set_seat_model(
+            &LOCAL,
+            seat,
+            acr_core::policy::SetSeatModelRequest {
+                expected_daemon_epoch: epoch,
+                model_id: previous.model_slug,
+                effort: previous.effort,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_one("after-model-revert").await, third);
+    assert!(
+        !runtime
+            .get_snapshot(seat)
+            .await
+            .unwrap()
+            .cli_restart_pending
+    );
+
+    // A real policy change invalidates MCP. Wait for explicit release instead of
+    // silently killing the CLI at the next dispatch.
+    daemon
+        .update_project(
+            &LOCAL,
+            serde_json::from_value(json!({
+                "projectId": PROJECT, "customInstructionsMd": "Use the new policy"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        code(check_mcp(cli_policy).await),
+        RejectionCode::StaleCatalog
+    );
+    submit_to(daemon, seat, "new-project-policy").await;
+    wait_for_restart().await;
+    daemon
+        .stop_seat_background_tasks(&LOCAL, seat, &third, true, epoch)
+        .await
+        .unwrap();
+    assert_ne!(run_one("after-policy-change").await, third);
+    // The opt-in policy also applies to connections already waiting on their channels.
+    daemon
+        .patch_settings(
+            &LOCAL,
+            serde_json::from_value(json!({
+                "set": {"runtime.memorySaver": true, "runtime.idleSeconds": 0}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.get_snapshot(seat).await.unwrap().transport != TransportState::Stopped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("idle connection released after settings change");
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_interrupted_turn_does_not_deliver_a_persona_revision() {
     let fixture = boot().await;
     fixture.run("plain").await;
@@ -1432,7 +1728,7 @@ async fn replacing_a_trusted_directory_clears_the_grant() {
 }
 
 #[tokio::test]
-async fn rebinding_a_live_project_interrupts_before_using_the_new_folder() {
+async fn rebinding_a_live_project_preserves_trust_and_waits_for_release() {
     use acr_core::domain::{ApprovalMode, TrustProfile};
     let fixture = boot().await;
     let daemon = &fixture.daemon;
@@ -1457,13 +1753,42 @@ async fn rebinding_a_live_project_interrupts_before_using_the_new_folder() {
     wait_live(daemon, &seat).await;
     let replacement = fixture.root.join("replacement");
     std::fs::create_dir(&replacement).unwrap();
-    let updated = daemon
-        .update_project(
-            &LOCAL,
-            serde_json::from_value(json!({"projectId": PROJECT, "repoPath": replacement})).unwrap(),
-        )
+    let change =
+        || serde_json::from_value(json!({"projectId": PROJECT, "repoPath": replacement})).unwrap();
+    assert_eq!(
+        code(daemon.update_project(&LOCAL, change()).await),
+        RejectionCode::Conflict
+    );
+    assert_eq!(
+        daemon.store().get_operation(&op).await.unwrap().state,
+        OperationState::Accepted
+    );
+    assert!(daemon
+        .store()
+        .get_project(&PROJECT.into())
         .await
-        .unwrap();
+        .unwrap()
+        .repo_trust_hash
+        .is_some());
+    assert!(daemon
+        .interrupt_turn(&LOCAL, &seat, ThreadScope::Lead, None, None)
+        .await
+        .unwrap());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while daemon
+            .runtime()
+            .get_snapshot(&seat)
+            .await
+            .unwrap()
+            .transport
+            != acr_core::runtime::TransportState::Stopped
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let updated = daemon.update_project(&LOCAL, change()).await.unwrap();
     assert!(updated.repo_trust_hash.is_none());
     assert_eq!(
         std::fs::canonicalize(updated.repo_path.unwrap()).unwrap(),

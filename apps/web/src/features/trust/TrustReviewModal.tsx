@@ -5,10 +5,11 @@ import type { ReactElement } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore } from "../../stores";
+import { seatsInPod, useGuildStore, useOpenClis } from "../../stores";
 import { useTrustReview } from "../../stores/trustReviewStore";
 import { GuildBadge, GuildButton, GuildModal, cx } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
+import { ReleaseCliNote } from "../shared/ReleaseCliNote";
 import type { TrustGroup } from "./trustReviewModel";
 import { activeEntryCount, groupTrustEntries } from "./trustReviewModel";
 
@@ -46,6 +47,10 @@ export function TrustReviewModal(): ReactElement {
   const pod = useGuildStore((state) => state.snapshot?.projects.find(({ id }) => id === projectId) ?? null);
   const inspect = useGuildStore((state) => state.inspectProjectTrust);
   const grant = useGuildStore((state) => state.grantProjectTrust);
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const releaseIdleClis = useGuildStore((state) => state.releaseIdleClis);
+  const seatIds = projectId === null ? [] : seatsInPod(snapshot, projectId).map(({ seatId }) => seatId);
+  const clis = useOpenClis(seatIds);
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [busy, setBusy] = useState(false);
   const request = useRef(0);
@@ -76,7 +81,8 @@ export function TrustReviewModal(): ReactElement {
   const confirm = async (): Promise<void> => {
     if (phase.kind !== "ready" || repoPath === null || busy) return;
     setBusy(true);
-    const outcome = await grant(phase.inspection, repoPath);
+    // An open CLI was started without this trust. The daemon only grants it once none is left.
+    const outcome = (await releaseIdleClis(seatIds)) ? await grant(phase.inspection, repoPath) : "failed";
     setBusy(false);
     if (outcome === "stale") await load(true);
     else if (outcome === "granted") close();
@@ -102,7 +108,7 @@ export function TrustReviewModal(): ReactElement {
               {t("common.retry")}
             </GuildButton>
           ) : (
-            <GuildButton size="sm" variant="mint" leadingIcon={<ShieldCheck />} loading={busy} disabled={phase.kind !== "ready" || repoPath === null} onClick={() => void confirm()}>
+            <GuildButton size="sm" variant="mint" leadingIcon={<ShieldCheck />} loading={busy} disabled={phase.kind !== "ready" || repoPath === null || clis.busy.length > 0} onClick={() => void confirm()}>
               {t("trustReview.confirm")}
             </GuildButton>
           )}
@@ -152,6 +158,7 @@ export function TrustReviewModal(): ReactElement {
                 </dl>
               </section>
             ))}
+            <ReleaseCliNote {...clis} />
           </>
         )}
       </div>

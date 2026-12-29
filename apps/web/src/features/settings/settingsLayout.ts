@@ -3,7 +3,7 @@
  * row of `boundRows.ts` or `customRows.tsx`. A daemon setting this daemon does not offer is left out,
  * and so is a section with nothing left in it.
  */
-import type { HarnessKind } from "@acr/shared-types";
+import type { HarnessKind, SettingValue } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
 import type { SettingsTab } from "../../stores";
@@ -204,7 +204,7 @@ export const SETTINGS_PAGES: readonly SettingsPageGroup[] = [
         id: "runtime",
         title: "settings.page.runtime",
         sections: [
-          { title: "settings.head.session", rows: ["runtime.idleSeconds", "runtime.steerAckSeconds"] },
+          { title: "settings.head.session", rows: ["runtime.memorySaver", "runtime.idleSeconds", "runtime.steerAckSeconds"] },
           { title: "settings.head.advanced", rows: ["runtime.pythonUtf8", "runtime.portStart", "runtime.portsPerAgent", "runtime.cliStatusCacheMinutes", "runtime.hiddenEnv"], advanced: true },
         ],
       },
@@ -300,8 +300,14 @@ export const SETTING_NONES: Readonly<Record<string, SettingNone>> = {
   "chat.autoLoadMb": "off",
 };
 
+/** Switches that say what they cost before they are turned on. */
+export const SETTING_CONFIRM: Readonly<Record<string, { title: TranslationKey; body: TranslationKey; action: TranslationKey }>> = {
+  "runtime.memorySaver": { title: "setting.runtime.memorySaver.confirm.title", body: "setting.runtime.memorySaver.confirm.body", action: "setting.runtime.memorySaver.confirm.action" },
+};
+
 /** A row that only makes sense next to one value of another setting. */
-export const SETTING_SHOWN_WHEN: Readonly<Record<string, { key: string; value: string }>> = {
+export const SETTING_SHOWN_WHEN: Readonly<Record<string, { key: string; value: SettingValue }>> = {
   "open.editorCommand": { key: "open.editor", value: "custom" },
   "open.terminalCommand": { key: "open.terminal", value: "custom" },
+  "runtime.idleSeconds": { key: "runtime.memorySaver", value: true },
 };

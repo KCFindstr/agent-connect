@@ -208,6 +208,7 @@ fn build_btw_user_entry(
             text,
             client_request_id: None,
             delivery: Some(ChatUserDelivery::Delivered),
+            btw_mentions: Vec::new(),
         },
     }
 }

@@ -53,6 +53,7 @@ pub enum FaultProfile {
 
 /// Deterministic in-memory fake driver with fault injection for M0 contract & chaos tests.
 pub struct FakeDriver {
+    idle_reuse: bool,
     manifest: DriverManifest,
     compatibility: SchemaCompatibility,
     fault_profile: FaultProfile,
@@ -61,6 +62,7 @@ pub struct FakeDriver {
 impl FakeDriver {
     pub fn new(harness: HarnessKind) -> Self {
         Self {
+            idle_reuse: false,
             manifest: DriverManifest {
                 prediction: None,
                 driver_id: format!("fake-{harness:?}").to_lowercase(),
@@ -92,6 +94,12 @@ impl FakeDriver {
         }
     }
 
+    /// Model a multi-turn CLI instead of a one-shot transport.
+    pub fn with_idle_reuse(mut self) -> Self {
+        self.idle_reuse = true;
+        self
+    }
+
     pub fn with_prediction(mut self, mode: crate::prediction::PredictionMode) -> Self {
         self.manifest.prediction = Some(mode);
         self
@@ -117,6 +125,7 @@ struct FakeSessionState {
 }
 
 struct FakeSession {
+    idle_reuse: bool,
     fence: SessionFence,
     fault_profile: FaultProfile,
     control_tx: mpsc::Sender<FencedDriverEvent>,
@@ -126,6 +135,10 @@ struct FakeSession {
 
 #[async_trait]
 impl DriverSession for FakeSession {
+    fn supports_idle_reuse(&self) -> bool {
+        self.idle_reuse
+    }
+
     fn prompt_steer_options(&self) -> acr_core::runtime::PromptSteerOptions {
         acr_core::runtime::PromptSteerOptions {
             supported: true,
@@ -971,6 +984,7 @@ impl AgentDriver for FakeDriver {
 
         Ok((
             Box::new(FakeSession {
+                idle_reuse: self.idle_reuse,
                 fence,
                 fault_profile: self.fault_profile.clone(),
                 control_tx,

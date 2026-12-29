@@ -530,9 +530,9 @@ export function createTauriClient(): DaemonClient {
       const expectedDaemonEpoch = await epoch();
       await invokeFenced("set_seat_awake", { seatId, awake, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    stopSeatBackgroundTasks: async (seatId) => {
+    stopSeatBackgroundTasks: async (seatId, expectedConnectionId, idleOnly) => {
       const expectedDaemonEpoch = await epoch();
-      await invokeFenced("stop_seat_background_tasks", { seatId, expectedDaemonEpoch }, expectedDaemonEpoch);
+      await invokeFenced("stop_seat_background_tasks", { seatId, expectedConnectionId, idleOnly, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     createSeat: async (draft, clientRequestId) => {
       const expectedDaemonEpoch = await epoch();

@@ -102,11 +102,12 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
         const isCommand = prompt.isCommand === true;
         const retryingLimit = !running && prompt.held === "usage_limit";
         const canSteer =
-          !running ||
-          (prompt.held !== "usage_limit" &&
-            !isCommand &&
-            options?.steer.supported === true &&
-            (prompt.attachments.length === 0 || options.steer.files));
+          prompt.held !== "cli_restart" &&
+          (!running ||
+            (prompt.held !== "usage_limit" &&
+              !isCommand &&
+              options?.steer.supported === true &&
+              (prompt.attachments.length === 0 || options.steer.files)));
         const note = [
           prompt.origin === "user" ? null : t(`composer.queue.from.${prompt.origin}`),
           prompt.held === null ? null : t(`composer.queue.held.${prompt.held}`),

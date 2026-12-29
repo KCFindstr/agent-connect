@@ -131,6 +131,16 @@ pub(crate) fn append_attachment_paths(request: &mut DriverRequest, files: &[Prom
 /// Live handle to one running harness session bound to an immutable `SessionFence` (P0-2).
 #[async_trait]
 pub trait DriverSession: Send + Sync {
+    /// Opt in only for persistent transports that accept another prompt after a terminal.
+    fn supports_idle_reuse(&self) -> bool {
+        false
+    }
+
+    /// Check without sending a request or interrupting an autonomous turn.
+    fn can_switch_model(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Returns the immutable connection fence owned by this session.
     fn fence(&self) -> &SessionFence;
 

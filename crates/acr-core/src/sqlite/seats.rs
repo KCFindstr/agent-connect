@@ -448,6 +448,23 @@ impl SqliteStore {
         list_seats_tx(&mut conn).await
     }
 
+    /// Only load seats with work in the queue, even if many CLIs are parked.
+    pub async fn queued_cli_seats(
+        &self,
+    ) -> CoreResult<Vec<(SeatInstance, crate::ids::PolicyRevision)>> {
+        let rows = sqlx::query(
+            "SELECT s.*, p.cli_policy_revision FROM seat_instances s
+             JOIN projects p ON p.id = s.project_id
+             WHERE s.seat_id IN (SELECT seat_id FROM operations WHERE state = 'queued')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(seat_storage_error)?;
+        rows.iter()
+            .map(|row| Ok((row_to_seat(row)?, row.get("cli_policy_revision"))))
+            .collect()
+    }
+
     pub async fn get_seat(&self, seat_id: &str) -> CoreResult<SeatInstance> {
         let mut conn = self.pool.acquire().await.map_err(seat_storage_error)?;
         get_seat_tx(&mut conn, seat_id).await
@@ -622,12 +639,17 @@ impl SqliteStore {
                 .await?;
         }
 
-        sqlx::query("UPDATE projects SET default_approval_mode = ?, policy_revision = policy_revision + 1 WHERE id = ?")
-            .bind(mode.as_ref().map(enum_str).transpose()?)
-            .bind(project_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(seat_storage_error)?;
+        // Approval changes are applied per seat, just like set_seat_approval_mode.
+        // They do not change the MCP catalog for unaffected or hot-switched seats.
+        sqlx::query(
+            "UPDATE projects SET default_approval_mode = ?, policy_revision = policy_revision + 1,
+                 session_neutral_updates = session_neutral_updates + 1 WHERE id = ?",
+        )
+        .bind(mode.as_ref().map(enum_str).transpose()?)
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(seat_storage_error)?;
         let mut seats = Vec::new();
         if let Some(mode) = mode {
             let rows = sqlx::query(
@@ -1094,14 +1116,14 @@ impl SqliteStore {
             .await
     }
 
-    /// Strict call-time live fence + project policy_revision verification for `SeatMcp` (P0-08).
+    /// Strict call-time live fence + project CLI policy verification for `SeatMcp` (P0-08).
     pub async fn verify_seat_mcp_fence_with_policy(
         &self,
         seat_id: &SeatId,
         connection_id: &ConnectionId,
         daemon_epoch: crate::ids::DaemonEpoch,
         conn_gen: ConnGen,
-        expected_min_policy_revision: Option<crate::ids::PolicyRevision>,
+        expected_policy_revision: Option<crate::ids::PolicyRevision>,
     ) -> CoreResult<()> {
         if daemon_epoch != self.daemon_epoch {
             return Err(CoreError::rejected(
@@ -1110,7 +1132,7 @@ impl SqliteStore {
             ));
         }
         let seat_row = sqlx::query(
-            "SELECT s.lifecycle_state, p.policy_revision
+            "SELECT s.lifecycle_state, p.cli_policy_revision
              FROM seat_instances s
              JOIN projects p ON p.id = s.project_id
              WHERE s.seat_id = ?",
@@ -1130,11 +1152,11 @@ impl SqliteStore {
                 "seat is not active",
             ));
         }
-        if let Some(expected_rev) = expected_min_policy_revision {
+        if let Some(expected_rev) = expected_policy_revision {
             let live_rev: i64 = seat_row
-                .try_get("policy_revision")
+                .try_get("cli_policy_revision")
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
-            // Require exact matching policy_revision so any policy/topology mutation immediately
+            // Require an exact CLI policy match so any policy/topology mutation immediately
             // invalidates stale MCP sessions (P0-08).
             if live_rev != expected_rev {
                 return Err(CoreError::rejected(

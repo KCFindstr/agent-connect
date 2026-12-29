@@ -31,6 +31,7 @@ import { MarkdownLite } from "./MarkdownLite";
 import { QuotaResumeNotice } from "./QuotaResumeNotice";
 import { AgentChip } from "./RichChips";
 import { pathBasename } from "./richMedia";
+import { SentBtwMentions } from "./SentBtwMentions";
 import { SentFiles } from "./SentFiles";
 import { ToolCallCard } from "./ToolCallCard";
 import { useCanOpenRichTargets } from "./useCanOpenRichTargets";
@@ -282,6 +283,7 @@ function MessageView({
         </div>
       )}
       <SentFiles attachments={attachments} className={rightAligned ? "justify-end" : undefined} />
+      <SentBtwMentions mentions={entry.btwMentions} />
       {human && entry.delivery && entry.delivery !== "delivered" ? <DeliveryLabel state={entry.delivery} className="px-1" /> : null}
       {activeQuotaResume ? (
         <QuotaResumeNotice

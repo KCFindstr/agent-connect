@@ -14,6 +14,7 @@ import { useSetupWizard } from "../../stores/setupWizardStore";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTextField, cx, seatVisualFamily } from "../../ui";
 import { LaunchRejectionNote, MANAGED_HARNESSES, isUsable } from "../harness";
 import { useQueuedPrompts } from "../inspector/composer/QueuedPrompts";
+import { CliRestartNotice } from "../shared/CliRestartNotice";
 import { MarkdownLite } from "../shared/MarkdownLite";
 import { StepFrame, StepNote } from "./StepFrame";
 import type { AgentStepProps } from "./agentSteps";
@@ -64,8 +65,8 @@ function useTestProgress(projectId: ProjectPod["id"] | undefined, seatId?: SeatI
   const operation = run && runtime?.activeOperation?.clientRequestId === run.clientRequestId ? runtime.activeOperation : null;
   const pending = operation !== null && (runtime?.pendingApprovals.length ?? 0) > 0;
   const queue = useQueuedPrompts(run?.seatId ?? null);
-  const queued = queue.some(({ operationId }) => operationId === run?.admission?.operationId);
-  const progress = run ? resolveRunProgress(run, thread, pending, queued, operation?.harnessTurnId) : null;
+  const waiting = queue.find(({ operationId }) => operationId === run?.admission?.operationId);
+  const progress = run ? resolveRunProgress(run, thread, pending, waiting !== undefined, operation?.harnessTurnId) : null;
   useEffect(() => {
     if (!run || !progress) return;
     if (
@@ -77,7 +78,7 @@ function useTestProgress(projectId: ProjectPod["id"] | undefined, seatId?: SeatI
       useSetupWizard.getState().recordTestRunOutcome(run.seatId, run.clientRequestId, progress.phase, progress.text);
     }
   }, [run, progress?.phase, progress?.text]);
-  return { run, progress };
+  return { run, progress, needsRestart: waiting?.held === "cli_restart" };
 }
 
 export function TestStep({ pod }: AgentStepProps): ReactElement {
@@ -98,7 +99,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
   const defaultPrompt = t("setup.test.prompt");
   const seat = seats.find(({ seatId }) => seatId === chosen) ?? firstReady ?? null;
   const prompt = seat ? (promptsBySeat[seat.seatId] ?? defaultPrompt) : defaultPrompt;
-  const { progress } = useTestProgress(pod.id, seat?.seatId ?? null);
+  const { progress, needsRestart } = useTestProgress(pod.id, seat?.seatId ?? null);
   const busy = progress !== null && (progress.phase === "sending" || progress.phase === "queued" || progress.phase === "working" || progress.phase === "approval");
 
   // Keep outcomes in sync for all tested seats in this project even when another CLI tab is selected.
@@ -200,6 +201,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
               {t(TEST_PHASE_LABEL[progress.phase])}
             </p>
             {progress.text ? <MarkdownLite text={progress.text} className="text-[14px] leading-relaxed text-ink" /> : null}
+            <CliRestartNotice key={seat.seatId} seatId={seat.seatId} waiting={needsRestart} />
             <LaunchRejectionNote seat={seat} action={false} />
             {progress.phase === "approval" || progress.phase === "unconfirmed" ? (
               <GuildButton

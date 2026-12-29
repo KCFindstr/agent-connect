@@ -10,7 +10,7 @@ import { useCallback, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatMessageEntry } from "../../services";
 import { podThreadKey } from "../../services";
-import { useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore, useSeatApprovals } from "../../stores";
+import { openBtwMentions, useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore, useSeatApprovals } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
@@ -64,12 +64,7 @@ export function ProjectTalkPane({ projectId, header, surface = "inspector" }: { 
       const availableAttachments = (entry.attachments ?? []).filter((item) => item.available !== false);
       const attachmentIds = availableAttachments.map((item) => item.attachmentId);
       if (!entry.text.trim() && attachmentIds.length === 0) return;
-      void submitPrompt(
-        target,
-        entry.text,
-        attachmentIds.length > 0 ? { attachmentIds } : undefined,
-        availableAttachments,
-      );
+      void submitPrompt(target, entry.text, { attachmentIds, btwMentions: openBtwMentions(entry.btwMentions) }, availableAttachments);
     },
     [submitPrompt, target],
   );

@@ -21,6 +21,7 @@ import type {
   BuildEditRequest,
   BuildUndoEntry,
   CampusLayoutExport,
+  ChatBtwMention,
   DerivedAnimationState,
   HarnessHealth,
   HostPathCompletionEntry,
@@ -48,7 +49,7 @@ import { readDemoArtifact } from "./demo/demoArtifactContent";
 import { daemonTreatDetail } from "../features/activity/activityUtils";
 import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import type { Locale, TranslationKey } from "../i18n";
-import { projectCoordinator } from "../stores/selectors";
+import { parkedCli, projectCoordinator } from "../stores/selectors";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { pushToast } from "../ui";
 import { humanMessage, systemMessage } from "./chatFactory";
@@ -834,7 +835,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       refused: [],
     };
   });
-  const admissions = new Map<string, { input: string; ack: OperationAdmissionAck }>();
+  const admissions = new Map<string, { input: string; ack: OperationAdmissionAck; btwMentions: ChatBtwMention[] }>();
   const cancelled = new Set<string>();
   const publishedQueues = new Map<string, string>();
   const findRuntime = (seatId: SeatId) => world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId);
@@ -873,8 +874,10 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     delivery: "delivered" | "canceled" | "failed" = "delivered",
   ): void => {
     if (request.input.kind !== "literal_prompt") return;
+    const btwMentions = admissions.get(request.clientRequestId)?.btwMentions ?? [];
     scheduler.upsertChat(threadKeyForTarget(request.target), {
       ...humanMessage(request.input.text, delivery), id: operationId, turnId, clientRequestId: request.clientRequestId, attachments,
+      ...(btwMentions.length > 0 ? { btwMentions } : {}),
     });
   };
 
@@ -1025,7 +1028,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       attachments: attachments.map((file) => ({ attachmentId: file.attachmentId,
         handedOver: support[file.kind] === "native" ? "native" : "path" })),
     };
-    admissions.set(request.clientRequestId, { input, ack });
+    admissions.set(request.clientRequestId, { input, ack, btwMentions: btw.named(request.btwMentions ?? []) });
     if (shouldQueue && request.input.kind === "literal_prompt") {
       const positions = [...prompts.values()].filter(({ record }) => record.seatId === seatId)
         .map(({ record }) => record.position);
@@ -1314,10 +1317,13 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       }
       scheduler.emitSnapshot();
     }),
-    stopSeatBackgroundTasks: (seatId) => respond(() => {
+    stopSeatBackgroundTasks: (seatId, connectionId, idleOnly) => respond(() => {
       requireManagedDemoSeat(world, seatId);
-      world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, backgroundTasks: [] }));
+      const cli = parkedCli(findRuntime(seatId) ?? null);
+      if (cli === null || cli.connectionId !== connectionId || (idleOnly && cli.busy)) throw new DaemonClientError("CONFLICT", "CLI session changed or busy");
+      world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, transport: "stopped", binding: "unbound", backgroundTasks: [], subagents: [], derivedAnimation: "idle_sleeping" }));
       emitter.emit({ kind: "seat_background_tasks_updated", seatId, tasks: [] });
+      scheduler.emitSnapshot();
     }),
     createSeat: (draft, requestId) => respond(() => {
       const seat = management.createSeat(draft, requestId);
@@ -1422,7 +1428,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         dirty: true,
         contentsToken: `demo-worktree-${seat.seatId}`,
         unmergedCommits: 2,
-        inUse: runtime.activeOperation !== null,
+        inUse: runtime.transport === "connected",
         missing: false,
         createdAt: runtime.updatedAt,
       }];
@@ -1468,7 +1474,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       const runtime = world.snapshot.runtimes.find((item) => `wt-${item.seatId}` === request.worktreeId);
       const workspace = runtime?.workspace;
       if (!runtime || workspace?.kind !== "worktree") throw new DaemonClientError("NOT_FOUND", "No such worktree");
-      if (runtime.activeOperation) throw new DaemonClientError("WRITER_LEASE_HELD", "The worktree is in use");
+      if (runtime.transport === "connected") throw new DaemonClientError("WRITER_LEASE_HELD", "The worktree is in use");
       if (!request.discard || request.expectedDirty !== true ||
           request.expectedContentsToken !== `demo-worktree-${runtime.seatId}` || request.expectedUnmergedCommits !== 2) {
         throw new DaemonClientError("CONFLICT", "The worktree holds work that exists nowhere else");

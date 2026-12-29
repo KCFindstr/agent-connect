@@ -93,7 +93,12 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
           },
         };
       }
-      const optimistic = { ...humanMessage(trimmed, "sending"), clientRequestId, ...(attachments.length > 0 ? { attachments } : {}) };
+      const optimistic = {
+        ...humanMessage(trimmed, "sending"),
+        clientRequestId,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(extras.btwMentions?.length ? { btwMentions: extras.btwMentions } : {}),
+      };
       upsert(threadKey, optimistic);
       const targetProjectId =
         target.kind === "project_talk"

@@ -83,13 +83,7 @@ pub(crate) fn start(
                         .await
                         .ok()
                         .is_some_and(|settings| settings.keep_awake_on_ac);
-                    has_enabled_work(enabled, async || {
-                        store
-                            .has_runnable_work(&manager.quota_held_seats().await)
-                            .await
-                            .unwrap_or(false)
-                    })
-                    .await
+                    has_enabled_work(enabled, async || manager.has_runnable_work().await).await
                 };
                 let has_work = tokio::select! {
                     biased;
@@ -200,6 +194,42 @@ mod readiness_tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn restart_holds_commands_and_project_talk_before_and_after_claim() {
+        let store = fixture().await;
+        let held = ["seat-claude-lead".into()];
+        for kind in ["slash_command", "project_talk"] {
+            sqlx::query("UPDATE operations SET kind = ?, input_ref = ?")
+                .bind(kind)
+                .bind(
+                    serde_json::to_string(
+                        &acr_core::commands::PromptInputEnvelope::LiteralPrompt {
+                            text: "message".into(),
+                            attributed_context: Vec::new(),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .execute(store.pool())
+                .await
+                .unwrap();
+            assert!(!store
+                .has_runnable_work_with_cli_holds(&[], &held)
+                .await
+                .unwrap());
+            assert!(store
+                .claim_ready_with_cli_holds(&[], &held)
+                .await
+                .unwrap()
+                .is_none());
+            let (op, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
+            assert_eq!(op.op_id, "queued");
+            // A change arriving just after claim must preserve that same operation.
+            assert!(store.defer_for_cli_release(&op.op_id).await.unwrap());
+            assert!(store.has_runnable_work(&[]).await.unwrap());
+        }
     }
 
     #[tokio::test]

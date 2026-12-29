@@ -123,12 +123,21 @@ async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
 pub(super) enum PinnedCommand {
     Take(TakeReply),
     Stop(oneshot::Sender<()>),
+    Release {
+        idle_only: bool,
+        reply: oneshot::Sender<CoreResult<()>>,
+    },
 }
 
 pub(super) struct PinnedSessionHandle {
     pub cmd_tx: mpsc::Sender<PinnedCommand>,
-    pub cwd: String,
     pub connection_id: String,
+    pub policy_revision: acr_core::ids::PolicyRevision,
+    pub rejected_model: Option<String>,
+    pub model_unconfirmed: bool,
+    pub model: String,
+    pub effort: Option<String>,
+    pub autonomy: acr_core::domain::AutonomyMode,
 }
 
 impl RuntimeManager {
@@ -153,31 +162,11 @@ impl RuntimeManager {
     /// Returns true if the seat has any active background tasks or running subagents that require
     /// keeping the underlying CLI session process alive.
     pub(super) async fn should_keep_pinned(&self, seat_id: &str) -> bool {
-        self.seats.read().await.get(seat_id).is_some_and(|r| {
-            r.background_tasks.iter().any(|t| t.status.is_active())
-                || !r.subagents.is_empty()
-                || r.pending_approvals
-                    .iter()
-                    .any(|a| a.state == acr_core::runtime::ApprovalState::Pending)
-        })
-    }
-
-    /// Returns true if any parked pinned session (background task, timer, or autonomous wake)
-    /// is currently alive in `folder`.
-    pub(super) async fn has_pinned_session_in_folder(&self, folder: &std::path::Path) -> bool {
-        let canonical_target =
-            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-        let cwds: Vec<String> = self
-            .pinned_sessions
-            .lock()
+        self.seats
+            .read()
             .await
-            .values()
-            .map(|h| h.cwd.clone())
-            .collect();
-        cwds.into_iter().any(|cwd| {
-            let candidate = std::fs::canonicalize(&cwd).unwrap_or_else(|_| PathBuf::from(&cwd));
-            candidate == canonical_target
-        })
+            .get(seat_id)
+            .is_some_and(SeatRuntimeSnapshot::has_background_work)
     }
 
     /// Takes ownership of a parked pinned session for `seat_id` so the next turn reuses the live
@@ -195,7 +184,7 @@ impl RuntimeManager {
     }
 
     /// Stops any existing parked pinned handle without clearing the seat's background task list.
-    async fn stop_pinned_handle_only(&self, seat_id: &str) -> bool {
+    pub(super) async fn stop_pinned_handle_only(&self, seat_id: &str) -> bool {
         let handle = self.pinned_sessions.lock().await.remove(seat_id);
         let Some(handle) = handle else {
             return false;
@@ -216,7 +205,37 @@ impl RuntimeManager {
         self.clear_seat_subagents(seat_id).await;
     }
 
-    /// Gracefully stops and reaps every parked pinned session (used on daemon shutdown).
+    /// This is a user request, never a wildcard stop of whichever connection is newest.
+    pub(crate) async fn release_cli(
+        &self,
+        seat_id: &str,
+        connection_id: &str,
+        idle_only: bool,
+    ) -> CoreResult<()> {
+        let conflict =
+            || CoreError::rejected(RejectionCode::Conflict, "CLI session changed or busy");
+        let _guard = self
+            .try_seat_supervisor_lock(&seat_id.to_owned())
+            .await
+            .ok_or_else(conflict)?;
+        let cmd = self
+            .pinned_sessions
+            .lock()
+            .await
+            .get(seat_id)
+            .filter(|handle| handle.connection_id == connection_id)
+            .map(|handle| handle.cmd_tx.clone())
+            .ok_or_else(conflict)?;
+        let (reply, rx) = oneshot::channel();
+        cmd.send(PinnedCommand::Release { idle_only, reply })
+            .await
+            .map_err(|_| conflict())?;
+        rx.await.map_err(|_| conflict())??;
+        self.forget_prediction(seat_id).await;
+        Ok(())
+    }
+
+    /// Gracefully stops and reaps every parked pinned session on daemon shutdown.
     pub async fn shutdown_all_pinned_sessions(&self) {
         self.reset_predictions(None).await;
         let handles: Vec<PinnedSessionHandle> = self
@@ -234,7 +253,7 @@ impl RuntimeManager {
         }
     }
 
-    pub(super) async fn teardown_pinned_resources(&self, res: PinnedSessionResources) {
+    pub(super) async fn teardown_pinned_resources(&self, res: PinnedSessionResources) -> bool {
         let seat_id = res.seat.seat_id.clone();
         {
             let mut guard = self.live_sessions.write().await;
@@ -250,8 +269,9 @@ impl RuntimeManager {
             res.session.send_fenced(&res.fence, DriverRequest::Shutdown),
         )
         .await;
+        let mut released = false;
         if let Ok(term_proof) = res.session.kill_process_tree().await {
-            if res.leased_worktree && term_proof.verified_dead {
+            if term_proof.verified_dead {
                 let fence_ok = term_proof.connection_id == res.fence.connection_id
                     && term_proof
                         .fence
@@ -261,7 +281,9 @@ impl RuntimeManager {
                                 && f.daemon_epoch == res.fence.daemon_epoch
                         })
                         .unwrap_or(true);
-                if fence_ok {
+                if !res.leased_worktree {
+                    released = fence_ok;
+                } else if fence_ok {
                     if let Some(real_tree_id) = term_proof.process_tree_id.as_deref() {
                         if let Ok(sealed) = VerifiedProcessTreeDeath::from_verified_reap(
                             res.fence.connection_id.clone(),
@@ -269,27 +291,43 @@ impl RuntimeManager {
                             real_tree_id,
                             OsReapMechanism::DriverSessionReap,
                         ) {
-                            let _ = self.store.release_worktree_lease(&seat_id, &sealed).await;
+                            released = self
+                                .store
+                                .release_worktree_lease(&seat_id, &sealed)
+                                .await
+                                .is_ok();
                         }
                     }
                 }
             }
         }
-        let _ = self
+        let approvals_expired = self
             .store
             .expire_approvals_for_connection(&res.fence.connection_id)
-            .await;
-        let _ = self
+            .await
+            .is_ok();
+        let closed = self
             .store
             .close_harness_session(&res.fence.connection_id)
-            .await;
+            .await
+            .is_ok();
         cleanup_temp_mcp_config(res.mcp_config_path.as_deref());
         cleanup_temp_world_skill_dir(res.world_skill_dir.as_deref());
         self.clear_background_tasks(&seat_id).await;
         self.clear_seat_subagents(&seat_id).await;
-        self.on_seat_turn_finished(&seat_id, Utc::now()).await;
+        let was_held = self
+            .seats
+            .read()
+            .await
+            .get(&seat_id)
+            .is_some_and(|s| s.cli_restart_pending);
         self.finalize_stopped_seat_axes(&seat_id, res.fence).await;
+        // A simultaneous quota hold can keep the queue parked after release.
+        if was_held {
+            self.refresh_prompt_queue(&seat_id).await;
+        }
         self.notify_dispatch();
+        released && approvals_expired && closed
     }
 
     pub(super) async fn park_pinned_session(
@@ -339,17 +377,35 @@ impl RuntimeManager {
                 }
             }
         }
+        // Serialize publication with sleep: either sleep sees the handle, or
+        // this task observes sleep and reaps the session instead of parking it.
+        let asleep = self.seat_user_asleep.read().await;
+        if asleep
+            .get(&seat_id)
+            .copied()
+            .unwrap_or(res.seat.user_asleep)
+        {
+            drop(asleep);
+            self.teardown_pinned_resources(res).await;
+            return;
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel(4);
         let my_cmd_tx = cmd_tx.clone();
         self.pinned_sessions.lock().await.insert(
             seat_id.clone(),
             PinnedSessionHandle {
                 cmd_tx,
-                cwd: res.cwd.clone(),
                 connection_id: res.fence.connection_id.clone(),
+                policy_revision: res.policy_revision,
+                rejected_model: None,
+                model_unconfirmed: false,
+                model: res.seat.model_slug.clone(),
+                effort: res.seat.effort.clone(),
+                autonomy: res.seat.autonomy_mode,
             },
         );
         let mgr = Arc::clone(self);
+        drop(asleep);
         tokio::spawn(async move {
             mgr.run_pinned_session_loop(res, cmd_rx, my_cmd_tx, shutdown_rx)
                 .await;
@@ -365,8 +421,16 @@ impl RuntimeManager {
     ) {
         let seat_id = res.seat.seat_id.clone();
         let live_turn_id = Arc::new(RwLock::new(None));
-        let policy_stop = Arc::new(Notify::new());
-        self.live_sessions.write().await.insert(
+        // Preserve a policy stop delivered between the terminal and registration as idle.
+        let mut live_sessions = self.live_sessions.write().await;
+        let previous = live_sessions
+            .get(&seat_id)
+            .filter(|live| live.fence.connection_id == res.fence.connection_id);
+        let policy_stop = previous
+            .map(|live| Arc::clone(&live.policy_stop))
+            .unwrap_or_default();
+        let briefing = previous.map_or_else(|| res.briefing.clone(), |live| live.briefing.clone());
+        live_sessions.insert(
             seat_id.clone(),
             LiveSessionHandle {
                 session: Arc::clone(&res.session),
@@ -378,11 +442,12 @@ impl RuntimeManager {
                 active_turn_id: Arc::clone(&live_turn_id),
                 steer_inflight: Arc::new(Mutex::new(())),
                 steer_boundary_tx: None,
-                briefing: res.briefing.clone(),
+                briefing,
                 isolate_project_config: res.isolate_project_config,
                 policy_stop: Arc::clone(&policy_stop),
             },
         );
+        drop(live_sessions);
         let held_lease_snapshot = res.active_worktree.as_ref().map(|wt| WorkspaceWriterLease {
             worktree_path: wt.clone(),
             holder_seat_id: seat_id.clone(),
@@ -413,7 +478,9 @@ impl RuntimeManager {
         let mut child_chat: Option<ChatCapture> = None;
         let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(120));
         chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut idle_policy = self.idle_policy.subscribe();
         let mut idle_deadline = None;
+        let mut release_reply = None;
         let mut deltas_open = true;
         let mut snapshots_open = true;
         let mut stop_reply = None;
@@ -428,6 +495,18 @@ impl RuntimeManager {
                     if let Some(chat) = child_chat.take() {
                         chat.finish_preserving_streaming().await;
                     }
+                    // Approval changes are serialized with dispatch by the project
+                    // policy lock. Copy the mode actually acknowledged by the CLI.
+                    if let Some(live) = self
+                        .live_sessions
+                        .read()
+                        .await
+                        .get(&seat_id)
+                        .filter(|live| live.fence.connection_id == res.fence.connection_id)
+                    {
+                        res.briefing = live.briefing.clone();
+                        res.seat.approval_mode = live.briefing.approval_mode;
+                    }
                     let _ = request.reply.send(Some(res));
                     return;
                 };
@@ -438,11 +517,15 @@ impl RuntimeManager {
                     break;
                 }
             }
-            if active.is_some() || self.should_keep_pinned(&seat_id).await {
-                idle_deadline = None;
+            let timeout = *idle_policy.borrow_and_update();
+            if let Some(grace) = timeout {
+                if active.is_some() || self.should_keep_pinned(&seat_id).await {
+                    idle_deadline = None;
+                } else {
+                    idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
+                }
             } else {
-                idle_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + self.idle_grace());
+                idle_deadline = None;
             }
             let deadline = takeover.as_ref().and_then(|request| request.deadline).or(idle_deadline);
             tokio::select! {
@@ -451,6 +534,16 @@ impl RuntimeManager {
                         Some(PinnedCommand::Take(reply)) => {
                             takeover = Some(Takeover::new(reply));
                         }
+                        Some(PinnedCommand::Release { idle_only, reply }) => {
+                            if active.is_some() || (idle_only && self.should_keep_pinned(&seat_id).await) {
+                                let _ = reply.send(Err(CoreError::rejected(
+                                    RejectionCode::Conflict, "CLI still has background work",
+                                )));
+                                continue;
+                            }
+                            release_reply = Some(reply);
+                            break;
+                        }
                         Some(PinnedCommand::Stop(done)) => {
                             stop_reply = Some(done);
                             break;
@@ -458,6 +551,7 @@ impl RuntimeManager {
                         None => break,
                     }
                 }
+                _ = idle_policy.changed() => idle_deadline = None,
                 _ = shutdown_rx.recv() => break,
                 _ = policy_stop.notified() => break,
                 _ = async {
@@ -645,7 +739,17 @@ impl RuntimeManager {
                 map.remove(&seat_id);
             }
         }
-        self.teardown_pinned_resources(res).await;
+        let released = self.teardown_pinned_resources(res).await;
+        if let Some(reply) = release_reply {
+            let _ = reply.send(if released {
+                Ok(())
+            } else {
+                Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "CLI release could not be verified",
+                ))
+            });
+        }
         if let Some(request) = takeover {
             let _ = request.reply.send(None);
         }
@@ -972,21 +1076,10 @@ impl RuntimeManager {
         } else {
             turn_id
         };
-        let next_anim = if entry.active_operation.is_some() {
-            entry.derived_animation
-        } else if next_turn.is_some() && entry.pending_approvals.is_empty() {
-            DerivedAnimationState::RunningTurn
-        } else {
-            SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
-                entry.transport,
-                None,
-                &entry.pending_approvals,
-                stay_awake,
-            )
-        };
+        let old_turn = std::mem::replace(&mut entry.active_autonomous_turn_id, next_turn);
+        let next_anim = entry.animation_for_activity(stay_awake);
         let changed =
-            entry.active_autonomous_turn_id != next_turn || entry.derived_animation != next_anim;
-        entry.active_autonomous_turn_id = next_turn;
+            entry.active_autonomous_turn_id != old_turn || entry.derived_animation != next_anim;
         entry.derived_animation = next_anim;
         if changed {
             entry.updated_at = now;
@@ -1084,6 +1177,33 @@ mod tests {
             prompt_suggestions: false,
         };
         (daemon, res)
+    }
+
+    #[tokio::test]
+    async fn sleep_and_retirement_cover_a_session_parked_after_the_terminal() {
+        for retire in [false, true] {
+            let (daemon, res) = parked_fake().await;
+            let runtime = Arc::clone(daemon.runtime());
+            let seat = res.seat.seat_id.clone();
+            let (_shutdown, rx) = broadcast::channel(1);
+            if retire {
+                let guard = runtime.seat_supervisor_lock(&seat).await.lock_owned().await;
+                let signal = runtime.retirement_signal(&seat).await;
+                let manager = Arc::clone(&runtime);
+                let id = seat.clone();
+                let retiring = tokio::spawn(async move { manager.retire_managed_seat(&id).await });
+                signal.notified().await;
+                runtime.park_pinned_session(res, rx).await;
+                drop(guard);
+                retiring.await.unwrap().unwrap();
+            } else {
+                runtime.set_seat_awake_state(&seat, false, false).await;
+                runtime.park_pinned_session(res, rx).await;
+            }
+            assert!(!runtime.pinned_sessions.lock().await.contains_key(&seat));
+            assert!(!runtime.live_sessions.read().await.contains_key(&seat));
+            daemon.graceful_shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2270,6 +2390,9 @@ mod tests {
             });
             let (seat, fence) = (res.seat.clone(), res.fence.clone());
             let runtime = Arc::clone(daemon.runtime());
+            runtime
+                .idle_policy
+                .send_replace(Some(std::time::Duration::from_secs(2)));
             let seat_id = seat.seat_id.as_str();
             daemon
                 .store()

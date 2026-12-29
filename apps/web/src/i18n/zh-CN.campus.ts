@@ -436,7 +436,7 @@ export const zhCNCampus = {
   "showcase.identity.nameInvalid": "项目名称必须为单行且不能包含控制字符。",
   "showcase.identity.repoConfirm.changeTitle": "更改代码仓库文件夹？",
   "showcase.identity.repoConfirm.clearTitle": "清除代码仓库文件夹？",
-  "showcase.identity.repoConfirm.body": "此项目中进行中的轮次将被中断，工作区信任也会重置。",
+  "showcase.identity.repoConfirm.body": "工作区信任会重置。",
   "showcase.identity.repoConfirm.old": "当前",
   "showcase.identity.repoConfirm.new": "新路径",
   "showcase.identity.repoConfirm.changeAction": "更改文件夹",

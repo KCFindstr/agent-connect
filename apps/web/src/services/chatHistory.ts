@@ -232,6 +232,7 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
         ...base, kind: "message", author: "human", authorLabel: "Guild Master", seatId: null, text: entry.text,
         operationId: id,
         ...(entry.clientRequestId === null ? {} : { clientRequestId: entry.clientRequestId }),
+        ...(entry.btwMentions === undefined ? {} : { btwMentions: entry.btwMentions }),
         delivery: entry.delivery ?? (turnStatus === "failed" ? "failed" : turnStatus === "indeterminate" ? "unknown" : "delivered"),
       };
     case "assistant":

@@ -1093,10 +1093,18 @@ pub async fn set_seat_awake(
 pub async fn stop_seat_background_tasks(
     daemon: State<'_, DaemonHandle>,
     seat_id: SeatId,
+    expected_connection_id: String,
+    idle_only: Option<bool>,
     expected_daemon_epoch: DaemonEpoch,
 ) -> Result<(), CoreRejection> {
     daemon
-        .stop_seat_background_tasks(&Principal::Desktop, &seat_id, expected_daemon_epoch)
+        .stop_seat_background_tasks(
+            &Principal::Desktop,
+            &seat_id,
+            &expected_connection_id,
+            idle_only.unwrap_or(false),
+            expected_daemon_epoch,
+        )
         .await
         .map_err(|e| e.to_wire_rejection())
 }

@@ -26,7 +26,7 @@ export function SettingsSection({ title, description, icon, actions, children, c
       headerIcon={icon}
       headerActions={actions}
       headingLevel={3}
-      className={className}
+      className={cx(folded && "pcr-panel--folded", className)}
       bodyClassName={cx("flex flex-col", folded ? "hidden" : rows ? "!py-1" : "gap-3")}
     >
       {description ? <p className="text-[12.5px] leading-snug text-ink-soft">{description}</p> : null}

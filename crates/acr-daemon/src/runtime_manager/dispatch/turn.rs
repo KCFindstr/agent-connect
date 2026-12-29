@@ -209,7 +209,7 @@ impl RuntimeManager {
         res: &mut SessionResources,
         signals: TurnSignals,
         shutdown_rx: &mut broadcast::Receiver<()>,
-    ) -> Option<Settlement> {
+    ) -> Settlement {
         let Dispatch {
             op,
             seat,
@@ -263,25 +263,19 @@ impl RuntimeManager {
                     if let Some(error) = maybe_err {
                         tracing::warn!(%error, "could not prepare the inbox for dispatch");
                     }
-                    self.teardown_and_finalize(
-                        &seat.seat_id,
-                        &op.op_id,
-                        OperationState::Dispatching,
-                        Some(if scheduled_wake {
+                    // No prompt reached the transport. Keep an existing healthy CLI usable.
+                    return Settlement {
+                        ready: true,
+                        current_state: OperationState::Dispatching,
+                        target: Some(if scheduled_wake {
                             OperationState::Interrupted
                         } else {
                             OperationState::Failed
                         }),
-                        None,
-                        None,
-                        session,
-                        fence,
-                        res.leased_worktree,
-                        res.mcp_config_path.as_deref(),
-                        res.world_skill_dir.as_deref(),
-                    )
-                    .await;
-                    return None;
+                        turn_id: None,
+                        terminal_error_detail: None,
+                        conversation: res.conversation.clone(),
+                    };
                 }
             }
         }
@@ -295,7 +289,11 @@ impl RuntimeManager {
         let resumed_session = &res.conversation;
         let canonical_locale = res.locale.as_str();
         let channels = &mut res.channels;
-        let mut conversation = fence.harness_session_id.clone();
+        let mut conversation = res
+            .conversation
+            .clone()
+            .or_else(|| fence.harness_session_id.clone());
+        let mut ready = stopped_unsent;
         let mut current_state = OperationState::Dispatching;
         let mut turn = ManagedTurn::new(
             &op.target_thread,
@@ -620,6 +618,13 @@ impl RuntimeManager {
                             {
                                 updated.target_thread.clone_from(&op.target_thread);
                                 current_state = OperationState::Accepted;
+                                // The acceptance transaction may have superseded a pending
+                                // continuation. Refresh it before publishing the active turn.
+                                if self.seats.read().await.get(&seat.seat_id)
+                                    .is_some_and(|runtime| runtime.quota_resume.is_some())
+                                {
+                                    self.refresh_prompt_queue(&seat.seat_id).await;
+                                }
                                 peer_items.clear();
                                 if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await
                                 {
@@ -770,6 +775,8 @@ impl RuntimeManager {
                                 terminal_error_detail = Some(safe_err);
                             }
                         }
+                        // Only the matching terminal proves that the driver finished the turn.
+                        ready = true;
                         final_target_state = Some(target);
                         break;
                     }
@@ -826,8 +833,6 @@ impl RuntimeManager {
             }
         }
 
-        // Orderly teardown BEFORE releasing the SQLite operation slot so no subsequent claim can
-        // race teardown, worktree release, or session cleanup (P0-01, P0-03).
         let target = final_target_state.or_else(|| {
             if !current_state.is_terminal() && current_state != OperationState::Indeterminate {
                 Some(OperationState::Indeterminate)
@@ -849,12 +854,13 @@ impl RuntimeManager {
             self.clear_live_task_list(&seat.seat_id, turn.id()).await;
         }
 
-        Some(Settlement {
+        Settlement {
+            ready,
             current_state,
             target,
             turn_id: turn.id().map(str::to_owned),
             terminal_error_detail,
             conversation,
-        })
+        }
     }
 }

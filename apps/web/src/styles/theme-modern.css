@@ -593,6 +593,11 @@
     text-shadow: none;
     box-shadow: none;
   }
+  :root[data-guild-theme="modern"] .pcr-panel--folded > .pcr-panel-header {
+    padding-bottom: calc(0.45rem + 1px);
+    border-radius: calc(var(--panel-radius) - 1px);
+    border-bottom: 0;
+  }
   :root[data-guild-theme="modern"] .pcr-panel-header .pcr-pod-name {
     color: var(--m3-on-surface);
   }

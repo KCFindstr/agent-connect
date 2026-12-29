@@ -1804,6 +1804,7 @@ impl GenericAcpDriver {
             Arc::clone(&norm.actual_effort)
         };
         let session = AcpSession {
+            model_control_supported,
             predictions: self.predictions.clone(),
             reported_effort,
             vendor: self.vendor,
@@ -3479,6 +3480,7 @@ impl DeferredTurnState {
 }
 
 struct AcpSession {
+    model_control_supported: bool,
     predictions: Arc<prediction::Predictions>,
     reported_effort: Arc<std::sync::Mutex<Option<String>>>,
     vendor: AcpVendor,
@@ -4653,6 +4655,14 @@ impl AcpSession {
 
 #[async_trait]
 impl DriverSession for AcpSession {
+    fn can_switch_model(&self, model: &str) -> bool {
+        self.model_control_supported && !model.trim().is_empty()
+    }
+
+    fn supports_idle_reuse(&self) -> bool {
+        true
+    }
+
     async fn predict_next_prompt(
         &self,
         req: crate::prediction::PredictionRequest,

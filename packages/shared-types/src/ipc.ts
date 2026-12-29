@@ -105,6 +105,7 @@ import type {
   ProjectWorktree,
   RemoveWorktreeOutcome,
   RemoveWorktreeRequest,
+  StopSeatBackgroundTasksRequest,
   WorkspaceKind,
 } from "./runtime";
 import type {
@@ -203,6 +204,7 @@ export interface CompanionSeatSummary extends SeatInstance {
   persona?: CompanionSeatPersona | null;
   nextScheduledWakeAt?: IsoTimestamp | null;
   quotaResume?: QuotaResume | null;
+  cliRestartPending?: boolean;
 }
 
 /** Scope-filtered Remote Companion snapshot mirroring `CompanionCampusSnapshot` (P1-13). */
@@ -711,7 +713,8 @@ export interface TauriIpcContract {
   run_git_action: { args: { request: GitActionRequest }; result: GitActionResult };
   search_project_files: { args: { request: SearchProjectFilesRequest }; result: SearchProjectFilesResult };
   set_seat_awake: { args: { seatId: SeatId; awake: boolean; expectedDaemonEpoch: DaemonEpoch }; result: void };
-  stop_seat_background_tasks: { args: { seatId: SeatId; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  /** Closes the CLI a seat keeps open between turns, with everything it started. */
+  stop_seat_background_tasks: { args: { seatId: SeatId } & StopSeatBackgroundTasksRequest; result: void };
   create_seat: { args: { request: CreateSeatRequest }; result: SeatInstance };
   fork_seat: { args: { request: ForkSeatRequest }; result: SeatInstance };
   update_seat: { args: { request: UpdateSeatRequest }; result: SeatInstance };
@@ -1241,7 +1244,7 @@ export interface CompanionHttpContract {
   "POST /api/v1/seats/:seatId/relocate": { request: SeatRelocationRequest & { expectedDaemonEpoch: DaemonEpoch }; response: SeatInstance };
   "POST /api/v1/seats/:seatId/awake": { request: { awake: boolean; expectedDaemonEpoch: DaemonEpoch }; response: void };
   "POST /api/v1/seats/:seatId/autonomy": { request: { autonomyMode: AutonomyMode; expectedDaemonEpoch: DaemonEpoch }; response: void };
-  "POST /api/v1/seats/:seatId/background-tasks/stop": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "POST /api/v1/seats/:seatId/background-tasks/stop": { request: StopSeatBackgroundTasksRequest; response: void };
   "POST /api/v1/seats/:seatId/persona": {
     request: { expectedRevision: number; persona: SeatPersona | null; expectedDaemonEpoch: DaemonEpoch };
     response: SeatPersonaRecord;

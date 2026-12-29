@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { childThreadKey, seatThreadKey } from "../../services";
-import { childSessionContextFor, dispatchTargetFor, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
+import { childSessionContextFor, dispatchTargetFor, openBtwMentions, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
@@ -76,12 +76,7 @@ export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatPr
       const availableAttachments = (entry.attachments ?? []).filter((item) => item.available !== false);
       const attachmentIds = availableAttachments.map((item) => item.attachmentId);
       if (!entry.text.trim() && attachmentIds.length === 0) return;
-      void submitPrompt(
-        target,
-        entry.text,
-        attachmentIds.length > 0 ? { attachmentIds } : undefined,
-        availableAttachments,
-      );
+      void submitPrompt(target, entry.text, { attachmentIds, btwMentions: openBtwMentions(entry.btwMentions) }, availableAttachments);
     },
     [submitPrompt, target],
   );

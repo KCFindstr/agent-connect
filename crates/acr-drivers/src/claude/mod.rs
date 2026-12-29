@@ -2681,6 +2681,14 @@ impl ClaudeSession {
 
 #[async_trait]
 impl DriverSession for ClaudeSession {
+    fn can_switch_model(&self, model: &str) -> bool {
+        !model.trim().is_empty()
+    }
+
+    fn supports_idle_reuse(&self) -> bool {
+        true
+    }
+
     async fn predict_next_prompt(
         &self,
         req: crate::prediction::PredictionRequest,
@@ -3234,6 +3242,9 @@ impl DriverSession for ClaudeSession {
                         false,
                     )
                     .await?;
+                    let mut norm = self.normalizer.lock().await;
+                    norm.model_slug = args.trim().to_owned();
+                    norm.actual_model = None;
                 }
                 "claude:stop" | "/stop" => {
                     self.send_control(

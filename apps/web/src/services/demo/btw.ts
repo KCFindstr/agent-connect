@@ -1,5 +1,5 @@
 /** Sample `/btw` side chats: each question gets a short read-only answer with one thought, two tool calls and a streamed reply. */
-import type { AttributedContextBlock, BtwChat, BtwMention, BtwStartRequest, BtwStartResult, BtwSummary, ChatTurnStatus, ChatWireEntry, PromptAttachment, SeatInstance } from "@acr/shared-types";
+import type { AttributedContextBlock, BtwChat, BtwMention, BtwStartRequest, BtwStartResult, BtwSummary, ChatBtwMention, ChatTurnStatus, ChatWireEntry, PromptAttachment, SeatInstance } from "@acr/shared-types";
 
 import type { ClientEventEmitter } from "../emitter";
 import { DaemonClientError } from "../errors";
@@ -110,6 +110,11 @@ export class DemoBtw {
       const lines = [...chat.entries.values()].flatMap((entry) => (entry.kind === "user" ? [`Question: ${entry.text}`] : entry.kind === "assistant" ? [`Answer: ${entry.text}`] : []));
       return { sourceKind: "btw_mention", sourceLabel: chat.title, content: lines.join("\n\n") };
     });
+  }
+
+  /** The mentioned side chats as a sent message names them. */
+  named(mentions: readonly BtwMention[]): ChatBtwMention[] {
+    return mentions.map(({ btwId }) => ({ btwId, title: this.find(btwId).title }));
   }
 
   /** Closes a side chat for good. */

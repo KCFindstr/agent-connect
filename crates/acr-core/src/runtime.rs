@@ -816,9 +816,54 @@ pub struct SeatRuntimeSnapshot {
     pub next_scheduled_wake_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_resume: Option<QuotaResume>,
+    /// Queued work (including project talk and commands) needs a fresh connection.
+    #[serde(default)]
+    pub cli_restart_pending: bool,
 }
 
 impl SeatRuntimeSnapshot {
+    /// A reusable connection by itself is neither a running job nor a reason to stay awake.
+    pub fn has_background_work(&self) -> bool {
+        self.background_tasks
+            .iter()
+            .any(|task| task.status.is_active())
+            || self
+                .subagents
+                .iter()
+                .any(|child| child.lifecycle_state != crate::domain::SubagentLifecycleState::Idle)
+            || self
+                .pending_approvals
+                .iter()
+                .any(|a| a.state == ApprovalState::Pending)
+            || self.active_autonomous_turn_id.is_some()
+    }
+
+    pub fn animation_for_activity(&self, stay_awake: bool) -> DerivedAnimationState {
+        // A wake may publish its first frame before the transport snapshot catches up.
+        if self.active_autonomous_turn_id.is_some()
+            && self.active_operation.is_none()
+            && self.pending_approvals.is_empty()
+        {
+            return DerivedAnimationState::RunningTurn;
+        }
+        let derived = Self::compute_derived_animation_with_stay_awake(
+            self.transport,
+            self.active_operation.as_ref(),
+            &self.pending_approvals,
+            stay_awake,
+        );
+        if self.transport == TransportState::Connected
+            && self.binding == SessionBindingState::Bound
+            && self.active_operation.is_none()
+            && derived == DerivedAnimationState::ReadyHot
+        {
+            if !stay_awake && !self.has_background_work() {
+                return DerivedAnimationState::IdleSleeping;
+            }
+        }
+        derived
+    }
+
     /// Derives the 4-state campus animation label from the 5 orthogonal axes.
     pub fn compute_derived_animation(
         transport: TransportState,

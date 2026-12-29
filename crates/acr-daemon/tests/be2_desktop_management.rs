@@ -1390,6 +1390,7 @@ async fn stop_holds_two_prompts_and_the_next_prompt_runs_first() {
 
     let daemon = boot().await;
     let driver = FakeDriver::new(HarnessKind::ClaudeCode)
+        .with_idle_reuse()
         .with_fault_profile(FaultProfile::EmitConcurrentApprovals);
     daemon
         .runtime()
@@ -1424,6 +1425,10 @@ async fn stop_holds_two_prompts_and_the_next_prompt_runs_first() {
 
     let next = prompt(&daemon, "resume-with-next").await;
     wait_for_operation(&daemon, &next, OperationState::Accepted).await;
+    let stopped = daemon.store().get_operation(&active).await.unwrap();
+    let resumed = daemon.store().get_operation(&next).await.unwrap();
+    assert!(stopped.connection_id.is_some());
+    assert_eq!(stopped.connection_id, resumed.connection_id);
     assert!(!daemon.store().get_seat(SEAT).await.unwrap().user_paused);
     let queue = daemon.list_queued_prompts(&LOCAL, SEAT).await.unwrap();
     assert_eq!(

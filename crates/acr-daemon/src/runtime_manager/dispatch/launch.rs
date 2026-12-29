@@ -2,31 +2,107 @@
 use super::*;
 
 impl RuntimeManager {
+    pub(super) async fn native_suggestions(
+        &self,
+        harness: HarnessKind,
+        settings: &acr_core::settings::GuildSettings,
+    ) -> bool {
+        self.drivers
+            .read()
+            .await
+            .get(harness)
+            .and_then(|driver| driver.manifest().prediction)
+            .is_some_and(|mode| {
+                mode == acr_drivers::prediction::PredictionMode::NativePush
+                    && prediction::enabled(settings, harness, mode)
+            })
+    }
+
+    pub(crate) async fn cli_restart_pending(&self, seat_id: &str) -> bool {
+        if !self.pinned_sessions.lock().await.contains_key(seat_id) {
+            return false;
+        }
+        let Ok(seat) = self.store.get_seat(seat_id).await else {
+            return false;
+        };
+        let Ok((_, revision)) = self.store.project_with_cli_policy(&seat.project_id).await else {
+            return false;
+        };
+        self.needs_cli_release(&seat, revision).await
+    }
+
+    // Check before taking over: a takeover can itself interrupt a running wake.
+    // Process defaults (locale, environment, suggestions and CLI flags) apply
+    // at the next cold launch. A changed project policy requires a fresh MCP fence.
+    pub(crate) async fn needs_cli_release(
+        &self,
+        seat: &SeatInstance,
+        revision: acr_core::ids::PolicyRevision,
+    ) -> bool {
+        let sessions = self.live_sessions.read().await;
+        let parked = self.pinned_sessions.lock().await;
+        let Some(handle) = parked.get(&seat.seat_id) else {
+            return false;
+        };
+        let Some(live) = sessions
+            .get(&seat.seat_id)
+            .filter(|live| live.fence.connection_id == handle.connection_id)
+        else {
+            return false;
+        };
+        let current = live.briefing.approval_mode;
+        // A policy tightening must invalidate an incompatible connection immediately.
+        current.rank() <= seat.approval_mode.rank()
+            && (handle.policy_revision != revision
+                || handle.model_unconfirmed
+                || current != seat.approval_mode
+                || handle.effort != seat.effort
+                || handle.autonomy != seat.autonomy_mode
+                || (handle.model != seat.model_slug
+                    && (handle.rejected_model.as_ref() == Some(&seat.model_slug)
+                        || !live.session.can_switch_model(&seat.model_slug))))
+    }
+
+    async fn defer_for_cli_release(&self, op: &OperationRecord) {
+        if !matches!(self.store.defer_for_cli_release(&op.op_id).await, Ok(true)) {
+            self.settle_pre_send_rejection(
+                &op.op_id,
+                "Close the CLI to apply the new launch settings",
+                RejectionCode::Conflict,
+            )
+            .await;
+        } else if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
+            broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
+        }
+    }
+
     pub(super) async fn open_dispatch_session(
         self: &Arc<Self>,
         ctx: &Dispatch,
         shutdown_rx: &broadcast::Receiver<()>,
     ) -> Option<SessionResources> {
-        let Dispatch {
-            op, seat, locale, ..
-        } = ctx;
+        let Dispatch { op, seat, .. } = ctx;
         let trust_profile = ctx.trust_profile;
-        let canonical_locale = acr_core::prompt_templates::normalize_locale(locale);
+        if self.needs_cli_release(seat, ctx.cli_policy_revision).await {
+            self.defer_for_cli_release(op).await;
+            return None;
+        }
         // If this seat already has a live pinned session (holding timers/schedules/background
         // tasks), reuse it when config and project policy_revision still match so running
         // background jobs stay alive without carrying a stale SeatMcp fence.
         let reused_pinned = if let Some(pinned) = self.take_pinned_session(&seat.seat_id).await {
-            // Switching suggestions alone must not kill existing background work.
-            let defer_switch = pinned.prompt_suggestions != ctx.prompt_suggestions
-                && self.should_keep_pinned(&seat.seat_id).await;
-            if is_pinned_session_compatible(
-                &pinned,
-                seat,
-                trust_profile,
-                canonical_locale,
-                ctx.project.policy_revision,
-                (!defer_switch).then_some(ctx.prompt_suggestions),
-            ) {
+            let same_workspace = self
+                .resolve_side_workspace_cwd(seat, &ctx.project)
+                .await
+                .is_ok_and(|cwd| cwd == pinned.cwd);
+            if same_workspace
+                && is_pinned_session_compatible(
+                    &pinned,
+                    seat,
+                    trust_profile,
+                    ctx.cli_policy_revision,
+                )
+            {
                 Some(pinned)
             } else {
                 self.teardown_pinned_resources(pinned).await;
@@ -37,10 +113,59 @@ impl RuntimeManager {
         };
 
         if let Some(mut pinned) = reused_pinned {
+            if op.kind == OperationKind::QuotaResume
+                && (op.harness_session_id.is_none()
+                    || op.harness_session_id.as_ref()
+                        != pinned
+                            .conversation
+                            .as_ref()
+                            .or(pinned.fence.harness_session_id.as_ref()))
+            {
+                self.park_pinned_session(pinned, shutdown_rx.resubscribe())
+                    .await;
+                self.settle_pre_send_rejection(
+                    &op.op_id,
+                    "The conversation of the stopped turn is gone",
+                    RejectionCode::Conflict,
+                )
+                .await;
+                return None;
+            }
             if !self.validate_dispatch_target(ctx, &pinned.cwd).await {
                 self.park_pinned_session(pinned, shutdown_rx.resubscribe())
                     .await;
                 return None;
+            }
+            if pinned.seat.model_slug != seat.model_slug {
+                let switch = DriverRequest::InvokeMappedRpc {
+                    command_id: "/model".into(),
+                    args: seat.model_slug.clone(),
+                    client_request_id: op.client_request_id.clone(),
+                };
+                if let Err(error) = pinned.session.send_fenced(&pinned.fence, switch).await {
+                    // Unsupported leaves the original model intact. With an uncertain
+                    // control reply only a fresh connection can confirm the model.
+                    let id = pinned.fence.connection_id.clone();
+                    self.park_pinned_session(pinned, shutdown_rx.resubscribe())
+                        .await;
+                    if let Some(handle) = self
+                        .pinned_sessions
+                        .lock()
+                        .await
+                        .get_mut(&seat.seat_id)
+                        .filter(|h| h.connection_id == id)
+                    {
+                        if matches!(error, acr_drivers::DriverError::Unsupported(_)) {
+                            handle.rejected_model = Some(seat.model_slug.clone());
+                        } else {
+                            handle.model_unconfirmed = true;
+                        }
+                    }
+                    self.defer_for_cli_release(op).await;
+                    return None;
+                }
+                pinned.briefing.requested_model = Some(seat.model_slug.clone());
+                pinned.briefing.actual_model = None;
             }
             let _ = self
                 .store
@@ -275,13 +400,13 @@ impl RuntimeManager {
 
         // Issue a real per-session seat MCP bootstrap nonce + owner-only config file (P0-08)
         // and localized out-of-repo World Skill directory (`world_prompt.txt`).
-        let (mcp_config_path, session_policy_revision) = self
+        let mcp_config_path = self
             .provision_seat_mcp_config(
                 &seat.seat_id,
                 &connection_id,
                 daemon_epoch,
                 conn_gen,
-                project.policy_revision,
+                ctx.cli_policy_revision,
             )
             .await;
         let launch_prompt = crate::briefing::world_prompt(
@@ -679,7 +804,7 @@ impl RuntimeManager {
             active_worktree,
             conversation: resumed_session,
             locale: acr_core::prompt_templates::normalize_locale(locale).to_owned(),
-            policy_revision: session_policy_revision,
+            policy_revision: ctx.cli_policy_revision,
             prompt_suggestions: ctx.prompt_suggestions,
         })
     }

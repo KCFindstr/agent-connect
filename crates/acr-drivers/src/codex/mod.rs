@@ -1900,6 +1900,18 @@ impl CodexSession {
 
 #[async_trait]
 impl DriverSession for CodexSession {
+    fn can_switch_model(&self, model: &str) -> bool {
+        !model.trim().is_empty()
+            && model
+                .trim()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    fn supports_idle_reuse(&self) -> bool {
+        true
+    }
+
     fn fork_fell_back(&self) -> bool {
         self.fork_fell_back
     }
@@ -2776,11 +2788,7 @@ impl DriverSession for CodexSession {
                 }
                 "codex:model" | "/model" => {
                     let next_model = args.trim();
-                    if next_model.is_empty()
-                        || !next_model
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                    {
+                    if !self.can_switch_model(next_model) {
                         return Err(DriverError::Protocol(format!(
                             "invalid Codex model slug `{next_model}`"
                         )));

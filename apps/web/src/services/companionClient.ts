@@ -1204,11 +1204,11 @@ export function createCompanionClient(): DaemonClient {
         isNoContent,
       );
     },
-    stopSeatBackgroundTasks: async (seatId) => {
+    stopSeatBackgroundTasks: async (seatId, expectedConnectionId, idleOnly) => {
       if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Stop background tasks");
       await send(
         "POST /api/v1/seats/:seatId/background-tasks/stop",
-        { params: { seatId }, body: { expectedDaemonEpoch: queueEpoch() } },
+        { params: { seatId }, body: { expectedConnectionId, idleOnly, expectedDaemonEpoch: queueEpoch() } },
         isNoContent,
       );
     },

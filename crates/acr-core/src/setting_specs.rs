@@ -1515,6 +1515,16 @@ fn build_setting_catalog() -> Vec<SettingSpec> {
     );
     s.push(
         SpecBuilder::new(
+            "runtime.memorySaver",
+            None,
+            SettingKind::Switch,
+            SettingValue::Bool(false),
+            SettingApplies::Now,
+        )
+        .build(),
+    );
+    s.push(
+        SpecBuilder::new(
             "runtime.idleSeconds",
             None,
             SettingKind::Number,

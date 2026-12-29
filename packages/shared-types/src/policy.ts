@@ -93,7 +93,8 @@ export interface PickedPromptFiles {
   refused: RefusedPromptFile[];
 }
 
-export type PromptHold = "stopped" | "asleep" | "usage_limit" | "approval";
+/** `cli_restart`: new settings need a new CLI, and the open one closes only when the user releases it. */
+export type PromptHold = "stopped" | "asleep" | "usage_limit" | "cli_restart" | "approval";
 export interface QueuedPrompt {
   operationId: OperationId;
   seatId: SeatId;

@@ -7,11 +7,12 @@ import { useEffect, useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { isValidProjectName } from "../../services";
-import { useGuildStore } from "../../stores";
+import { seatsInPod, useGuildStore, useOpenClis } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { useSetupWizard } from "../../stores/setupWizardStore";
 import { GuildButton, GuildTextField, PodShapeGlyph, cx } from "../../ui";
 import { beginProjectCarpetPlacement } from "../build-mode";
+import { ReleaseCliNote } from "../shared/ReleaseCliNote";
 import { RepoPathInput } from "../shared/RepoPathInput";
 import { recordRecentRepoPath } from "../shared/localPathSuggestions";
 import { POD_NAME_MAX_LENGTH } from "../shared/podIdentityPalette";
@@ -81,8 +82,13 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
   const [busy, setBusy] = useState(false);
   const nextPath = path.trim() === "" ? null : path.trim();
   const nameOk = name.trim() !== "" && isValidProjectName(name);
-  const dirty = name.trim() !== pod.name || (canEditPath && nextPath !== pod.repoPath);
-  const canSave = dirty && nameOk && !pathUnreadable && !busy;
+  const movesFolder = canEditPath && nextPath !== pod.repoPath;
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const releaseIdleClis = useGuildStore((state) => state.releaseIdleClis);
+  const seatIds = seatsInPod(snapshot, pod.id).map(({ seatId }) => seatId);
+  const clis = useOpenClis(seatIds);
+  const dirty = name.trim() !== pod.name || movesFolder;
+  const canSave = dirty && nameOk && !pathUnreadable && !busy && !(movesFolder && clis.busy.length > 0);
 
   useEffect(() => {
     onDirty(dirty);
@@ -92,10 +98,11 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
   const save = async (): Promise<void> => {
     if (!canSave) return;
     setBusy(true);
-    const updated = await updateProject({
+    // An open CLI works in the old folder.
+    const updated = movesFolder && !(await releaseIdleClis(seatIds)) ? null : await updateProject({
       projectId: pod.id,
       ...(name.trim() === pod.name ? {} : { name: name.trim() }),
-      ...(nextPath === pod.repoPath || !canEditPath ? {} : { repoPath: nextPath }),
+      ...(movesFolder ? { repoPath: nextPath } : {}),
     });
     setBusy(false);
     if (!updated) return;
@@ -107,6 +114,7 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
       <GuildTextField label={t("setup.project.name")} value={name} maxLength={POD_NAME_MAX_LENGTH} onValueChange={setName} error={nameOk ? null : t("showcase.identity.nameInvalid")} />
       <RepoPathInput label={t("setup.project.folder")} value={path} onChange={setPath} disabled={!canEditPath || busy} />
       <RepositoryLine path={path.trim()} onUnreadableChange={setPathUnreadable} />
+      {movesFolder ? <ReleaseCliNote {...clis} /> : null}
       <GuildButton type="submit" size="sm" variant="gold" leadingIcon={<Check />} className="self-start" loading={busy} disabled={!canSave}>
         {t("setup.project.save")}
       </GuildButton>

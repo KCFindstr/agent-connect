@@ -1,4 +1,4 @@
-import type { BuiltinWakePrompt, ParsedToolCommand, ParsedToolOutput, WakePromptTemplate } from "@acr/shared-types";
+import type { BuiltinWakePrompt, ChatBtwMention, ParsedToolCommand, ParsedToolOutput, WakePromptTemplate } from "@acr/shared-types";
 export type { ParsedToolCommand, ParsedToolOutput, ToolField } from "@acr/shared-types";
 export type { AutoWakeActiveHours, AutoWakePrompt, AutoWakeSchedule, BuiltinWakePrompt, SeatAutoWake, WakePromptTemplate } from "@acr/shared-types";
 import type { DiffFileContents, DiffFileContentsQuery, FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
@@ -62,6 +62,7 @@ import type {
   SearchQuery,
   SearchPage,
   CommandCatalog,
+  ConnectionId,
   CommandInvokeRequest,
   CommandInvokeResponse,
   CompletionCandidate,
@@ -321,6 +322,8 @@ export interface ChatMessageEntry extends ChatEntryBase {
   clientRequestId?: string;
   /** Daemon operation id for human prompts (used to cancel queued prompts before editing). */
   operationId?: string;
+  /** The `/btw` side chats that went along with a human prompt. Some may be closed by now. */
+  btwMentions?: readonly ChatBtwMention[];
 }
 
 export interface ChatToolCallEntry extends ChatEntryBase {
@@ -529,7 +532,8 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   runGitAction(request: Omit<GitActionRequest, "expectedDaemonEpoch">): Promise<GitActionResult>;
   searchProjectFiles(request: SearchProjectFilesRequest): Promise<SearchProjectFilesResult>;
   setSeatAwake(seatId: SeatId, awake: boolean): Promise<void>;
-  stopSeatBackgroundTasks(seatId: SeatId): Promise<void>;
+  /** Closes this connection of a CLI that is between turns. With `idleOnly`, refused while the CLI still has work. */
+  stopSeatBackgroundTasks(seatId: SeatId, connectionId: ConnectionId, idleOnly: boolean): Promise<void>;
   createSeat(draft: SeatDraft, clientRequestId: string): Promise<SeatInstance>;
   forkSeat(request: Omit<ForkSeatRequest, "expectedDaemonEpoch">): Promise<SeatInstance>;
   updateSeat(seatId: SeatId, patch: UpdateSeatPatch): Promise<SeatInstance>;

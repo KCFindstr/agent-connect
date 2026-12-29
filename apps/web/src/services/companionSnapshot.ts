@@ -231,6 +231,7 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
     } : null,
     nextScheduledWakeAt: seat.nextScheduledWakeAt ?? null,
     quotaResume: seat.quotaResume ?? null,
+    cliRestartPending: seat.cliRestartPending ?? false,
   };
 }
 

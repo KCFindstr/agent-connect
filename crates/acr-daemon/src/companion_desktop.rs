@@ -831,16 +831,31 @@ async fn set_seat_autonomy_handler(
         .map_err(map_error_response)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReleaseCliBody {
+    expected_daemon_epoch: DaemonEpoch,
+    expected_connection_id: String,
+    #[serde(default)]
+    idle_only: bool,
+}
+
 async fn stop_seat_background_tasks_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
     Path(seat_id): Path<SeatId>,
-    Json(body): Json<EpochBody>,
+    Json(body): Json<ReleaseCliBody>,
 ) -> Result<StatusCode, DesktopHttpErr> {
     let principal = authenticate_desktop_write(&state, &headers).await?;
     state
         .daemon
-        .stop_seat_background_tasks(&principal, &seat_id, body.expected_daemon_epoch)
+        .stop_seat_background_tasks(
+            &principal,
+            &seat_id,
+            &body.expected_connection_id,
+            body.idle_only,
+            body.expected_daemon_epoch,
+        )
         .await
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(map_error_response)

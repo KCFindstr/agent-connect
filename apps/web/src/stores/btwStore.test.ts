@@ -5,8 +5,10 @@ import { addDraftBtwMention, btwDraftKey, draftKey, readDraft, writeDraft } from
 import { createInitialWorkbenchState } from "../features/workbench/workbenchReducer";
 import type { ChatMessageEntry, DaemonClient } from "../services";
 import { DaemonClientError } from "../services";
+import { translateCurrent } from "../i18n";
+import { useToastStore } from "../ui/primitives/toastStore";
 import type { BtwUpdatedEvent } from "./btwStore";
-import { seatBtws, useBtwStore } from "./btwStore";
+import { openBtwMentions, seatBtws, useBtwStore } from "./btwStore";
 import { installBtwTabSync, openBtw } from "./btwTabSync";
 import { getClient, installClient } from "./guild/support";
 import { usePocketStore } from "./pocketChatStore";
@@ -298,6 +300,11 @@ export async function runBtwStoreTests(): Promise<{ passed: number }> {
       closeReply = () => Promise.resolve();
       await btw().closeBtw(drop);
       assert(closes.join() === `${drop},${drop}` && entry(drop) === undefined, "the daemon closes it");
+      const sent = [{ btwId: keep, title: "keep me" }, { btwId: drop, title: "drop me" }];
+      assert(openBtwMentions(sent).map((ref) => ref.btwId).join() === keep && openBtwMentions().length === 0, "only an open side chat can go along again");
+      const before = tabs();
+      openBtw(drop);
+      assert(tabs() === before && useToastStore.getState().toasts.some((toast) => toast.title === translateCurrent("btw.error.closed")), "opening a closed one only says that it is closed");
       assert(readDraft(btwDraftKey(drop)).text === "" && readDraft(chat).btwMentions.map((ref) => ref.btwId).join() === keep, "its unsent text and its mentions go");
       btw().applyBtwEvent(event(drop, "ended", 1));
       writeDraft(chat, { btwMentions: [] });

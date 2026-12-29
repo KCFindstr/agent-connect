@@ -1,6 +1,8 @@
 import type { ApprovalRecord, OperationRecord, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 
 import { SUMMARY_OP_ID_PREFIX } from "../../services/companionSnapshot";
+import { backgroundWork, parkedCli } from "../../stores/selectors";
+import { shouldWarnOnSeatNap } from "./SeatModeControls";
 import { canInterrupt, isSeatTurnRunning, resolveStopTarget } from "./seatStopTarget";
 
 function assert(condition: unknown, message: string): void {
@@ -236,5 +238,29 @@ export function runSeatControlsTests(): { passed: number } {
   const promptTurn = makeRuntime({ activeOperation: makeOp("accepted") });
   assert(resolveStopTarget(promptTurn, chat) !== null && resolveStopTarget(promptTurn, talk) === null, "Project Talk does not stop a main chat turn");
 
-  return { passed: 6 };
+  // 7) A CLI that stays open between turns: at rest it may be closed for another action, with work of its own it may not.
+  const fence = { daemonEpoch: 1, connGen: 1, connectionId: "conn-1", harnessSessionId: "sess-1" };
+  const rest = parkedCli(makeRuntime({ fence }));
+  assert(rest?.connectionId === "conn-1" && !rest.busy, "an open CLI without a turn rests");
+  assert(parkedCli(makeRuntime({ fence, transport: "stopped" })) === null, "a stopped agent has no CLI to close");
+  assert(parkedCli(makeRuntime({ fence, activeOperation: makeOp("accepted") })) === null, "a turn is stopped, not closed");
+  assert(parkedCli(makeRuntime({ fence, activeAutonomousTurnId: "turn-9" })) === null, "a turn the agent started itself counts as a turn");
+  const at = "2026-12-28T10:00:00Z";
+  const task = { taskId: "t1", kind: "command", title: "Preview", startedAt: at, updatedAt: at } as const;
+  assert(parkedCli(makeRuntime({ fence, backgroundTasks: [{ ...task, status: "running" }] }))?.busy === true, "a running background task keeps the CLI busy");
+  assert(parkedCli(makeRuntime({ fence, backgroundTasks: [{ ...task, status: "completed" }] }))?.busy === false, "a finished background task does not");
+  assert(parkedCli(makeRuntime({ fence, subagents: [makeChild("c1", "idle"), makeChild("c2", "running")] }))?.busy === true, "a working subagent keeps the CLI busy");
+  assert(parkedCli(makeRuntime({ fence, subagents: [makeChild("c1", "idle")] }))?.busy === false, "a finished subagent does not");
+  assert(parkedCli(makeRuntime({ fence, pendingApprovals: [makeApproval(null, "pending", "turn-1")] }))?.busy === true, "a waiting approval keeps the CLI busy");
+  const everything = makeRuntime({
+    fence,
+    backgroundTasks: [{ ...task, status: "running" }, { ...task, taskId: "t2", status: "waiting" }, { ...task, taskId: "t3", status: "failed" }],
+    subagents: [makeChild("c1", "idle"), makeChild("c2", "running")],
+    pendingApprovals: [makeApproval(null, "pending", "turn-1"), makeApproval(null, "decided", "turn-1")],
+  });
+  assert(JSON.stringify(backgroundWork(everything)) === JSON.stringify({ tasks: 2, subagents: 1, approvals: 1 }), "the warning before closing a CLI counts all the work that ends with it, and nothing that is over");
+  assert(shouldWarnOnSeatNap(true, makeRuntime({ fence })) && shouldWarnOnSeatNap(true, makeRuntime({ fence, activeOperation: makeOp("accepted") })), "a nap closes an open CLI, at rest or after its turn");
+  assert(!shouldWarnOnSeatNap(true, makeRuntime({ transport: "stopped" })) && !shouldWarnOnSeatNap(false, makeRuntime({ fence })), "without an open CLI, or when waking up, there is nothing to warn about");
+
+  return { passed: 7 };
 }

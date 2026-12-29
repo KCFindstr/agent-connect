@@ -737,6 +737,26 @@
     background: linear-gradient(90deg, var(--cy-cyan-hi), var(--cy-signal-2));
     pointer-events: none;
   }
+  /* Folded: the band takes the card's lower cuts too, and the accent moves onto the card's own rim. */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--folded > .pcr-panel-header {
+    padding-bottom: calc(0.45rem + 1px);
+    border-bottom: 0;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--folded > .pcr-panel-header::before {
+    clip-path: polygon(
+      max(0px, calc(var(--cy-tl) - 2.59px)) 0,
+      calc(100% - max(0px, calc(var(--cy-tr) - 2.59px))) 0,
+      100% max(0px, calc(var(--cy-tr) - 2.59px)),
+      100% calc(100% - max(0px, calc(var(--cy-br) - 2.59px))),
+      calc(100% - max(0px, calc(var(--cy-br) - 2.59px))) 100%,
+      max(0px, calc(var(--cy-bl) - 2.59px)) 100%,
+      0 calc(100% - max(0px, calc(var(--cy-bl) - 2.59px))),
+      0 max(0px, calc(var(--cy-tl) - 2.59px))
+    );
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--folded > .pcr-panel-header::after {
+    bottom: -2px;
+  }
   :root[data-guild-theme="cyberpunk"] .pcr-panel-header .pcr-pod-name {
     color: var(--color-ink);
   }

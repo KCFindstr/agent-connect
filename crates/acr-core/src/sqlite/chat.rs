@@ -91,6 +91,14 @@ impl ChatUserDelivery {
     }
 }
 
+/// A side chat as it was called when the message was sent. It may be closed by now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBtwMention {
+    pub btw_id: String,
+    pub title: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -103,6 +111,9 @@ pub enum ChatContent {
         client_request_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<ChatUserDelivery>,
+        /// The `/btw` side chats that went along with this message.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        btw_mentions: Vec<ChatBtwMention>,
     },
     Assistant {
         text: String,
@@ -260,6 +271,16 @@ struct ChatEntryMetadata {
     parsed_output: Option<ParsedToolOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     harness_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    btw_mentions: Vec<ChatBtwMention>,
+}
+
+fn decode_entry_metadata(row: &SqliteRow) -> ChatEntryMetadata {
+    row.try_get::<String, _>("metadata_json")
+        .ok()
+        .filter(|raw| !raw.is_empty() && raw != "{}")
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn encode_entry_metadata(
@@ -274,17 +295,26 @@ fn encode_entry_metadata(
         } => (parsed_command.clone(), parsed_output.clone()),
         _ => (None, None),
     };
+    let btw_mentions = match content {
+        ChatContent::User { btw_mentions, .. } => btw_mentions.clone(),
+        _ => Vec::new(),
+    };
     let session = harness_session_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    if parsed_command.is_none() && parsed_output.is_none() && session.is_none() {
+    if parsed_command.is_none()
+        && parsed_output.is_none()
+        && session.is_none()
+        && btw_mentions.is_empty()
+    {
         return Ok("{}".to_owned());
     }
     Ok(serde_json::to_string(&ChatEntryMetadata {
         parsed_command,
         parsed_output,
         harness_session_id: session,
+        btw_mentions,
     })?)
 }
 
@@ -618,6 +648,7 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                         && redact_sensitive_text(id) == *id
                 }),
                 delivery,
+                btw_mentions: decode_entry_metadata(row).btw_mentions,
             }
         }
         Some("assistant") => ChatContent::Assistant {
@@ -676,12 +707,7 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
             content
         }
         None => {
-            let meta: ChatEntryMetadata = row
-                .try_get::<String, _>("metadata_json")
-                .ok()
-                .filter(|raw| !raw.is_empty() && raw != "{}")
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
+            let meta = decode_entry_metadata(row);
             ChatContent::ToolCall {
                 tool_name: row.try_get("tool_name").map_err(storage)?,
                 input: serde_json::from_str(row.try_get("input_json").map_err(storage)?)?,
@@ -1715,6 +1741,7 @@ mod tests {
                 text: text.into(),
                 client_request_id: None,
                 delivery: Some(ChatUserDelivery::Delivered),
+                btw_mentions: Vec::new(),
             },
         };
         let make_assistant = |id: &str, thread: &str, turn: &str, text: &str| ChatEntry {
@@ -2023,6 +2050,7 @@ mod tests {
                 text: text.into(),
                 client_request_id: None,
                 delivery: Some(ChatUserDelivery::Delivered),
+                btw_mentions: Vec::new(),
             },
         };
         let make_assistant = |id: &str, thread: &str, turn: &str, text: &str| ChatEntry {

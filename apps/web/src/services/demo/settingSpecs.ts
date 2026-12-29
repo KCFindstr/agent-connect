@@ -158,6 +158,7 @@ const GUILD_SPECS: SettingSpec[] = [
   guild("remote.keepAliveSeconds", "number", 25, range(10, 120)),
   guild("remote.previewMinutes", "number", 15, range(5, 240)),
   guild("remote.maxConnections", "number", 32, range(4, 256, local)),
+  guild("runtime.memorySaver", "switch", false),
   guild("runtime.idleSeconds", "number", 2, range(0, 900)),
   guild("runtime.steerAckSeconds", "number", 60, range(15, 300)),
   guild("runtime.portStart", "number", 43000, range(1024, 60000)),
