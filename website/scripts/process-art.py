@@ -45,7 +45,12 @@ for name in ("claude", "gpt", "gemini", "grok", "deepseek"):
         img = trim(Image.open(f).convert("RGBA"))
         save(img, f"chars/{name}.webp", 84)
         save(img, f"chars/{name}-sm.webp", 80, 520)
-    save(Image.open(REPO / f"assets/pack-fantasy/portraits/portrait_{name}.webp").convert("RGBA"), f"portraits/{name}.webp", 82, 256)
+    portrait = Image.open(REPO / f"assets/pack-fantasy/portraits/portrait_{name}.webp").convert("RGBA")
+    if name == "grok":  # Her twin-tails need more room, so her face is smaller: zoom in as much as the app does (portrait.css).
+        side = round(portrait.width * 1.14 / 1.36)
+        left, top = (portrait.width - side) // 2, round(portrait.height * 0.05)
+        portrait = portrait.crop((left, top, left + side, top + side))
+    save(portrait, f"portraits/{name}.webp", 82, 256)
 
 # English captures live next to the Chinese ones, in "<scene-capture-dir>-en".
 for lang, folder in (("zh", SCENES), ("en", SCENES.with_name(SCENES.name + "-en"))):
@@ -85,9 +90,6 @@ for name, src in SPRITES.items():
 for f in sorted((REPO / "assets/pack-fantasy/icons").glob("icon_*.webp")):
     save(trim(Image.open(f).convert("RGBA"), 1), f"icons/{f.stem.removeprefix('icon_')}.webp", 84, 160)
 
-for lang in ("zh", "en"):
-    for shot in ("artifact-preview", "workbench-review", "build-mode"):
-        save(Image.open(REPO / f"docs/images/{lang}-{shot}.png").convert("RGB"), f"shots/{shot}-{lang}.webp", 74, 1200)
 for lang, key in (("zh-CN", "zh"), ("en", "en")):
     for n in ("phone", "phone2"):
         f = SCENES.parent / f"{n}-{lang}.png"

@@ -48,19 +48,19 @@ export const GALLERY = {
       body: t("书桌旁多了几个小家伙？那是伙伴叫来帮忙的子代理。", "Tiny visitors by the desks? Those are subagents your companions called in to help."),
     },
     {
+      id: "collab", tab: t("协同", "Together"),
+      alt: t("小屋右侧打开公会白板，伙伴们在通讯频道里分委托、交进度", "The Guild Whiteboard beside the room, where companions split quests and report progress"),
+      body: t("小克拆好委托，哈基米画界面，白龙补测试。分工和交接都写在白板上，随时能插一句。", "Claude splits the quests, Gemini draws the UI and GPT writes the tests. It all happens on the whiteboard, and you can chime in any time."),
+    },
+    {
       id: "workbench-review", tab: t("审阅", "Review"),
       alt: t("工作台左边是伙伴对话与任务清单，右边是代码差异和行内批注", "Chat and a task list beside a code diff with an inline comment"),
       body: t("左手翻任务清单，右手给代码留批注。切个标签回来，草稿还在。", "Check the task list on the left and comment on code on the right. Your draft stays put when you switch tabs."),
     },
     {
-      id: "approval", tab: t("审批", "Tools"),
-      alt: t("GPT 对话里显示测试执行员请求运行的命令、工作目录和审批选项", "A tool approval in GPT’s chat with the test runner’s command, working directory and options"),
-      body: t("小队在等你点头。先读读命令、看看工作目录，再决定要不要放行。", "Your party is waiting. Check the command and working directory before you give the go-ahead."),
-    },
-    {
-      id: "btw", tab: t("侧聊", "/btw"),
-      alt: t("GPT 的只读 /btw 标签页里，伙伴查阅了配置文件并回答重试次数", "GPT answers a question about retries in a read-only /btw tab after checking a config file"),
-      body: t("想插一句？用 /btw 在旁边开个只读对话，带上文件接着问，主对话照常继续。", "A quick question? Open a read-only /btw tab, attach files and ask follow-ups while the main conversation continues."),
+      id: "build-mode", tab: t("建造", "Build"),
+      alt: t("建造模式里布置好的小屋，底部是可以挑选的家具栏", "A decorated guildhouse in Build Mode with the furniture dock below"),
+      body: t("鱼缸摆窗边，留声机靠墙，再给后墙换一面常春藤。小屋长什么样，会长说了算。", "Aquarium by the window, gramophone against the wall, ivy across the back. The Guild Master decides how home looks."),
     },
   ],
 } as const;
@@ -139,18 +139,18 @@ export const CAST: readonly Character[] = [
     latin: "DeepSeek",
     isNew: true,
     name: t("大肥鱼", "DeepSeek-chan"),
-    title: t("深潜鲸娘", "Deep-Diver"),
+    title: t("鲸鱼女仆", "Whale Maid"),
     intro: t(
-      "爱先深潜想透再出手的节俭鲸鱼女仆，极省 Token，只图一碗热腾腾的白米饭。",
-      "A deep-thinking whale maid who cracks tough bugs on minimal Tokens, all for a bowl of rice.",
+      "捧着比脸还大的青花饭碗，天大的事也先吃口白饭。被说胖就委屈嘴硬，干起活来却极省 Token。",
+      "Whatever happens, rice comes first. She pouts at fat-fish jokes, then solves tough bugs on tiny Token budgets.",
     ),
     baseLabel: wornAs,
     base: t("外观伙伴，任何代理都能换上", "A look any agent can wear"),
-    craft: t("三套人设：深潜鲸娘、白饭大肥鱼、推理女仆", "Three personas: Deep-Diver, Cozy Rice Whale, Reasoning Maid"),
+    craft: t("三套人设：干饭大肥鱼、哦鲸鲸大肥鱼、中转站打工鱼", "Three personas: Rice-Loving Big Fish, Oh-Jingjing, Relay Worker"),
     lines: [
-      t("呀吼，船长！蝴蝶结理好了，尾巴也准备就绪，今天我们要潜入哪个深海难题呢？", "Ahoy, Captain! Ribbon's neat, tail's ready - what deep puzzle are we diving into today?"),
-      t("带着答案浮上来啦，一颗 Token 都没白花！要是赏碗热白饭就更完美了～", "Surfaced with the fix, zero wasted Tokens! A steaming bowl of white rice would hit the spot~"),
-      t("浮到水面歇会儿……趁我打盹不许喊我大肥鱼，除非你端着热腾腾的白米饭。", "Floating belly-up for a bit… don't call me a big fat fish while I nap, unless you have rice."),
+      t("嗨呀，用户！本鱼刚吃完一大碗香喷喷的热白饭，现在力气满满，今天要做点什么呀～", "Hiya, User! Just finished a big warm bowl of white rice and I'm full of energy - what's today's job~"),
+      t("做完啦，全都检查过，还省下了好多 Token 呢！用户，可以给本鱼再添半碗热白饭吗～", "All done and checked, and I saved heaps of Tokens too! Can I get a warm white-rice refill now, User~"),
+      t("吃饱饱有点犯困了，本鱼先抱住尾巴眯五分钟……睡着的时候不许偷偷戳我说我圆哦！", "Full tummy, getting sleepy… hugging my tail for a five-minute nap. No calling me round while I sleep!"),
     ],
   },
   {
@@ -361,7 +361,7 @@ export const FACILITIES: readonly Facility[] = [
     name: t("茶桌悄悄话", "Tea Table"),
     body: t("在主对话输入 /btw，单独开一页只读侧聊。带上文件继续追问，内容不进主对话历史，手上的活也照常进行。", "Type /btw in the main chat to open a read-only side tab. Attach a file and keep asking questions. The main task keeps running and its chat history stays separate."),
     facts: [t("支持 Claude Code、Codex、Antigravity 和 Grok", "Works with Claude Code, Codex, Antigravity and Grok")],
-    visual: { kind: "shot", name: "btw", alt: GALLERY.pictures[3].alt },
+    visual: { kind: "shot", name: "btw", alt: t("GPT 的只读 /btw 标签页里，伙伴查阅了配置文件并回答重试次数", "GPT answers a question about retries in a read-only /btw tab after checking a config file") },
   },
   {
     id: "ward", sprite: "server", tile: "wood", x: 10, y: 74, isNew: false,
