@@ -74,7 +74,7 @@ export function ArtifactSuggestions({ listId, items, activeIndex, onHover, onPic
       <div className="pcr-panel-body border-b-2 border-gold/40 px-3 py-1.5">
         <span className="pcr-display text-[12px] text-ink-soft">{t("composer.artifacts.title")}</span>
       </div>
-      <ul id={listId} role="listbox" aria-label={t("composer.artifacts.title")} className="pcr-panel-body pcr-scroll max-h-[min(15rem,calc(100dvh-11rem))] overflow-y-auto p-1">
+      <ul id={listId} role="listbox" aria-label={t("composer.artifacts.title")} className="pcr-panel-body pcr-scroll max-h-[min(15rem,var(--menu-room,calc(100dvh-11rem)))] overflow-y-auto p-1">
         {items.length === 0 ? (
           <li role="presentation" className="px-2 py-3 text-center text-[12.5px] text-ink-muted">{t("composer.artifacts.empty")}</li>
         ) : (

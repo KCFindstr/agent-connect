@@ -3,6 +3,9 @@ import { useCallback } from "react";
 
 import type { Locale, TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
+import { useDevicePref, type DevicePrefValues } from "../../stores/devicePrefs";
+
+export type TimeFormat = DevicePrefValues["appearance.timeFormat"];
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -20,11 +23,22 @@ export function formatCompact(locale: Locale, value: number): string {
   return formatter.format(value);
 }
 
-/** Relative time phrase ("3m ago" / "in 2h") using the i18n `time.*` keys. */
-export function formatRelative(t: TranslateFn, iso: string | null, now: number = Date.now()): string {
+/** Past time as a clock ("14:05", with month and day when not today) or always with date and time. */
+function formatAbsolute(locale: Locale, time: number, now: number, format: "clock24" | "full"): string {
+  const date = new Date(time);
+  const clock: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  const sameDay = date.toDateString() === new Date(now).toDateString();
+  if (format === "clock24" && sameDay) return new Intl.DateTimeFormat(locale, clock).format(date);
+  const day: Intl.DateTimeFormatOptions = format === "full" ? { year: "numeric", month: "2-digit", day: "2-digit" } : { month: "short", day: "numeric" };
+  return new Intl.DateTimeFormat(locale, { ...day, ...clock }).format(date);
+}
+
+/** Relative time phrase ("3m ago" / "in 2h") using the i18n `time.*` keys. Past times follow `format`. */
+export function formatRelative(t: TranslateFn, iso: string | null, now: number = Date.now(), format: TimeFormat = "relative", locale: Locale = "en"): string {
   if (!iso) return "-";
   const delta = Date.parse(iso) - now;
   if (Number.isNaN(delta)) return "-";
+  if (delta <= 0 && format !== "relative") return formatAbsolute(locale, Date.parse(iso), now, format);
   const abs = Math.abs(delta);
   if (abs < MINUTE) return t("time.justNow");
   const future = delta > 0;
@@ -39,7 +53,8 @@ export function useFormatters(): {
   compact: (value: number) => string;
 } {
   const { t, locale } = useI18n();
-  const relative = useCallback((iso: string | null) => formatRelative(t, iso), [t]);
+  const timeFormat = useDevicePref("appearance.timeFormat");
+  const relative = useCallback((iso: string | null) => formatRelative(t, iso, Date.now(), timeFormat, locale), [t, timeFormat, locale]);
   const compact = useCallback((value: number) => formatCompact(locale, value), [locale]);
   return { relative, compact };
 }

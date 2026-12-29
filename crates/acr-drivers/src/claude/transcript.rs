@@ -77,6 +77,50 @@ fn open_session(config_dir: &Path, session_id: &str) -> Option<std::fs::File> {
     found
 }
 
+/// The to-do list Claude Code saved for a session, oldest task first.
+pub(super) fn saved_tasks(
+    config_dir: &Path,
+    session_id: &str,
+) -> Vec<(String, acr_core::runtime::TaskListItem)> {
+    const MAX_TASK_BYTES: u64 = 256 * 1024;
+    let mut tasks = Vec::new();
+    if !is_native_session_uuid(session_id) {
+        return tasks;
+    }
+    let Ok(list) = PinnedContainmentRoot::open(&config_dir.join("tasks"))
+        .and_then(|root| root.open_child_dir(session_id))
+    else {
+        return tasks;
+    };
+    let mut ids: Vec<u64> = list
+        .child_names_bounded(4096)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| name.strip_suffix(".json")?.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    for id in ids {
+        let Ok((file, _)) = list.open_contained_regular_file(&[format!("{id}.json")]) else {
+            continue;
+        };
+        let Ok(task) = serde_json::from_reader::<_, Value>(file.take(MAX_TASK_BYTES)) else {
+            continue;
+        };
+        if let (Some(content), Some(status)) = (
+            task["subject"]
+                .as_str()
+                .and_then(crate::protocol::task_content),
+            task["status"]
+                .as_str()
+                .and_then(crate::protocol::task_status),
+        ) {
+            let item = acr_core::runtime::TaskListItem { content, status };
+            super::wire::push_task(&mut tasks, id.to_string(), item);
+        }
+    }
+    tasks
+}
+
 /// Match --resume-session-at to the last completed, main-chain conversation record.
 pub(super) fn fork_checkpoint(config_dir: &Path, session: &str) -> Option<String> {
     let file = open_session(config_dir, session)?;
@@ -391,6 +435,36 @@ mod tests {
             assert!(!encoded.contains(excluded), "{excluded}");
         }
         assert_eq!(transcript.items.len(), 3);
+    }
+
+    #[test]
+    fn saved_tasks_are_read_in_order_for_the_session_only() {
+        use acr_core::runtime::TaskListItemStatus::{Completed, InProgress};
+        let session = "12345678-0000-0000-0000-000000000000";
+        let config = std::env::temp_dir().join(format!("acr-tasks-{}", uuid::Uuid::new_v4()));
+        let dir = config.join("tasks").join(session);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, subject, status) in [(10, "Ship", "in_progress"), (9, "Test", "completed")] {
+            let task = json!({"id": id.to_string(), "subject": subject, "status": status});
+            std::fs::write(dir.join(format!("{id}.json")), task.to_string()).unwrap();
+        }
+        std::fs::write(dir.join("11.json"), "{ broken").unwrap();
+        std::fs::write(dir.join(".lock"), "").unwrap();
+        let tasks: Vec<_> = saved_tasks(&config, session)
+            .into_iter()
+            .map(|(id, item)| (id, item.content, item.status))
+            .collect();
+        let other = saved_tasks(&config, "12345678-0000-0000-0000-000000000001");
+        let outside = saved_tasks(&config, "../tasks");
+        std::fs::remove_dir_all(&config).unwrap();
+        assert_eq!(
+            tasks,
+            [
+                ("9".into(), "Test".into(), Completed),
+                ("10".into(), "Ship".into(), InProgress),
+            ]
+        );
+        assert!(other.is_empty() && outside.is_empty());
     }
 
     fn parse_with_intervening_record(record: Value) -> TurnTranscript {

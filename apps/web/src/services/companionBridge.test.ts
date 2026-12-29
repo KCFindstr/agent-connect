@@ -1,4 +1,5 @@
 import { pinnedCompanionOrigin, probeCompanion } from "./companionBridge";
+import { dropClientLog, pendingClientLog } from "./clientLog";
 
 export async function runCompanionOriginTests(): Promise<{ passed: number }> {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -34,6 +35,24 @@ export async function runCompanionOriginTests(): Promise<{ passed: number }> {
       }
       passed += 1;
     }
+
+    // An answer that arrives whole but is no reply of the daemon reaches the log, with its status and without ids.
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { location: new URL("https://companion.example.test/") } });
+    for (const [answer, status, error] of [
+      [() => Response.json({ status: "odd" }, { headers: { "cf-ray": "ray-1" } }), 200, "Companion returned an unexpected body"],
+      [() => new Response("<html>", { status: 200 }), 200, "Companion returned malformed JSON"],
+      [() => new Response("bad gateway", { status: 502 }), 502, "HTTP 502"],
+    ] as const) {
+      dropClientLog(pendingClientLog());
+      globalThis.fetch = async () => answer();
+      await probeCompanion();
+      const fields = pendingClientLog()[0]?.fields;
+      if (fields?.phase !== "answer" || fields.status !== status || fields.error !== error || fields.route !== "/api/v1/health") {
+        throw new Error(`Unexpected log entry for ${error}: ${JSON.stringify(fields)}`);
+      }
+      passed += 1;
+    }
+    dropClientLog(pendingClientLog());
     return { passed };
   } finally {
     globalThis.fetch = previousFetch;

@@ -27,6 +27,10 @@ export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
   const excerpt = buildPeerDiffReviewPrompt({ ...review, unifiedDiff: "```\n0123456789", maxDiffChars: 6 });
   assert(excerpt.includes("````diff") && excerpt.includes("Diff truncated") && !excerpt.includes("6789"), "Excerpt is bounded and fenced");
 
+  const custom = buildPeerDiffReviewPrompt({ ...review, instructions: "  Check the wording only.  " });
+  assert(custom.includes("\n\nCheck the wording only.\n\n") && !custom.includes("Focus on concrete bugs"), "The user's review instructions replace the built-in ones");
+  assert(buildPeerDiffReviewPrompt({ ...review, instructions: "  " }) === prompt, "Blank instructions keep the built-in ones");
+
   const multiRound = {
     authorName: "Gemini",
     authorHandle: "Gemini·Core",

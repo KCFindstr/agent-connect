@@ -15,6 +15,7 @@ import { GuildButton, cx } from "../../ui";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "../inspector/composer/composerKeyPolicy";
 import { detectToken, filterMentions, replaceRange } from "../inspector/composer/composerModel";
 import { MentionSuggestions } from "../inspector/composer/MentionSuggestions";
+import { CaretMenu } from "../shared/CaretMenu";
 import { DEFAULT_COMMS_DRAFT, useWhiteboardDraftStore } from "./whiteboardDrafts";
 
 export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): ReactElement {
@@ -119,13 +120,15 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
   return (
     <div className="relative flex flex-col gap-1.5">
       {open ? (
-        <MentionSuggestions
-          listId={listId}
-          items={items}
-          activeIndex={index}
-          onHover={(hovered) => setActiveIndex(hovered)}
-          onPick={acceptMention}
-        />
+        <CaretMenu input={textareaRef}>
+          <MentionSuggestions
+            listId={listId}
+            items={items}
+            activeIndex={index}
+            onHover={(hovered) => setActiveIndex(hovered)}
+            onPick={acceptMention}
+          />
+        </CaretMenu>
       ) : null}
       <div className="flex items-end gap-2">
         <GuildButton size="sm" variant="ghost" iconOnly aria-label={t("whiteboard.composer.mention")} onClick={insertAt}>

@@ -7,6 +7,7 @@ import { create } from "zustand";
 
 import type { SeatCampusAction } from "../campus/agentActions";
 import { speechDurationMs } from "../campus/agentActions";
+import { durationFactor, getDevicePref } from "./devicePrefs";
 
 const QUEUE_MAX = 32;
 const STALE_MS = 6000;
@@ -73,8 +74,9 @@ export const useAgentPresence = create<AgentPresenceState>()((set, get) => ({
       return;
     }
     const ms = speechDurationMs(text);
+    const stay = ms * durationFactor(getDevicePref("campus.bubbleTime"));
     set((state) => ({
-      speech: { ...state.speech, [seatId]: { text, emotion, until: now + ms } },
+      speech: { ...state.speech, [seatId]: { text, emotion, until: now + stay } },
     }));
     get().act({ kind: "talk", seatId, emotion, seconds: ms / 1000 });
   },
@@ -84,6 +86,7 @@ export const useAgentPresence = create<AgentPresenceState>()((set, get) => ({
     if (!pending) return;
     const now = Date.now();
     const ms = speechDurationMs(pending.text);
+    const stay = ms * durationFactor(getDevicePref("campus.bubbleTime"));
     set((state) => {
       const deferredSpeech = { ...state.deferredSpeech };
       const recentMoveAt = { ...state.recentMoveAt };
@@ -92,7 +95,7 @@ export const useAgentPresence = create<AgentPresenceState>()((set, get) => ({
       return {
         deferredSpeech,
         recentMoveAt,
-        speech: { ...state.speech, [seatId]: { text: pending.text, emotion: pending.emotion, until: now + ms } },
+        speech: { ...state.speech, [seatId]: { text: pending.text, emotion: pending.emotion, until: now + stay } },
       };
     });
     get().act({ kind: "talk", seatId, emotion: pending.emotion, seconds: ms / 1000 });

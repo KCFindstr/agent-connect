@@ -475,6 +475,32 @@ export async function runSeatRewindTests(): Promise<{ passed: number }> {
       passed += 1;
     }
 
+    // A failed turn (for example at the usage limit) settles its subagents' rows and sends them again.
+    // Rows from before the loaded part must not count as new messages.
+    {
+      const childThread = `child:${SEAT_CLAUDE}:helper`;
+      const at = "2026-12-28T00:00:00Z";
+      const row = (seq: number, text: string): ChatEntry => ({
+        kind: "message", author: "agent", authorLabel: "helper", id: `child-row-${seq}`, seq, text, seatId: SEAT_CLAUDE, turnId: "child-turn",
+        turnStatus: "streaming", createdAt: at, updatedAt: at,
+      });
+      useChatUnreadStore.getState().reset();
+      useGuildStore.setState({
+        hydration: "ready", confirmedEpoch: 6,
+        chatByThread: { [childThread]: Array.from({ length: 32 }, (_, i) => row(41 + i, `Step ${41 + i}`)) },
+        chatCursorByThread: { [childThread]: 41 },
+      });
+      const settle = (entry: ChatEntry): void => useGuildStore.getState().applyClientEvent({
+        kind: "chat_upsert", threadKey: childThread, entry: { ...entry, turnStatus: "indeterminate" } as ChatEntry,
+      });
+      settle(row(12, "Edit types.ts."));
+      settle(row(50, "Step 50"));
+      assert(useChatUnreadStore.getState().totalUnread === 0, "settled old rows raise no notice");
+      settle(row(73, "Done."));
+      assert(useChatUnreadStore.getState().latestIncoming?.text === "Done.", "a really new reply still raises one");
+      passed += 1;
+    }
+
     // Older pages containing only collapsed work should not strand the user in one turn.
     {
       const seat = SEAT_CLAUDE;

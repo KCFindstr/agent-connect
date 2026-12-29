@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-report-client-log"
+description = "Enables the report_client_log command without any pre-configured scope."
+commands.allow = ["report_client_log"]
+
+[[permission]]
+identifier = "deny-report-client-log"
+description = "Denies the report_client_log command without any pre-configured scope."
+commands.deny = ["report_client_log"]

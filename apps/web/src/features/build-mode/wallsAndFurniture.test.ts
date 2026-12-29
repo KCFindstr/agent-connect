@@ -85,7 +85,7 @@ export function runWallsAndFurnitureTests(): { passed: number } {
   const ui = useUiStore.getState;
   assert(Object.keys(FURNITURE_ACTION_BY_ASSET).length === 7, "seven pieces of functional furniture");
   runFurnitureAction("harnesses");
-  assert(ui().settingsOpen && ui().settingsTab === "harnesses", "server rack opens Harnesses & Trust");
+  assert(ui().settingsOpen && ui().settingsTab === "claude_code", "server rack opens the CLI settings");
   runFurnitureAction("companion");
   assert(ui().settingsTab === "companion", "portal opens Remote Companion");
   ui().setSettingsOpen(false);

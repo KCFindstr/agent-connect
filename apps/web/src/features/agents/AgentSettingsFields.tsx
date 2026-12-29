@@ -5,10 +5,10 @@ import { useEffect, useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { probeHarnesses, useHarnessHealth } from "../../stores";
-import { GuildSelect, GuildTextField, cx, toneClass } from "../../ui";
+import { GuildSelect, GuildTextField } from "../../ui";
 import { AGENT_LIMITS, isValidEffort, isValidModelId } from "./agentDraft";
-import { EffortGlyph, effortTierVariant } from "./EffortGlyph";
-import { effortLabelKey, useModelChoices } from "./modelChoices";
+import { EffortChips } from "./EffortChips";
+import { useModelChoices } from "./modelChoices";
 
 const OTHER = "\u0000other";
 
@@ -86,34 +86,7 @@ export function AgentSettingsFields({ modelId, effort, harness, usedModels, onCh
             </span>
           ) : null}
         </span>
-        <div role="radiogroup" aria-labelledby={effortId} className="flex min-w-0 flex-wrap gap-1.5 py-1">
-          {["", ...efforts].map((level) => {
-            const key = level === "" ? ("agents.effort.default" as const) : effortLabelKey(level);
-            const selected = level === effort;
-            const shown = level === "" ? defaultEffort : level;
-            const tier = level === "" ? null : effortTierVariant(level);
-            return (
-              <button
-                key={level}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => onChange({ effort: level === "" ? null : level })}
-                className={cx(
-                  "pcr-badge",
-                  tier === "persistent" ? toneClass("lavender") : toneClass(selected ? "gold" : "neutral"),
-                  selected ? "pcr-badge--solid pcr-text-outline" : "pcr-badge--outline",
-                  tier === "persistent" && "pcr-effort-chip pcr-effort-persistent",
-                )}
-              >
-                {shown === null || (selected && tier === null) ? null : (
-                  <EffortGlyph level={shown} size={12} inverted={selected && tier === "persistent"} />
-                )}
-                {key === null ? level : t(key)}
-              </button>
-            );
-          })}
-        </div>
+        <EffortChips efforts={efforts} effort={effort} none={t("agents.effort.default")} defaultEffort={defaultEffort} aria-labelledby={effortId} onChange={(level) => onChange({ effort: level })} />
         {efforts.length === 0 ? <p className="text-[12px] leading-snug text-ink-muted">{t(!known ? "agents.effort.unknown" : "agents.effort.none")}</p> : null}
         {isValidEffort(effort === "" ? null : effort) ? null : <p className="text-[12px] font-bold text-rose-deep">{t("agents.field.model.invalid")}</p>}
       </div>

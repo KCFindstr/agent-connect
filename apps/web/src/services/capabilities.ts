@@ -60,5 +60,8 @@ export const NO_TRANSPORT_CAPABILITIES: Readonly<TransportCapabilities> = Object
   harnessSignIn: false,
   harnessExecutablePath: false,
   btwQuestion: false,
+  devLog: false,
+  quotaResets: false,
+  artifactPinning: false,
   runtimeDetail: "summary",
 });

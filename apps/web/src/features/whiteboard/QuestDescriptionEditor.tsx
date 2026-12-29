@@ -21,6 +21,7 @@ import { MentionSuggestions } from "../inspector/composer/MentionSuggestions";
 import type { ProjectFile } from "../inspector/composer/projectFileSearch";
 import { useAutosizeTextarea } from "../inspector/composer/useAutosizeTextarea";
 import { useProjectFiles } from "../inspector/composer/useProjectFiles";
+import { CaretMenu } from "../shared/CaretMenu";
 import type { PendingQuestUpload } from "./QuestAttachmentsStrip";
 import { QuestAttachmentsStrip } from "./QuestAttachmentsStrip";
 import type { QuestAttachmentRef } from "./questAttachments";
@@ -523,26 +524,30 @@ export function QuestDescriptionEditor({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      {showMentions ? (
-        <MentionSuggestions
-          listId={listId}
-          items={mentionAgents}
-          files={files}
-          truncated={truncated}
-          activeIndex={safeIndex}
-          onHover={(hovered) => setActiveIndex(hovered)}
-          onPick={acceptMention}
-          onPickFile={acceptFile}
-        />
-      ) : null}
-      {showArtifacts ? (
-        <ArtifactSuggestions
-          listId={listId}
-          items={artifactItems}
-          activeIndex={safeIndex}
-          onHover={(hovered) => setActiveIndex(hovered)}
-          onPick={acceptArtifact}
-        />
+      {open ? (
+        <CaretMenu input={textareaRef}>
+          {showMentions ? (
+            <MentionSuggestions
+              listId={listId}
+              items={mentionAgents}
+              files={files}
+              truncated={truncated}
+              activeIndex={safeIndex}
+              onHover={(hovered) => setActiveIndex(hovered)}
+              onPick={acceptMention}
+              onPickFile={acceptFile}
+            />
+          ) : null}
+          {showArtifacts ? (
+            <ArtifactSuggestions
+              listId={listId}
+              items={artifactItems}
+              activeIndex={safeIndex}
+              onHover={(hovered) => setActiveIndex(hovered)}
+              onPick={acceptArtifact}
+            />
+          ) : null}
+        </CaretMenu>
       ) : null}
       <textarea
         ref={textareaRef}

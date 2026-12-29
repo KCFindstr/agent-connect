@@ -1,7 +1,7 @@
 /** One chat timeline entry: messages, thinking, collapsible tool calls & diffs, inter-agent cards, command results. */
 import type { QuotaResume } from "@acr/shared-types";
 import { AlertCircle, ArrowDownLeft, ArrowUpRight, Check, Clock, Copy, ListChecks, Pencil, RotateCcw, RotateCw, Terminal, Wrench } from "lucide-react";
-import type { ReactElement, ReactNode } from "react";
+import type { ReactElement, ReactNode, RefObject } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
@@ -16,6 +16,7 @@ import type {
   ChatToolCallEntry,
 } from "../../services";
 import { findSeat, useGuildStore, useUserName } from "../../stores";
+import { useDevicePref } from "../../stores/devicePrefs";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx, seatVisualFamily, toneClass } from "../../ui";
 import { diffReviewKey } from "../review/reviewDraftStore";
@@ -63,6 +64,22 @@ function RelativeTime({ at }: { at: string }): ReactElement {
   return <>{relative(at)}</>;
 }
 
+/** Without a mouse, a tap on a message shows its buttons until another place is tapped (`.pcr-quiet-host`). */
+function useTapActive(): { ref: RefObject<HTMLDivElement | null>; onClick: () => void; "data-active": boolean } {
+  const ref = useRef<HTMLDivElement>(null);
+  const [active, setActive] = useState(false);
+  useEffect(() => {
+    if (!active) return undefined;
+    // A scroll ends in `pointercancel`, so it leaves the buttons.
+    const onPointerUp = (event: PointerEvent): void => {
+      if (!(event.target instanceof Node && ref.current?.contains(event.target))) setActive(false);
+    };
+    document.addEventListener("pointerup", onPointerUp, true);
+    return () => document.removeEventListener("pointerup", onPointerUp, true);
+  }, [active]);
+  return { ref, onClick: () => setActive(true), "data-active": active };
+}
+
 type DeliveryState = NonNullable<ChatMessageEntry["delivery"]>;
 
 /** Where a message is on its way to the agent: the same words and look for prompts and companion messages. */
@@ -98,6 +115,7 @@ function MessageView({
 }): ReactElement {
   const { t } = useI18n();
   const userName = useUserName();
+  const tapActive = useTapActive();
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -129,8 +147,9 @@ function MessageView({
     if (entry.id.startsWith("turn-error-")) {
       return (
         <div
+          {...tapActive}
           role="alert"
-          className="group/msg flex max-w-[92%] flex-col gap-2 self-start rounded-2xl border-2 border-rose/50 bg-rose/10 px-3 py-2 text-rose-deep shadow-xs"
+          className="pcr-quiet-host flex max-w-[92%] flex-col gap-2 self-start rounded-2xl border-2 border-rose/50 bg-rose/10 px-3 py-2 text-rose-deep shadow-xs"
         >
           <div className="flex items-start gap-2">
             <AlertCircle size={14} aria-hidden="true" className="mt-0.5 flex-none" />
@@ -143,11 +162,10 @@ function MessageView({
                 onClick={() => void handleCopy()}
                 aria-label={copied ? t("chat.message.copied") : t("chat.message.copy")}
                 title={copied ? t("chat.message.copied") : t("chat.message.copy")}
+                data-shown={copied || undefined}
                 className={cx(
-                  "flex-none cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-bold transition-opacity",
-                  copied
-                    ? "border-mint/60 bg-mint/15 text-mint-deep opacity-100"
-                    : "border-rose/40 bg-parchment-elevated/90 text-rose-deep opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100 hover:border-rose",
+                  "pcr-quiet inline-flex flex-none cursor-pointer items-center rounded-md border px-1.5 py-0.5 text-[10px] font-bold",
+                  copied ? "border-mint/60 bg-mint/15 text-mint-deep" : "border-rose/40 bg-parchment-elevated/90 text-rose-deep hover:border-rose",
                 )}
               >
                 {copied ? <Check size={11} strokeWidth={2.5} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
@@ -157,6 +175,7 @@ function MessageView({
           {activeQuotaResume ? (
             <QuotaResumeNotice
               quotaResume={activeQuotaResume}
+              seatId={entry.seatId ?? richContext?.seatId}
               onToggle={onSetQuotaResume}
               embedded
               nowMs={quotaResumeNowMs}
@@ -190,14 +209,12 @@ function MessageView({
     (entry.text.trim().length > 0 || (entry.delivery === "queued" && attachments.length > 0)) &&
     entry.delivery !== "sending";
   const hasToolbar = canCopy || canRetry || canEditResend || Boolean(actions);
+  const showHeader = !hideHeader;
+  /** The one button of an agent's message without a header stands in the free space next to the bubble. */
+  const besideBubble = !showHeader && !rightAligned;
 
-  const hoverToolbar = hasToolbar ? (
-    <span
-      className={cx(
-        "inline-flex items-center gap-1 transition-opacity",
-        copied ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100",
-      )}
-    >
+  const quietToolbar = hasToolbar ? (
+    <span data-shown={copied || undefined} className="pcr-quiet inline-flex items-center gap-1">
       {canCopy ? (
         <button
           type="button"
@@ -212,7 +229,7 @@ function MessageView({
           )}
         >
           {copied ? <Check size={11} strokeWidth={2.5} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
-          {copied ? <span>{t("chat.message.copied")}</span> : null}
+          {copied && !besideBubble ? <span>{t("chat.message.copied")}</span> : null}
         </button>
       ) : null}
       {canRetry && onRetryMessage ? (
@@ -241,19 +258,18 @@ function MessageView({
     </span>
   ) : null;
 
-  const showHeader = !hideHeader;
   return (
-    <div className={cx("group/msg relative flex max-w-[92%] flex-col gap-1", rightAligned ? "self-end items-end" : "self-start items-start")}>
+    <div {...tapActive} className={cx("pcr-quiet-host relative flex max-w-[92%] flex-col gap-1", rightAligned ? "self-end items-end" : "self-start items-start")}>
       {showHeader ? (
         <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", rightAligned && "justify-end")}>
-          {rightAligned ? hoverToolbar : null}
+          {rightAligned ? quietToolbar : null}
           <span>
             {human ? userName : entry.authorLabel} · <RelativeTime at={entry.createdAt} />
           </span>
-          {!rightAligned ? hoverToolbar : null}
+          {!rightAligned ? quietToolbar : null}
         </div>
-      ) : hoverToolbar ? (
-        <div className={cx("absolute -top-2.5 z-10", rightAligned ? "start-2" : "end-2")}>{hoverToolbar}</div>
+      ) : quietToolbar ? (
+        <div className={cx("absolute z-10", besideBubble ? "start-full top-2 flex ps-1" : "-top-2.5 start-2")}>{quietToolbar}</div>
       ) : null}
       {entry.text.trim() === "" && attachments.length > 0 ? null : (
         <div
@@ -270,6 +286,7 @@ function MessageView({
       {activeQuotaResume ? (
         <QuotaResumeNotice
           quotaResume={activeQuotaResume}
+          seatId={entry.seatId ?? richContext?.seatId}
           onToggle={onSetQuotaResume}
           nowMs={quotaResumeNowMs}
         />
@@ -286,6 +303,7 @@ const PEER_SLOT = "\u0000";
 
 function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actions?: ReactNode; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
+  const expandDiffs = useDevicePref("chat.expandDiffs");
   const projectId = richContext?.projectId;
   // Only diffs with a known project and file can take review comments; anywhere else stays read-only.
   const reviewTarget: DiffReviewTarget | undefined =
@@ -312,7 +330,7 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
   }
   return (
     <Collapsible
-      defaultOpen
+      defaultOpen={expandDiffs}
       header={
         <>
           <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{title}</span>
@@ -486,6 +504,7 @@ const NO_SUPPRESSED_TOOL_IDS: ReadonlySet<string> = new Set();
 
 export function WorkGroupCard({ entries, endedAt, live, summary = null, richContext }: { entries: readonly WorkEntry[]; endedAt: string | null; live: boolean; summary?: string | null; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
+  const expandTools = useDevicePref("chat.expandTools");
   // `entries` were already filtered by `timelineItems`, so any retained legacy peer-message tool
   // calls should be counted normally instead of producing an empty group header.
   const counts = countWork(entries, NO_SUPPRESSED_TOOL_IDS);
@@ -497,6 +516,7 @@ export function WorkGroupCard({ entries, endedAt, live, summary = null, richCont
   const tookMs = first && finishAt ? Date.parse(finishAt) - Date.parse(first.createdAt) : NaN;
   return (
     <Collapsible
+      defaultOpen={expandTools}
       header={
         <>
           <Wrench size={13} aria-hidden="true" className={cx("flex-none text-oak", live && "animate-pulse")} />

@@ -24,6 +24,21 @@ impl SqliteStore {
         turn_id: &str,
         files: &[(TurnFileChange, String)],
     ) -> CoreResult<()> {
+        self.store_turn_changes_reporting_prune_error(operation_id, turn_id, files)
+            .await
+            .map(|_| ())
+    }
+
+    /// Stores turn file changes and runs retention pruning when guild settings can be read.
+    /// If reading guild settings fails, the write still commits and pruning is skipped so user
+    /// history is never deleted under an assumed shorter default; the settings read error is
+    /// returned so callers with logging can warn.
+    pub async fn store_turn_changes_reporting_prune_error(
+        &self,
+        operation_id: &str,
+        turn_id: &str,
+        files: &[(TurnFileChange, String)],
+    ) -> CoreResult<Option<CoreError>> {
         let mut tx = self.pool().begin().await.map_err(storage)?;
         sqlx::query("DELETE FROM turn_file_changes WHERE operation_id = ? AND turn_id = ?")
             .bind(operation_id)
@@ -45,26 +60,37 @@ impl SqliteStore {
             .await
             .map_err(storage)?;
         }
-        sqlx::query(
-            "WITH cutoff AS (
-                SELECT seat_id, started_at_ms, op_id FROM operations
-                WHERE seat_id = (SELECT seat_id FROM operations WHERE op_id = ?)
-                    AND harness_turn_id IS NOT NULL AND started_at_ms IS NOT NULL
-                ORDER BY started_at_ms DESC, op_id DESC LIMIT 1 OFFSET 199
-            )
-            UPDATE turn_file_changes AS f
-            SET patch = '', metadata_json = json_set(metadata_json, '$.pruned', json('true'))
-            WHERE (operation_id, turn_id) IN (
-                SELECT o.op_id, o.harness_turn_id FROM cutoff c JOIN operations o
-                    ON o.seat_id = c.seat_id
-                WHERE o.harness_turn_id IS NOT NULL AND (o.started_at_ms, o.op_id) < (c.started_at_ms, c.op_id)
-            ) AND json_extract(f.metadata_json, '$.pruned') IS NOT 1",
-        )
-        .bind(operation_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
-        tx.commit().await.map_err(storage)
+        let prune_error = match super::devices::load_guild_settings_from(&mut tx).await {
+            Ok(settings) => {
+                if let Some(keep) = settings.effective_opt_u32("retention.changeTurns", None) {
+                    let offset = i64::from(keep.clamp(20, 5000).saturating_sub(1));
+                    sqlx::query(
+                        "WITH cutoff AS (
+                            SELECT seat_id, started_at_ms, op_id FROM operations
+                            WHERE seat_id = (SELECT seat_id FROM operations WHERE op_id = ?)
+                                AND harness_turn_id IS NOT NULL AND started_at_ms IS NOT NULL
+                            ORDER BY started_at_ms DESC, op_id DESC LIMIT 1 OFFSET ?
+                        )
+                        UPDATE turn_file_changes AS f
+                        SET patch = '', metadata_json = json_set(metadata_json, '$.pruned', json('true'))
+                        WHERE (operation_id, turn_id) IN (
+                            SELECT o.op_id, o.harness_turn_id FROM cutoff c JOIN operations o
+                                ON o.seat_id = c.seat_id
+                            WHERE o.harness_turn_id IS NOT NULL AND (o.started_at_ms, o.op_id) < (c.started_at_ms, c.op_id)
+                        ) AND json_extract(f.metadata_json, '$.pruned') IS NOT 1",
+                    )
+                    .bind(operation_id)
+                    .bind(offset)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                }
+                None
+            }
+            Err(err) => Some(err),
+        };
+        tx.commit().await.map_err(storage)?;
+        Ok(prune_error)
     }
 
     pub async fn list_turn_changes(
@@ -558,5 +584,81 @@ mod tests {
                 pruned: false
             }
         );
+    }
+
+    #[tokio::test]
+    async fn corrupt_settings_skips_turn_change_pruning_and_missing_row_uses_default() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO causal_roots (root_id, created_at, created_at_ms) VALUES ('review-root-err', '', 0);
+             INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
+             VALUES ('guild_settings', '{corrupt', '', 0)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let file = TurnFileChange {
+            path: "src/file.txt".into(),
+            old_path: None,
+            kind: FileChangeKind::Modified,
+            additions: 1,
+            deletions: 0,
+            truncated: false,
+            binary: false,
+            pruned: false,
+        };
+        let files = [(file.clone(), "kept patch".into())];
+        for i in 1..=205 {
+            let op = format!("op-err-{i:03}");
+            let turn = format!("turn-err-{i:03}");
+            sqlx::query("INSERT INTO operations (op_id, seat_id, principal_id, client_request_id, request_digest,
+                root_causal_id, kind, state, harness_turn_id, daemon_epoch, created_at, created_at_ms, started_at_ms)
+                VALUES (?1, 'seat-gpt-lead', 'desktop', ?1, 'digest', 'review-root-err',
+                'user_prompt', 'completed', ?2, 1, '', ?3, ?3)")
+                .bind(&op).bind(&turn).bind(i).execute(store.pool()).await.unwrap();
+            let warn = store
+                .store_turn_changes_reporting_prune_error(&op, &turn, &files)
+                .await
+                .unwrap();
+            assert!(warn.is_some(), "corrupt settings must report a prune warning");
+        }
+        let (rows, patches): (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), SUM(patch != '') FROM turn_file_changes")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            (rows, patches),
+            (205, 205),
+            "corrupt settings must commit writes and skip pruning"
+        );
+
+        // Removing the settings row falls back to the default (200 turns).
+        sqlx::query("DELETE FROM daemon_meta WHERE key = 'guild_settings'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO operations (op_id, seat_id, principal_id, client_request_id, request_digest,
+            root_causal_id, kind, state, harness_turn_id, daemon_epoch, created_at, created_at_ms, started_at_ms)
+            VALUES ('op-err-206', 'seat-gpt-lead', 'desktop', 'op-err-206', 'digest', 'review-root-err',
+            'user_prompt', 'completed', 'turn-err-206', 1, '', 206, 206)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let warn = store
+            .store_turn_changes_reporting_prune_error("op-err-206", "turn-err-206", &files)
+            .await
+            .unwrap();
+        assert!(warn.is_none(), "missing settings row is normal and uses default");
+        let (rows_after, patches_after): (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), SUM(patch != '') FROM turn_file_changes")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!((rows_after, patches_after), (206, 200));
     }
 }

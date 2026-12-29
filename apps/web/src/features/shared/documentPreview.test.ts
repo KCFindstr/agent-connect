@@ -58,6 +58,7 @@ export async function runDocumentPreviewTests(): Promise<{ passed: number }> {
     assert(!previewCanFullscreen("audio") && !previewCanFullscreen("text") && !previewCanFullscreen("markdown"), "audio and text stay in the pane");
     assert(defaultPreviewMode() === "rendered", "default is rendered");
     assert(defaultPreviewMode(12) === "source", "a link to a line opens the source");
+    assert(defaultPreviewMode(undefined, "source") === "source" && defaultPreviewMode(12, "rendered") === "source", "the preferred view applies unless a line is linked");
     passed += 1;
   }
 

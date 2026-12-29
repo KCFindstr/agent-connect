@@ -11,7 +11,7 @@ import { useI18n } from "../../i18n";
 import { projectCoordinator, useGuildStore, usePod, useRuntime, useSeat, useSubagent, useUiStore } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { CharacterPortraitFrame, GuildButton, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
-import { quotaValueToneClass, useSeatQuota } from "../shared/AgentHoverCard";
+import { QuotaValue, useSeatQuota } from "../shared/AgentHoverCard";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
 import type { PocketChatTarget } from "./pocketStore";
@@ -82,7 +82,7 @@ function QuotaButton({ seat }: { seat: SeatInstance }): ReactElement | null {
       {rows.map(({ row, label: limit, percentText }) => (
         <span key={row.key} className="flex justify-between gap-1.5">
           <span className="max-w-[6rem] truncate text-ink-muted">{limit}</span>
-          <span className={quotaValueToneClass(row.remaining)}>{percentText}</span>
+          <QuotaValue remaining={row.remaining}>{percentText ?? ""}</QuotaValue>
         </span>
       ))}
     </button>

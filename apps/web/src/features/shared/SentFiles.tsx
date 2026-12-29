@@ -4,7 +4,7 @@ import type { MouseEvent, ReactElement } from "react";
 import { useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { toDaemonClientError } from "../../services";
+import { rejectionMessage, toDaemonClientError } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { cx, pushToast } from "../../ui";
@@ -58,7 +58,7 @@ function SentFile({ attachment }: { attachment: PromptAttachment }): ReactElemen
     void getClient()
       .openPromptAttachment(attachment.attachmentId)
       .catch((error: unknown) =>
-        pushToast({ tone: "warning", title: attachment.name, message: toDaemonClientError(error).message }),
+        pushToast({ tone: "warning", title: attachment.name, message: rejectionMessage(toDaemonClientError(error)) }),
       );
   };
   return (

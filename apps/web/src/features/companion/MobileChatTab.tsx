@@ -3,13 +3,16 @@
  * the same conversation and composer as the desktop panel. The Approvals tab stays the quick-triage queue.
  * A summary-only transport says so instead of implying the squad has no subagents.
  */
+import { ChevronLeft, X } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import { liveSeats, useChatUnreadStore, useGuildStore, useSeat, useSubagent } from "../../stores";
+import { isBtwActive, liveSeats, useBtwStore, useChatUnreadStore, useGuildStore, useSeat, useSubagent } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
-import { BtwPanel } from "../inspector/BtwPanel";
+import { GuildButton } from "../../ui";
+import { LiveLabel } from "../shared/WorkViews";
+import { BtwBadge, BtwChatView, useCanAskBtw } from "../inspector/BtwPanel";
 import { QuestChatTab, QuestComposer } from "../inspector/QuestChatTab";
 import { ProjectTalkPane } from "../project-talk/ProjectTalkPane";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
@@ -37,14 +40,46 @@ function SeatChat({ target, header }: { target: Exclude<PocketChatTarget, { kind
   const seat = useSeat(target.seatId);
   const child = useSubagent(target.seatId, childId);
   const summaryOnly = useGuildStore((state) => state.capabilities.runtimeDetail === "summary");
-  const canAskBtw = useGuildStore((state) => state.capabilities.btwQuestion);
+  const canAskBtw = useCanAskBtw(seat?.harness);
+  const btw = useBtwStore((state) => (childId === null ? (state.bySeat[target.seatId] ?? null) : null));
   if (!seat) return null;
+  const lastQuestion = btw?.entries.reduce<string | null>((text, entry) => (entry.kind === "message" && entry.author === "human" ? entry.text : text), null);
+  if (btw?.open) {
+    return (
+      <BtwChatView
+        seat={seat}
+        entry={btw}
+        canAsk={canAskBtw}
+        lead={
+          <GuildButton size="xs" variant="ghost" leadingIcon={<ChevronLeft />} title={t("btw.openConversation")} onClick={() => useBtwStore.getState().hideBtw(seat.seatId)}>
+            <span className="max-w-[9rem] truncate">{seat.displayName}</span>
+          </GuildButton>
+        }
+        actions={
+          <GuildButton size="xs" variant="ghost" iconOnly title={t("btw.dismiss")} aria-label={t("btw.dismiss")} onClick={() => useBtwStore.getState().confirmClose([seat.seatId], () => useBtwStore.getState().dismissBtw(seat.seatId))}>
+            <X />
+          </GuildButton>
+        }
+      />
+    );
+  }
   return (
     <WorkbenchPaneLayout
       header={header}
       footer={
         <div className="flex w-full min-w-0 flex-col gap-2">
-          {canAskBtw && childId === null ? <BtwPanel seatId={seat.seatId} richContext={{ projectId: seat.projectId, seatId: seat.seatId }} compact /> : null}
+          {btw ? (
+            <button
+              type="button"
+              onClick={() => useBtwStore.getState().openBtw(seat.seatId)}
+              className="flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-xl border border-sky/50 bg-parchment-elevated/90 px-2 py-1 text-left text-[12px] text-ink-soft"
+            >
+              <BtwBadge />
+              <LiveLabel live={isBtwActive(btw)} className="min-w-0 flex-1 truncate">
+                {lastQuestion ?? t("btw.title")}
+              </LiveLabel>
+            </button>
+          ) : null}
           <QuestComposer seat={seat} child={child} />
         </div>
       }

@@ -5,6 +5,7 @@ import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { ChatActivityEntry, ChatThinkingEntry } from "../../services";
+import { useDevicePref } from "../../stores/devicePrefs";
 import { cx } from "../../ui";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { MarkdownLite } from "./MarkdownLite";
@@ -30,7 +31,9 @@ function elapsedBetween(from: string, to: string | null): number | null {
 
 export function ThinkingView({ entry, endedAt, live, richContext }: { entry: ChatThinkingEntry; endedAt: string | null; live: boolean; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const expandThinking = useDevicePref("chat.expandThinking");
+  const open = chosen ?? expandThinking;
   const bodyId = useId();
   const text = entry.text.trim();
   const heading = thinkingHeading(text);
@@ -57,7 +60,7 @@ export function ThinkingView({ entry, endedAt, live, richContext }: { entry: Cha
         type="button"
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => setChosen(!open)}
         className="flex w-fit max-w-full min-w-0 cursor-pointer items-center gap-1.5 self-start rounded-lg px-1 py-0.5 text-left text-[12px] leading-tight hover:bg-vellum/60"
       >
         {header}

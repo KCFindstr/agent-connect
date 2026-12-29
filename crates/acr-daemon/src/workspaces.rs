@@ -74,7 +74,7 @@ pub(crate) async fn choose_workspace(
     if let Some(path) = &bound {
         let own = store.seat_managed_worktree(&seat.seat_id, path).await?;
         if let Some(worktree) = own.filter(|worktree| worktree.repo_path == repo) {
-            if let Some(ready) = existing_worktree(store, worktrees, worktree).await? {
+            if let Some(ready) = existing_worktree(store, worktrees, worktree, project.trusted).await? {
                 return Ok(ready);
             }
         }
@@ -88,7 +88,10 @@ pub(crate) async fn choose_workspace(
     if store.reserve_workspace(&seat.seat_id, &repo).await? {
         return Ok(Workspace::folder(WorkspaceKind::Repository, repo));
     }
-    let split = worktrees.split_repo(&repo).await.ok_or_else(|| {
+    let split = worktrees
+        .split_repo_for_project(&repo, project.trusted)
+        .await
+        .ok_or_else(|| {
         CoreError::rejected(
             RejectionCode::Conflict,
             "Cannot isolate this folder. Use a supported Git repository with a commit or turn off Use worktrees to share it.",
@@ -102,12 +105,13 @@ pub(crate) async fn choose_workspace(
         ));
     }
     let worktree = worktrees
-        .create(
+        .create_for_project(
             &split,
             &project.id,
             &seat.seat_id,
             project.worktree_base_branch.as_deref(),
             project.worktree_branch_prefix.as_deref(),
+            project.trusted,
         )
         .await?;
     store.record_managed_worktree(&worktree).await?;
@@ -140,7 +144,10 @@ pub(crate) async fn prepare_fork_worktree(
         _ => repo.clone(),
     };
     check_shared_folder(&repo).await?;
-    let Some(split) = worktrees.split_repo(&repo).await else {
+    let Some(split) = worktrees
+        .split_repo_for_project(&repo, project.trusted)
+        .await
+    else {
         return Ok(false);
     };
     let _project_guard = worktrees.lock_project(&project.id).await;
@@ -151,12 +158,13 @@ pub(crate) async fn prepare_fork_worktree(
         ));
     }
     let worktree = worktrees
-        .create_fork(
+        .create_fork_for_project(
             &split,
             &project.id,
             &fork.seat_id,
             Path::new(&source_dir),
             project.worktree_branch_prefix.as_deref(),
+            project.trusted,
         )
         .await?;
     store.record_managed_worktree(&worktree).await?;
@@ -205,10 +213,11 @@ async fn existing_worktree(
     store: &SqliteStore,
     worktrees: &WorktreeManager,
     worktree: ManagedWorktree,
+    trusted: bool,
 ) -> CoreResult<Option<Workspace>> {
     let gone = matches!(std::fs::symlink_metadata(&worktree.worktree_path),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound);
-    if gone && !worktrees.restore(&worktree).await? {
+    if gone && !worktrees.restore_for_project(&worktree, trusted).await? {
         store.forget_managed_worktree(&worktree).await?;
         return Ok(None);
     }
@@ -282,8 +291,8 @@ const MAX_TRANSCRIPT_PATH_CACHE_ENTRIES: usize = 256;
 
 #[derive(Default)]
 struct TranscriptPathCache {
-    map: HashMap<(HarnessKind, String, Option<String>), PathBuf>,
-    order: VecDeque<(HarnessKind, String, Option<String>)>,
+    map: HashMap<(HarnessKind, String, Option<String>, Option<PathBuf>), PathBuf>,
+    order: VecDeque<(HarnessKind, String, Option<String>, Option<PathBuf>)>,
 }
 
 fn transcript_path_cache() -> &'static StdMutex<TranscriptPathCache> {
@@ -295,8 +304,17 @@ fn resolve_transcript_path_cached_blocking(
     harness: HarnessKind,
     session_id: String,
     canonical_cwd: Option<String>,
+    driver_settings: &acr_drivers::DriverRuntimeSettings,
 ) -> Option<String> {
-    let key = (harness, session_id.clone(), canonical_cwd.clone());
+    let config_dir = driver_settings
+        .config_dir_for(harness)
+        .map(Path::to_path_buf);
+    let key = (
+        harness,
+        session_id.clone(),
+        canonical_cwd.clone(),
+        config_dir,
+    );
     if let Some(cached) = {
         let guard = transcript_path_cache()
             .lock()
@@ -315,10 +333,11 @@ fn resolve_transcript_path_cached_blocking(
         guard.order.retain(|k| k != &key);
     }
 
-    let resolved = acr_drivers::peer_access::resolve_seat_session_transcript_path(
+    let resolved = acr_drivers::peer_access::resolve_seat_session_transcript_path_with_settings(
         harness,
         &session_id,
         canonical_cwd.as_deref().map(Path::new),
+        driver_settings,
     )?;
 
     {
@@ -358,6 +377,27 @@ pub(crate) async fn resolve_active_peer_paths(
     projects: &HashMap<String, ProjectPod>,
     live_sessions: &HashMap<SeatId, (String, String, acr_core::domain::TrustProfile)>,
     invalidated_conns: &std::collections::HashSet<String>,
+) -> CoreResult<HashMap<SeatId, ResolvedPeerPaths>> {
+    resolve_active_peer_paths_with_settings(
+        store,
+        worktrees,
+        seats,
+        projects,
+        live_sessions,
+        invalidated_conns,
+        &acr_drivers::DriverRuntimeSettings::default(),
+    )
+    .await
+}
+
+pub(crate) async fn resolve_active_peer_paths_with_settings(
+    store: &SqliteStore,
+    worktrees: Option<&WorktreeManager>,
+    seats: &[SeatInstance],
+    projects: &HashMap<String, ProjectPod>,
+    live_sessions: &HashMap<SeatId, (String, String, acr_core::domain::TrustProfile)>,
+    invalidated_conns: &std::collections::HashSet<String>,
+    driver_settings: &acr_drivers::DriverRuntimeSettings,
 ) -> CoreResult<HashMap<SeatId, ResolvedPeerPaths>> {
     let ws_rows = store.seat_workspace_rows().await?;
     let mut project_trust_verified: HashMap<String, bool> = HashMap::new();
@@ -445,8 +485,9 @@ pub(crate) async fn resolve_active_peer_paths(
             Some(sid) => {
                 let harness = seat.harness;
                 let ws_clone = workspace_path.clone();
+                let settings_clone = driver_settings.clone();
                 tokio::task::spawn_blocking(move || {
-                    resolve_transcript_path_cached_blocking(harness, sid, ws_clone)
+                    resolve_transcript_path_cached_blocking(harness, sid, ws_clone, &settings_clone)
                 })
                 .await
                 .ok()

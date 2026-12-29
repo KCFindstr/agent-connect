@@ -4,6 +4,8 @@
 //! and [`ParsedToolOutput`] via `acr-drivers::tool_parser::ToolCommandParser`, so the frontend
 //! renders structured cards directly without guessing CLI-specific schemas.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -15,6 +17,18 @@ use crate::redaction::{
 const MAX_SHORT_BYTES: usize = 512;
 const MAX_LONG_BYTES: usize = 2048;
 const MAX_OUTPUT_TEXT_BYTES: usize = 4096;
+
+static TOOL_OUTPUT_MAX_BYTES: AtomicUsize = AtomicUsize::new(MAX_OUTPUT_TEXT_BYTES);
+
+/// Configures the retained byte cap for tool output text (`limits.toolOutputKb`, 4..=256 KiB).
+pub fn set_tool_output_max_bytes(bytes: usize) {
+    TOOL_OUTPUT_MAX_BYTES.store(bytes.clamp(4 * 1024, 256 * 1024), Ordering::Relaxed);
+}
+
+/// Returns the active retained byte cap for tool output text.
+pub fn tool_output_max_bytes() -> usize {
+    TOOL_OUTPUT_MAX_BYTES.load(Ordering::Relaxed)
+}
 const MAX_SUMMARY_BYTES: usize = 256;
 const MAX_FIELD_VALUE_BYTES: usize = 320;
 const MAX_FIELDS: usize = 16;
@@ -337,7 +351,7 @@ pub fn sanitize_parsed_tool_output(out: ParsedToolOutput) -> ParsedToolOutput {
     match out {
         ParsedToolOutput::Empty => ParsedToolOutput::Empty,
         ParsedToolOutput::Text { text, summary } => {
-            let text = sanitize_tool_text(text.trim(), MAX_OUTPUT_TEXT_BYTES);
+            let text = sanitize_tool_text(text.trim(), tool_output_max_bytes());
             if text.is_empty() {
                 ParsedToolOutput::Empty
             } else {

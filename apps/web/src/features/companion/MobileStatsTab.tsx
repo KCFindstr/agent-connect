@@ -13,6 +13,7 @@ import type { StatsTab } from "../../stores";
 import { selectLocale, useCoinBalance, useCoinStore, useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildSelect, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
+import { useContextWarnLevels, useQuotaWarnLevels } from "../shared/warnLevels";
 import { careerRows } from "../stats/careerRows";
 import { splitContextReadings } from "../stats/contextSessions";
 import { providerName } from "../stats/ledgerMeta";
@@ -33,6 +34,8 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
   const { t, locale } = useI18n();
   const { compact } = useFormatters();
   const reducedMotion = useReducedMotion();
+  const quotaLevels = useQuotaWarnLevels();
+  const contextLevels = useContextWarnLevels();
   const ledgers = useGuildStore((state) => state.ledgers);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const ui = useUiStore.getState;
@@ -75,6 +78,7 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
               size="sm"
               tone="mint"
               lowIsBad
+              thresholds={quotaLevels}
               noWrapValue
               value={hottestQuota.left}
               valueText={t("ledgers.quotaLeft", { value: formatQuotaPercent(hottestQuota.left, locale) })}
@@ -90,7 +94,7 @@ export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSes
         </LedgerCard>
         <LedgerCard title={t("ledgers.sessionContext")} tab="context">
           {fullestContext ? (
-            <GuildGaugeBar size="sm" value={fullestContext.contextTokensUsed} max={Math.max(fullestContext.contextWindowLimit, 1)} label={fullest?.isChild ? `${seatName ?? fullestContext.seatId} · ${fullest.child?.nickname || t("stats.context.subagent")}` : (seatName ?? fullestContext.seatId)} tone="lavender" />
+            <GuildGaugeBar size="sm" thresholds={contextLevels} value={fullestContext.contextTokensUsed} max={Math.max(fullestContext.contextWindowLimit, 1)} label={fullest?.isChild ? `${seatName ?? fullestContext.seatId} · ${fullest.child?.nickname || t("stats.context.subagent")}` : (seatName ?? fullestContext.seatId)} tone="lavender" />
           ) : (
             <span className="text-[12px] text-ink-muted">{t("gauge.noData")}</span>
           )}

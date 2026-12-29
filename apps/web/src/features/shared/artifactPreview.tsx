@@ -98,9 +98,13 @@ export function disposeLoadedPreview({ content }: LoadedPreview): void {
 const LOADING_CONTENT: ArtifactContent = Object.freeze({ kind: "loading" });
 const UNAVAILABLE_CONTENT: ArtifactContent = Object.freeze({ kind: "unavailable" });
 
-/** Lazily loads and decodes an artifact once `enabled` turns true, keeping it warm until the artifact changes, the daemon restarts or the viewer unmounts. */
-export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true): ArtifactContent {
-  const key = `artifact\0${artifact.projectId}\0${artifact.artifactId}\0${artifact.sourceRelPath}`;
+/**
+ * Lazily loads and decodes an artifact once `enabled` turns true, keeping it warm until the artifact changes, the
+ * daemon restarts or the viewer unmounts. `pastVersion` reads an older version instead of the newest.
+ */
+export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true, pastVersion: number | null = null): ArtifactContent {
+  const revision = pastVersion ?? artifact.sha256;
+  const key = `artifact\0${artifact.projectId}\0${artifact.artifactId}\0${artifact.sourceRelPath}\0${revision}`;
   const [openedKey, setOpenedKey] = useState<string | null>(null);
   useEffect(() => {
     if (enabled) setOpenedKey(key);
@@ -108,7 +112,7 @@ export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true)
   const load = useSessionStableLoad(
     enabled || openedKey === key ? key : null,
     async (client) => {
-      const { mime, bytes } = await client.readWhiteboardArtifact(artifact.projectId, artifact.artifactId);
+      const { mime, bytes } = await client.readWhiteboardArtifact(artifact.projectId, artifact.artifactId, pastVersion ?? undefined);
       return toLoadedPreview(mime, artifact.sourceRelPath, bytes);
     },
     { dispose: disposeLoadedPreview },
@@ -318,7 +322,7 @@ export function ArtifactView({
             )}
           >
             <iframe
-              key={`${external.frameKey}:${frame.attempt}`}
+              key={`${artifact?.sha256 ?? ""}:${external.frameKey}:${frame.attempt}`}
               ref={iframeRef}
               title={title}
               sandbox={HTML_ARTIFACT_SANDBOX}
@@ -391,6 +395,8 @@ export interface ArtifactFullscreenModalProps {
   subtitle?: string;
   htmlMode: HtmlViewMode;
   onHtmlModeChange: (mode: HtmlViewMode) => void;
+  /** `content` is an older version: shown as is, since the served page and reviews are about the newest. */
+  isPastVersion?: boolean;
 }
 
 export function ArtifactFullscreenModal({
@@ -401,6 +407,7 @@ export function ArtifactFullscreenModal({
   subtitle,
   htmlMode,
   onHtmlModeChange,
+  isPastVersion = false,
 }: ArtifactFullscreenModalProps): ReactElement {
   return (
     <GuildModal
@@ -420,12 +427,12 @@ export function ArtifactFullscreenModal({
               title={artifact.title}
               large
               htmlMode={htmlMode}
-              artifact={artifact}
+              artifact={isPastVersion ? undefined : artifact}
               onIframeEscape={onClose}
             />
           )}
         </div>
-        {content.kind === "image" ? (
+        {content.kind === "image" && !isPastVersion ? (
           <ViewerReviewBar
             reviewKey={artifactReviewKey(artifact.artifactId)}
             sourceProjectId={artifact.projectId}

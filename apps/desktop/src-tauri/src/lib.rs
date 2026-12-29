@@ -1,10 +1,9 @@
 mod artifact_protocol;
 mod companion_setup;
-mod folder_picker;
 mod ipc_commands;
 mod legacy_webview_migration;
 mod logging;
-mod path_completion;
+mod path_picker;
 mod preview;
 #[cfg(windows)]
 mod prompt_drop;
@@ -16,6 +15,20 @@ mod window_settings;
 
 use acr_daemon::{DaemonConfig, DaemonHandle};
 use tauri::{Emitter, Manager, WindowEvent};
+
+pub(crate) fn apply_desktop_settings(
+    app: &tauri::AppHandle,
+    settings: &acr_core::settings::GuildSettings,
+) {
+    logging::apply_settings(settings);
+    tray::apply_settings(app, settings);
+    preview::apply_settings(settings);
+    window_settings::apply_autostart(settings.effective_bool("desktop.autostart", None));
+    if let Some(companion) = app.try_state::<companion_setup::CompanionSetup>() {
+        let port = settings.effective_u32("remote.port", None).clamp(1024, 65535) as u16;
+        companion.sync_preferred_port(port);
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -95,10 +108,18 @@ pub fn run() {
             };
 
             let daemon_for_events = daemon.clone();
+            acr_daemon::dev_log::attach_global_dev_log(daemon.dev_log());
+            let initial_settings = tauri::async_runtime::block_on(daemon.get_settings()).ok();
             app.manage(daemon);
             app.manage(companion);
 
             tray::setup_tray(app.handle())?;
+            if let Some(settings) = initial_settings.as_ref() {
+                apply_desktop_settings(app.handle(), settings);
+            }
+            let start_in_tray = initial_settings
+                .as_ref()
+                .is_some_and(|s| s.effective_bool("desktop.startInTray", None));
             #[cfg(target_os = "windows")]
             window_settings::ensure_windows_aumid_registered(app.handle());
             if let Some(window) = app.get_webview_window("main") {
@@ -111,6 +132,9 @@ pub fn run() {
                     webview_recovery::install(&window)?;
                     webview_recovery::sync_surface(&window);
                 }
+                if start_in_tray {
+                    let _ = window.hide();
+                }
             }
 
             // Stream live daemon events to the privileged `main` window as `acr://event`.
@@ -121,6 +145,11 @@ pub fn run() {
                 loop {
                     match events_rx.recv().await {
                         Ok(event) => {
+                            if matches!(event, acr_daemon::DaemonEvent::SettingsUpdated { .. }) {
+                                if let Ok(settings) = daemon_for_events.get_settings().await {
+                                    apply_desktop_settings(&app_handle, &settings);
+                                }
+                            }
                             let _ = app_handle.emit_to("main", "acr://event", &event);
                         }
                         Err(RecvError::Lagged(_)) => {
@@ -137,12 +166,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the main window minimizes to tray rather than killing live seats (§10.2).
+            // Closing the main window obeys `desktop.closeAction` (default: hide to tray, §10.2).
             if window.label() == "main" {
                 window_settings::handle_main_window_event(window, event);
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    tray::handle_main_window_close_request(window, api);
                 }
             }
         })
@@ -160,7 +188,7 @@ pub fn run() {
             ipc_commands::update_project,
             ipc_commands::create_project_pod,
             ipc_commands::abandon_project_pod,
-            ipc_commands::complete_local_path,
+            ipc_commands::complete_host_path,
             ipc_commands::get_chat_history,
             ipc_commands::pick_prompt_files,
             ipc_commands::take_dropped_prompt_files,
@@ -231,12 +259,14 @@ pub fn run() {
             ipc_commands::list_custom_personas,
             ipc_commands::save_custom_persona,
             ipc_commands::delete_custom_persona,
-            folder_picker::pick_directory,
+            path_picker::pick_host_path,
             ipc_commands::list_devices,
             ipc_commands::revoke_device,
             ipc_commands::get_whiteboard_snapshot,
             ipc_commands::get_whiteboard_posts_page,
             ipc_commands::read_whiteboard_artifact,
+            ipc_commands::set_artifact_pinned,
+            ipc_commands::list_artifact_versions,
             ipc_commands::read_workspace_file,
             ipc_commands::check_workspace_paths,
             ipc_commands::pin_generated_artifact,
@@ -267,6 +297,14 @@ pub fn run() {
             logging::log_frontend_event,
             ipc_commands::get_settings,
             ipc_commands::update_settings,
+            ipc_commands::list_setting_specs,
+            ipc_commands::patch_settings,
+            ipc_commands::read_dev_log,
+            ipc_commands::clear_dev_log,
+            ipc_commands::report_client_log,
+            ipc_commands::list_cli_env,
+            ipc_commands::set_cli_env,
+            ipc_commands::remove_cli_env,
             ipc_commands::list_wake_prompts,
             companion_setup::get_companion_setup,
             companion_setup::save_companion_setup,
@@ -279,6 +317,8 @@ pub fn run() {
             ipc_commands::predict_next_prompt,
             ipc_commands::start_btw_question,
             ipc_commands::cancel_btw_question,
+            ipc_commands::read_btw,
+            ipc_commands::close_btw,
             ipc_commands::list_activity,
             ipc_commands::query_usage,
             ipc_commands::list_turns,
@@ -287,6 +327,8 @@ pub fn run() {
             ipc_commands::list_activity_page,
             ipc_commands::list_quota_history,
             ipc_commands::read_provider_usage,
+            ipc_commands::list_quota_resets,
+            ipc_commands::use_quota_reset,
             ipc_commands::get_approval_full_payload,
             ipc_commands::get_diagnostics,
             ipc_commands::get_seat_briefing,

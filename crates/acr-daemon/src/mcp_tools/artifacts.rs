@@ -29,6 +29,9 @@ impl WorldToolHandler {
                             "sha256": art.sha256,
                             "pinnedBySeatId": art.pinned_by_seat_id,
                             "createdAt": art.created_at,
+                            "pinned": art.pinned,
+                            "version": art.version,
+                            "updatedAt": art.updated_at,
                         })
                     })
                     .collect();
@@ -56,18 +59,50 @@ impl WorldToolHandler {
                         "pass_valid_artifact_id_from_board_list_artifacts",
                     ));
                 }
-                let Some(artifact) = self.store.get_whiteboard_artifact(artifact_id).await? else {
+                let Some(latest_artifact) = self.store.get_whiteboard_artifact(artifact_id).await?
+                else {
                     return Ok(McpToolOutcome::denied(
                         "artifact_not_found",
                         "call_board_list_artifacts",
                     ));
                 };
-                if artifact.project_id != project.id {
+                if latest_artifact.project_id != project.id {
                     return Ok(McpToolOutcome::denied(
                         "cross_project_denied",
                         "artifact_belongs_to_another_project",
                     ));
                 }
+                let requested_version: Option<u32> = match args.get("version") {
+                    None | Some(Value::Null) => None,
+                    Some(val) => {
+                        let Some(ver) = json_integral_u64(val)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&n| n >= 1)
+                        else {
+                            return Ok(McpToolOutcome::denied(
+                                "invalid_version",
+                                "version_must_be_a_positive_integer",
+                            ));
+                        };
+                        Some(ver)
+                    }
+                };
+                let artifact = match requested_version {
+                    None => latest_artifact,
+                    Some(ver) => {
+                        let Some(found) = self
+                            .store
+                            .get_whiteboard_artifact_version(&project.id, artifact_id, Some(ver))
+                            .await?
+                        else {
+                            return Ok(McpToolOutcome::denied(
+                                "artifact_version_not_found",
+                                "omit_version_for_latest_or_pass_existing_version",
+                            ));
+                        };
+                        found
+                    }
+                };
                 let start_line_arg = args.get("start_line").and_then(json_integral_i64);
                 let end_line_arg = args.get("end_line").and_then(json_integral_i64);
                 if let (Some(s), Some(e)) = (start_line_arg, end_line_arg) {
@@ -83,15 +118,25 @@ impl WorldToolHandler {
                     .and_then(json_integral_i64)
                     .unwrap_or(65_536)
                     .clamp(1, 131_072) as usize;
+                let artifact_limit_bytes = self
+                    .store
+                    .load_guild_settings()
+                    .await
+                    .ok()
+                    .map(|s| {
+                        s.effective_u64("limits.artifactMb", None).clamp(5, 100) * 1024 * 1024
+                    })
+                    .unwrap_or(MAX_PINNED_ARTIFACT_BYTES);
                 let blob_path = content_addressed_blob_path(&self.blobs_dir, &artifact.sha256)?;
                 let expected_size = u64::try_from(artifact.byte_size).unwrap_or(u64::MAX);
                 let sha = artifact.sha256.clone();
+                let read_cap = artifact_limit_bytes.max(crate::state::MAX_CONFIGURABLE_ARTIFACT_BYTES);
                 let bytes = match tokio::task::spawn_blocking(move || {
                     acr_core::artifact_fs::read_verified_blob(
                         &blob_path,
                         &sha,
                         expected_size,
-                        MAX_PINNED_ARTIFACT_BYTES,
+                        read_cap,
                     )
                 })
                 .await
@@ -146,6 +191,9 @@ impl WorldToolHandler {
                             "relPath": artifact.source_rel_path,
                             "mimeType": mime,
                             "byteSize": artifact.byte_size,
+                            "version": artifact.version,
+                            "pinned": artifact.pinned,
+                            "updatedAt": artifact.updated_at,
                             "totalLines": total_lines,
                             "startLine": if total_lines == 0 { 0 } else { start_line.min(total_lines) },
                             "endLine": last_included,
@@ -155,27 +203,131 @@ impl WorldToolHandler {
                         })));
                     }
                 }
-                Ok(McpToolOutcome::ok(json!({
+                let staged_path = if let Some(attachments) = &self.attachment_store {
+                    match attachments
+                        .stage_artifact_copy(
+                            &self.store,
+                            &artifact.artifact_id,
+                            artifact.version,
+                            &artifact.sha256,
+                            &artifact.source_rel_path,
+                            bytes,
+                        )
+                        .await
+                    {
+                        Ok(path) => {
+                            if let Some(peer_access) = &self.peer_read_access {
+                                peer_access.allow_exact_file_for_seat(seat.seat_id.clone(), &path);
+                            }
+                            Some(path)
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                artifact_id = %artifact.artifact_id,
+                                error = %err,
+                                "failed staging read-only artifact copy for agent"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut payload = json!({
                     "artifactId": artifact.artifact_id,
                     "title": artifact.title,
                     "relPath": artifact.source_rel_path,
                     "mimeType": mime,
                     "byteSize": artifact.byte_size,
                     "sha256": artifact.sha256,
+                    "version": artifact.version,
+                    "pinned": artifact.pinned,
+                    "updatedAt": artifact.updated_at,
                     "binary": true,
-                })))
+                });
+                if let Some(path) = staged_path {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "localPath".to_string(),
+                            Value::String(path.to_string_lossy().into_owned()),
+                        );
+                        obj.insert("readOnly".to_string(), Value::Bool(true));
+                    }
+                }
+                Ok(McpToolOutcome::ok(payload))
             }
             "board_pin_artifact" => {
-                let raw_title = args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Artifact");
-                let clean_title = strip_bidi_overrides(raw_title).trim().to_owned();
+                let explicit_pin: Option<bool> = match args.get("pin") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_artifact_input",
+                            "pin_must_be_boolean",
+                        ));
+                    }
+                };
+                let update_artifact_id: Option<&str> = match args.get("artifact_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => {
+                        let id = s.trim();
+                        if acr_core::ids::validate_single_component_id("artifact_id", id).is_err() {
+                            return Ok(McpToolOutcome::denied(
+                                "invalid_artifact_id",
+                                "pass_valid_artifact_id_from_board_list_artifacts",
+                            ));
+                        }
+                        Some(id)
+                    }
+                    Some(_) => {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_artifact_id",
+                            "artifact_id_must_be_a_non_empty_string",
+                        ));
+                    }
+                };
+                if let Some(target_id) = update_artifact_id {
+                    let Some(existing) = self.store.get_whiteboard_artifact(target_id).await?
+                    else {
+                        return Ok(McpToolOutcome::denied(
+                            "artifact_not_found",
+                            "call_board_list_artifacts",
+                        ));
+                    };
+                    if existing.project_id != project.id {
+                        return Ok(McpToolOutcome::denied(
+                            "cross_project_denied",
+                            "artifact_belongs_to_another_project",
+                        ));
+                    }
+                    let is_upload = matches!(
+                        &existing.provenance,
+                        ArtifactProvenance::Generated { producer, .. } if producer == "upload"
+                    );
+                    if existing.pinned_by_seat_id.is_none() || is_upload {
+                        return Ok(McpToolOutcome::denied(
+                            "artifact_update_forbidden",
+                            "agents_cannot_update_user_uploaded_artifacts",
+                        ));
+                    }
+                    if existing.pinned_by_seat_id.as_deref() != Some(seat.seat_id.as_str()) {
+                        return Ok(McpToolOutcome::denied(
+                            "artifact_update_forbidden",
+                            "agents_can_only_update_their_own_artifacts",
+                        ));
+                    }
+                }
+
+                let raw_title_opt = args.get("title").and_then(Value::as_str);
+                let clean_title = raw_title_opt
+                    .map(|raw| strip_bidi_overrides(raw).trim().to_owned())
+                    .unwrap_or_default();
                 let title = if clean_title.is_empty() {
                     "Artifact".to_string()
                 } else {
-                    clean_title
+                    clean_title.clone()
                 };
+                let update_title = (!clean_title.is_empty()).then_some(clean_title.as_str());
                 let provided_mime = args.get("mime_type").and_then(Value::as_str);
 
                 let rel_path_val = args.get("rel_path");
@@ -241,13 +393,22 @@ impl WorldToolHandler {
                             }
                         }
                     };
+                    let artifact_limit_bytes = self
+                        .store
+                        .load_guild_settings()
+                        .await
+                        .ok()
+                        .map(|s| {
+                            s.effective_u64("limits.artifactMb", None).clamp(5, 100) * 1024 * 1024
+                        })
+                        .unwrap_or(MAX_PINNED_ARTIFACT_BYTES);
                     let root_owned = workspace_root;
                     let rel_owned = rel_path.to_owned();
                     let blob = match tokio::task::spawn_blocking(move || {
                         read_contained_workspace_artifact(
                             Path::new(&root_owned),
                             &rel_owned,
-                            MAX_PINNED_ARTIFACT_BYTES,
+                            artifact_limit_bytes,
                         )
                     })
                     .await
@@ -256,7 +417,7 @@ impl WorldToolHandler {
                         _ => {
                             return Ok(McpToolOutcome::denied(
                                 "artifact_containment_rejected",
-                                "rel_path must be a regular file inside your workspace, 10 MiB at most; otherwise pass content and filename",
+                                "rel_path must be a regular file inside your workspace within the configured artifact size limit; otherwise pass content and filename",
                             ));
                         }
                     };
@@ -273,28 +434,59 @@ impl WorldToolHandler {
                             &blobs_dir,
                             &bytes_for_task,
                             &sha_for_task,
-                            MAX_PINNED_ARTIFACT_BYTES,
+                            artifact_limit_bytes,
                         )
                     })
                     .await
                     .map_err(|e| acr_core::error::CoreError::Storage(e.to_string()))??;
 
-                    self.store
-                        .pin_whiteboard_artifact(
-                            &project.id,
-                            &title,
-                            &blob.sha256_hex,
-                            blob.byte_size,
-                            &mime_type,
-                            ArtifactProvenance::Repository {
-                                branch: "HEAD".to_string(),
-                                commit_sha: "workspace".to_string(),
-                                rel_path: blob.normalized_rel_path,
-                            },
-                            &blob_path.to_string_lossy(),
-                            Some(&seat.seat_id),
-                        )
-                        .await?
+                    let provenance = ArtifactProvenance::Repository {
+                        branch: "HEAD".to_string(),
+                        commit_sha: "workspace".to_string(),
+                        rel_path: blob.normalized_rel_path,
+                    };
+                    if let Some(target_id) = update_artifact_id {
+                        match self
+                            .store
+                            .update_whiteboard_artifact_version(
+                                &project.id,
+                                target_id,
+                                &seat.seat_id,
+                                update_title,
+                                &blob.sha256_hex,
+                                blob.byte_size,
+                                &mime_type,
+                                provenance,
+                                explicit_pin,
+                            )
+                            .await
+                        {
+                            Ok(art) => art,
+                            Err(err)
+                                if err.to_wire_rejection().code == RejectionCode::Forbidden =>
+                            {
+                                return Ok(McpToolOutcome::denied(
+                                    "artifact_update_forbidden",
+                                    "agents_can_only_update_their_own_artifacts",
+                                ));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        self.store
+                            .pin_whiteboard_artifact_with_pin(
+                                &project.id,
+                                &title,
+                                &blob.sha256_hex,
+                                blob.byte_size,
+                                &mime_type,
+                                provenance,
+                                &blob_path.to_string_lossy(),
+                                Some(&seat.seat_id),
+                                explicit_pin.unwrap_or(true),
+                            )
+                            .await?
+                    }
                 } else {
                     let Some(raw_filename) = filename_val
                         .and_then(Value::as_str)
@@ -388,21 +580,52 @@ impl WorldToolHandler {
                     .await
                     .map_err(|e| acr_core::error::CoreError::Storage(e.to_string()))??;
 
-                    self.store
-                        .pin_whiteboard_artifact(
-                            &project.id,
-                            &title,
-                            &sha256_hex,
-                            byte_size,
-                            &mime_type,
-                            ArtifactProvenance::Generated {
-                                producer: seat.display_name.clone(),
-                                rel_path: clean_filename,
-                            },
-                            &blob_path.to_string_lossy(),
-                            Some(&seat.seat_id),
-                        )
-                        .await?
+                    let provenance = ArtifactProvenance::Generated {
+                        producer: seat.display_name.clone(),
+                        rel_path: clean_filename,
+                    };
+                    if let Some(target_id) = update_artifact_id {
+                        match self
+                            .store
+                            .update_whiteboard_artifact_version(
+                                &project.id,
+                                target_id,
+                                &seat.seat_id,
+                                update_title,
+                                &sha256_hex,
+                                byte_size,
+                                &mime_type,
+                                provenance,
+                                explicit_pin,
+                            )
+                            .await
+                        {
+                            Ok(art) => art,
+                            Err(err)
+                                if err.to_wire_rejection().code == RejectionCode::Forbidden =>
+                            {
+                                return Ok(McpToolOutcome::denied(
+                                    "artifact_update_forbidden",
+                                    "agents_can_only_update_their_own_artifacts",
+                                ));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        self.store
+                            .pin_whiteboard_artifact_with_pin(
+                                &project.id,
+                                &title,
+                                &sha256_hex,
+                                byte_size,
+                                &mime_type,
+                                provenance,
+                                &blob_path.to_string_lossy(),
+                                Some(&seat.seat_id),
+                                explicit_pin.unwrap_or(true),
+                            )
+                            .await?
+                    }
                 };
 
                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
@@ -441,13 +664,20 @@ impl WorldToolHandler {
                         target,
                     });
                 }
+                let activity_summary = if update_artifact_id.is_some() {
+                    "Whiteboard artifact updated"
+                } else if art.pinned {
+                    "Whiteboard artifact pinned"
+                } else {
+                    "Whiteboard artifact saved"
+                };
                 record_and_broadcast_activity(
                     &self.store,
                     &self.events_tx,
                     ActivityKind::WhiteboardUpdated,
                     Some(&project.id),
                     Some(&seat.seat_id),
-                    "Whiteboard artifact pinned",
+                    activity_summary,
                     None,
                 )
                 .await;

@@ -10,8 +10,8 @@ use crate::ids::{ProjectId, RootCausalId, SeatId, TaskId};
 use crate::inbox::InboxKind;
 use crate::policy::Principal;
 use crate::whiteboard::{
-    ArtifactProvenance, GuildBoardDeltaPage, UpdateWhiteboardTaskRequest, WhiteboardArtifact,
-    WhiteboardChannel, WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus,
+    ArtifactProvenance, ArtifactVersion, GuildBoardDeltaPage, UpdateWhiteboardTaskRequest,
+    WhiteboardArtifact, WhiteboardChannel, WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus,
 };
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
@@ -166,7 +166,12 @@ impl SqliteStore {
         .map_err(|e| CoreError::Storage(e.to_string()))?
         .unwrap_or_else(|| (sender_root.clone(), Some(sender_project_id.clone()), false));
         let now = Utc::now();
-        let text = super::inbox::prepare_peer_message(content).0;
+        let msg_limit = super::devices::load_guild_settings_from(&mut tx)
+            .await
+            .ok()
+            .map(|s| s.effective_u32("collab.messageMaxChars", None) as usize)
+            .unwrap_or(super::inbox::PEER_MESSAGE_LIMIT);
+        let text = super::inbox::prepare_peer_message_with_limit(content, msg_limit).0;
         let root = if family_project.as_deref() == Some(target_project.as_str()) {
             family
         } else {
@@ -311,10 +316,15 @@ impl SqliteStore {
         let mut root_id = legacy_root.cloned();
         let mut safe_text = None;
         if let Some(kind) = delivery {
+            let msg_limit = super::devices::load_guild_settings_from(&mut tx)
+                .await
+                .ok()
+                .map(|s| s.effective_u32("collab.messageMaxChars", None) as usize)
+                .unwrap_or(super::inbox::PEER_MESSAGE_LIMIT);
             safe_text = Some(if kind == InboxKind::Mention {
                 super::inbox::clean_peer_text(content_md, usize::MAX)
             } else {
-                super::inbox::prepare_peer_message(content_md).0
+                super::inbox::prepare_peer_message_with_limit(content_md, msg_limit).0
             });
             if let Principal::SeatMcp {
                 seat_id,
@@ -1594,7 +1604,7 @@ impl SqliteStore {
         Ok(project_id)
     }
 
-    /// Persists an immutable SHA-256 content-addressed artifact record.
+    /// Persists an immutable SHA-256 content-addressed artifact record (pinned by default).
     #[allow(clippy::too_many_arguments)]
     pub async fn pin_whiteboard_artifact(
         &self,
@@ -1607,7 +1617,7 @@ impl SqliteStore {
         _internal_blob_path: &str,
         pinned_by_seat_id: Option<&SeatId>,
     ) -> CoreResult<WhiteboardArtifact> {
-        self.pin_whiteboard_artifact_authorized(
+        self.pin_whiteboard_artifact_with_pin_authorized(
             &Principal::Desktop,
             project_id,
             title,
@@ -1617,6 +1627,36 @@ impl SqliteStore {
             provenance,
             _internal_blob_path,
             pinned_by_seat_id,
+            true,
+        )
+        .await
+    }
+
+    /// Persists a SHA-256 content-addressed artifact record with explicit initial pin state.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pin_whiteboard_artifact_with_pin(
+        &self,
+        project_id: &ProjectId,
+        title: &str,
+        sha256: &str,
+        byte_size: i64,
+        mime_type: &str,
+        provenance: ArtifactProvenance,
+        _internal_blob_path: &str,
+        pinned_by_seat_id: Option<&SeatId>,
+        pinned: bool,
+    ) -> CoreResult<WhiteboardArtifact> {
+        self.pin_whiteboard_artifact_with_pin_authorized(
+            &Principal::Desktop,
+            project_id,
+            title,
+            sha256,
+            byte_size,
+            mime_type,
+            provenance,
+            _internal_blob_path,
+            pinned_by_seat_id,
+            pinned,
         )
         .await
     }
@@ -1636,28 +1676,40 @@ impl SqliteStore {
         _internal_blob_path: &str,
         pinned_by_seat_id: Option<&SeatId>,
     ) -> CoreResult<WhiteboardArtifact> {
+        self.pin_whiteboard_artifact_with_pin_authorized(
+            principal,
+            project_id,
+            title,
+            sha256,
+            byte_size,
+            mime_type,
+            provenance,
+            _internal_blob_path,
+            pinned_by_seat_id,
+            true,
+        )
+        .await
+    }
+
+    /// Transactionally authorized artifact creation with explicit initial `pinned` flag.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pin_whiteboard_artifact_with_pin_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        title: &str,
+        sha256: &str,
+        byte_size: i64,
+        mime_type: &str,
+        provenance: ArtifactProvenance,
+        _internal_blob_path: &str,
+        pinned_by_seat_id: Option<&SeatId>,
+        pinned: bool,
+    ) -> CoreResult<WhiteboardArtifact> {
         let now = Utc::now();
         let artifact_id = Uuid::new_v4().to_string();
-        let (prov_kind, generated_producer, branch, commit_sha, rel_path) = match &provenance {
-            ArtifactProvenance::Repository {
-                branch,
-                commit_sha,
-                rel_path,
-            } => (
-                "repository",
-                None,
-                Some(branch.clone()),
-                Some(commit_sha.clone()),
-                rel_path.clone(),
-            ),
-            ArtifactProvenance::Generated { producer, rel_path } => (
-                "generated",
-                Some(producer.clone()),
-                None,
-                None,
-                rel_path.clone(),
-            ),
-        };
+        let (prov_kind, generated_producer, branch, commit_sha, rel_path) =
+            split_artifact_provenance(&provenance);
 
         let mut tx = self
             .pool
@@ -1705,6 +1757,19 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
+        if !pinned {
+            sqlx::query(
+                "INSERT INTO whiteboard_artifact_pins (artifact_id, pinned, updated_at, updated_at_ms)
+                 VALUES (?, 0, ?, ?)",
+            )
+            .bind(&artifact_id)
+            .bind(now.to_rfc3339())
+            .bind(now.timestamp_millis())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -1722,17 +1787,398 @@ impl SqliteStore {
             source_rel_path: rel_path,
             pinned_by_seat_id: pinned_by_seat_id.cloned(),
             created_at: now,
+            pinned,
+            version: 1,
+            updated_at: Some(now),
         })
+    }
+
+    /// Saves a new version of an existing artifact created by `caller_seat_id`, keeping the same
+    /// `artifact_id` so existing links open the newest version while retaining older versions.
+    /// Agents may ONLY update artifacts they created themselves and NEVER user-uploaded artifacts.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_whiteboard_artifact_version(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+        caller_seat_id: &SeatId,
+        title: Option<&str>,
+        sha256: &str,
+        byte_size: i64,
+        mime_type: &str,
+        provenance: ArtifactProvenance,
+        pin: Option<bool>,
+    ) -> CoreResult<WhiteboardArtifact> {
+        let now = Utc::now();
+        let (prov_kind, generated_producer, branch, commit_sha, rel_path) =
+            split_artifact_provenance(&provenance);
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let base = sqlx::query(
+            "SELECT project_id, title, generated_producer, pinned_by_seat_id, created_at
+             FROM whiteboard_artifacts
+             WHERE artifact_id = ?",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("artifact `{artifact_id}`")))?;
+
+        let base_project_id: String = base.get("project_id");
+        if &base_project_id != project_id {
+            return Err(CoreError::rejected(
+                RejectionCode::CrossProjectDenied,
+                format!("artifact `{artifact_id}` belongs to another project"),
+            ));
+        }
+
+        let owner_seat_id: Option<String> = base.get("pinned_by_seat_id");
+        let base_producer: Option<String> = base.get("generated_producer");
+        if owner_seat_id.is_none() || base_producer.as_deref() == Some("upload") {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "agents cannot update user-uploaded artifacts",
+            ));
+        }
+        if owner_seat_id.as_deref() != Some(caller_seat_id.as_str()) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "agents can only update artifacts they created",
+            ));
+        }
+
+        let latest_row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT version, title
+             FROM whiteboard_artifact_versions
+             WHERE artifact_id = ?
+             ORDER BY version DESC
+             LIMIT 1",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let base_title: String = base.get("title");
+        let (prev_version, prev_title) = match latest_row {
+            Some((v, t)) => (v, t),
+            None => (1_i64, base_title),
+        };
+        let next_version_i64 = prev_version.checked_add(1).ok_or_else(|| {
+            CoreError::rejected(RejectionCode::InvalidInput, "artifact version overflow")
+        })?;
+        let next_version = u32::try_from(next_version_i64).map_err(|_| {
+            CoreError::rejected(RejectionCode::InvalidInput, "artifact version overflow")
+        })?;
+        let effective_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&prev_title)
+            .to_owned();
+
+        sqlx::query(
+            "INSERT INTO whiteboard_artifact_versions (
+                 artifact_id, version, title, sha256, byte_size, mime_type,
+                 provenance_kind, generated_producer, source_branch, source_commit_sha,
+                 source_rel_path, saved_by_seat_id, created_at, created_at_ms
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(artifact_id)
+        .bind(next_version_i64)
+        .bind(&effective_title)
+        .bind(sha256)
+        .bind(byte_size)
+        .bind(mime_type)
+        .bind(prov_kind)
+        .bind(&generated_producer)
+        .bind(&branch)
+        .bind(&commit_sha)
+        .bind(&rel_path)
+        .bind(caller_seat_id)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if let Some(pinned_flag) = pin {
+            sqlx::query(
+                "INSERT INTO whiteboard_artifact_pins (artifact_id, pinned, updated_at, updated_at_ms)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(artifact_id) DO UPDATE SET
+                     pinned = excluded.pinned,
+                     updated_at = excluded.updated_at,
+                     updated_at_ms = excluded.updated_at_ms",
+            )
+            .bind(artifact_id)
+            .bind(i64::from(pinned_flag))
+            .bind(now.to_rfc3339())
+            .bind(now.timestamp_millis())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        let pinned_int: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT pinned FROM whiteboard_artifact_pins WHERE artifact_id = ?), 1)",
+        )
+        .bind(artifact_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let created_raw: String = base.get("created_at");
+        let created_at = parse_rfc3339(&created_raw)?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(WhiteboardArtifact {
+            artifact_id: artifact_id.to_owned(),
+            project_id: project_id.clone(),
+            title: effective_title,
+            sha256: sha256.to_owned(),
+            byte_size,
+            mime_type: mime_type.to_owned(),
+            provenance,
+            source_branch: branch,
+            source_commit_sha: commit_sha,
+            source_rel_path: rel_path,
+            pinned_by_seat_id: owner_seat_id,
+            created_at,
+            pinned: pinned_int != 0,
+            version: next_version,
+            updated_at: Some(now),
+        })
+    }
+
+    /// Toggles whether an artifact is pinned on the project Whiteboard. Unpinning never deletes
+    /// the artifact or breaks existing links to it.
+    pub async fn set_whiteboard_artifact_pinned(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        artifact_id: &str,
+        pinned: bool,
+    ) -> CoreResult<WhiteboardArtifact> {
+        let now = Utc::now();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        super::devices::verify_remote_grant_and_scope_tx(
+            &mut tx,
+            principal,
+            "companion:write",
+            Some(project_id.as_str()),
+            None,
+        )
+        .await?;
+
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM whiteboard_artifacts WHERE artifact_id = ? AND project_id = ?",
+        )
+        .bind(artifact_id)
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if exists.is_none() {
+            return Err(CoreError::rejected(
+                RejectionCode::NotFound,
+                "artifact not found",
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO whiteboard_artifact_pins (artifact_id, pinned, updated_at, updated_at_ms)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(artifact_id) DO UPDATE SET
+                 pinned = excluded.pinned,
+                 updated_at = excluded.updated_at,
+                 updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(artifact_id)
+        .bind(i64::from(pinned))
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{LATEST_WHITEBOARD_ARTIFACT_SELECT} WHERE a.artifact_id = ? AND a.project_id = ?"
+        )))
+        .bind(artifact_id)
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        row_to_whiteboard_artifact(row)
+    }
+
+    /// Lists all saved versions of an artifact, newest first (version N down to 1).
+    pub async fn list_whiteboard_artifact_versions(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> CoreResult<Vec<ArtifactVersion>> {
+        let base = sqlx::query(
+            "SELECT sha256, byte_size, mime_type, pinned_by_seat_id, created_at
+             FROM whiteboard_artifacts
+             WHERE artifact_id = ? AND project_id = ?",
+        )
+        .bind(artifact_id)
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::rejected(RejectionCode::NotFound, "artifact not found"))?;
+
+        let newer_rows = sqlx::query(
+            "SELECT version, sha256, byte_size, mime_type, saved_by_seat_id, created_at
+             FROM whiteboard_artifact_versions
+             WHERE artifact_id = ?
+             ORDER BY version DESC",
+        )
+        .bind(artifact_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut versions = Vec::with_capacity(newer_rows.len() + 1);
+        for r in newer_rows {
+            let ver_i64: i64 = r.get("version");
+            let version = u32::try_from(ver_i64)
+                .map_err(|_| CoreError::Storage(format!("invalid artifact version {ver_i64}")))?;
+            let created_raw: String = r.get("created_at");
+            versions.push(ArtifactVersion {
+                version,
+                sha256: r.get("sha256"),
+                byte_size: r.get("byte_size"),
+                mime_type: r.get("mime_type"),
+                saved_by_seat_id: r.get("saved_by_seat_id"),
+                created_at: parse_rfc3339(&created_raw)?,
+            });
+        }
+        let base_created_raw: String = base.get("created_at");
+        versions.push(ArtifactVersion {
+            version: 1,
+            sha256: base.get("sha256"),
+            byte_size: base.get("byte_size"),
+            mime_type: base.get("mime_type"),
+            saved_by_seat_id: base.get("pinned_by_seat_id"),
+            created_at: parse_rfc3339(&base_created_raw)?,
+        });
+        Ok(versions)
+    }
+
+    /// Reads either the newest version (`version = None`) or a specific version (`version = Some(v)`)
+    /// of a project's artifact. Works identically for pinned and unpinned artifacts.
+    pub async fn get_whiteboard_artifact_version(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+        version: Option<u32>,
+    ) -> CoreResult<Option<WhiteboardArtifact>> {
+        let row = match version {
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "{LATEST_WHITEBOARD_ARTIFACT_SELECT} WHERE a.artifact_id = ? AND a.project_id = ?"
+                )))
+                .bind(artifact_id)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+            }
+            Some(0) => None,
+            Some(1) => {
+                sqlx::query(
+                    "SELECT
+                         a.artifact_id,
+                         a.project_id,
+                         a.title,
+                         a.sha256,
+                         a.byte_size,
+                         a.mime_type,
+                         a.provenance_kind,
+                         a.generated_producer,
+                         a.source_branch,
+                         a.source_commit_sha,
+                         a.source_rel_path,
+                         a.pinned_by_seat_id,
+                         a.created_at,
+                         COALESCE(p.pinned, 1) AS pinned,
+                         1 AS version,
+                         a.created_at AS updated_at
+                     FROM whiteboard_artifacts a
+                     LEFT JOIN whiteboard_artifact_pins p ON p.artifact_id = a.artifact_id
+                     WHERE a.artifact_id = ? AND a.project_id = ?",
+                )
+                .bind(artifact_id)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+            }
+            Some(v) => {
+                sqlx::query(
+                    "SELECT
+                         a.artifact_id,
+                         a.project_id,
+                         lv.title,
+                         lv.sha256,
+                         lv.byte_size,
+                         lv.mime_type,
+                         lv.provenance_kind,
+                         lv.generated_producer,
+                         lv.source_branch,
+                         lv.source_commit_sha,
+                         lv.source_rel_path,
+                         a.pinned_by_seat_id,
+                         a.created_at,
+                         COALESCE(p.pinned, 1) AS pinned,
+                         lv.version,
+                         lv.created_at AS updated_at
+                     FROM whiteboard_artifacts a
+                     JOIN whiteboard_artifact_versions lv
+                         ON lv.artifact_id = a.artifact_id AND lv.version = ?
+                     LEFT JOIN whiteboard_artifact_pins p ON p.artifact_id = a.artifact_id
+                     WHERE a.artifact_id = ? AND a.project_id = ?",
+                )
+                .bind(i64::from(v))
+                .bind(artifact_id)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+            }
+        };
+        row.map(row_to_whiteboard_artifact).transpose()
     }
 
     pub async fn get_whiteboard_artifact(
         &self,
         artifact_id: &str,
     ) -> CoreResult<Option<WhiteboardArtifact>> {
-        let row = sqlx::query(
-            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, generated_producer, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
-             FROM whiteboard_artifacts WHERE artifact_id = ?",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{LATEST_WHITEBOARD_ARTIFACT_SELECT} WHERE a.artifact_id = ?"
+        )))
         .bind(artifact_id)
         .fetch_optional(&self.pool)
         .await
@@ -1744,16 +2190,73 @@ impl SqliteStore {
         &self,
         project_id: &ProjectId,
     ) -> CoreResult<Vec<WhiteboardArtifact>> {
-        let rows = sqlx::query(
-            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, generated_producer, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
-             FROM whiteboard_artifacts WHERE project_id = ? ORDER BY created_at_ms DESC",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{LATEST_WHITEBOARD_ARTIFACT_SELECT}
+             WHERE a.project_id = ?
+             ORDER BY COALESCE(lv.created_at_ms, a.created_at_ms) DESC, a.created_at_ms DESC"
+        )))
         .bind(project_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         rows.into_iter().map(row_to_whiteboard_artifact).collect()
+    }
+}
+
+const LATEST_WHITEBOARD_ARTIFACT_SELECT: &str = "SELECT
+    a.artifact_id,
+    a.project_id,
+    COALESCE(lv.title, a.title) AS title,
+    COALESCE(lv.sha256, a.sha256) AS sha256,
+    COALESCE(lv.byte_size, a.byte_size) AS byte_size,
+    COALESCE(lv.mime_type, a.mime_type) AS mime_type,
+    COALESCE(lv.provenance_kind, a.provenance_kind) AS provenance_kind,
+    CASE WHEN lv.version IS NOT NULL THEN lv.generated_producer ELSE a.generated_producer END AS generated_producer,
+    CASE WHEN lv.version IS NOT NULL THEN lv.source_branch ELSE a.source_branch END AS source_branch,
+    CASE WHEN lv.version IS NOT NULL THEN lv.source_commit_sha ELSE a.source_commit_sha END AS source_commit_sha,
+    COALESCE(lv.source_rel_path, a.source_rel_path) AS source_rel_path,
+    a.pinned_by_seat_id,
+    a.created_at,
+    COALESCE(p.pinned, 1) AS pinned,
+    COALESCE(lv.version, 1) AS version,
+    COALESCE(lv.created_at, a.created_at) AS updated_at
+FROM whiteboard_artifacts a
+LEFT JOIN whiteboard_artifact_pins p ON p.artifact_id = a.artifact_id
+LEFT JOIN whiteboard_artifact_versions lv
+    ON lv.artifact_id = a.artifact_id
+   AND lv.version = (
+       SELECT MAX(v.version) FROM whiteboard_artifact_versions v WHERE v.artifact_id = a.artifact_id
+   )";
+
+fn split_artifact_provenance(
+    provenance: &ArtifactProvenance,
+) -> (
+    &'static str,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+) {
+    match provenance {
+        ArtifactProvenance::Repository {
+            branch,
+            commit_sha,
+            rel_path,
+        } => (
+            "repository",
+            None,
+            Some(branch.clone()),
+            Some(commit_sha.clone()),
+            rel_path.clone(),
+        ),
+        ArtifactProvenance::Generated { producer, rel_path } => (
+            "generated",
+            Some(producer.clone()),
+            None,
+            None,
+            rel_path.clone(),
+        ),
     }
 }
 
@@ -1776,6 +2279,11 @@ fn row_to_whiteboard_artifact(r: sqlx::sqlite::SqliteRow) -> CoreResult<Whiteboa
         }
     };
     let created_raw: String = r.get("created_at");
+    let updated_raw: String = r.get("updated_at");
+    let pinned_int: i64 = r.get("pinned");
+    let version_i64: i64 = r.get("version");
+    let version = u32::try_from(version_i64)
+        .map_err(|_| CoreError::Storage(format!("invalid artifact version {version_i64}")))?;
     Ok(WhiteboardArtifact {
         artifact_id: r.get("artifact_id"),
         project_id: r.get("project_id"),
@@ -1789,6 +2297,9 @@ fn row_to_whiteboard_artifact(r: sqlx::sqlite::SqliteRow) -> CoreResult<Whiteboa
         source_rel_path: rel_path,
         pinned_by_seat_id: r.get("pinned_by_seat_id"),
         created_at: parse_rfc3339(&created_raw)?,
+        pinned: pinned_int != 0,
+        version,
+        updated_at: Some(parse_rfc3339(&updated_raw)?),
     })
 }
 
@@ -2080,5 +2591,171 @@ mod read_unread_tests {
         assert_eq!(reopened.version, 4);
         assert_eq!(reopened.assignee_seen_version, 3);
         assert!(reopened.assignee_seen_version < reopened.version);
+    }
+
+    #[tokio::test]
+    async fn artifact_pins_versions_and_ownership_guards() {
+        let store = SqliteStore::open(Path::new("unused"), true).await.unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let project_id: ProjectId = "proj-starter-guild".into();
+        let owner_seat: SeatId = "seat-claude-lead".into();
+        let other_seat: SeatId = "seat-gpt-lead".into();
+
+        // 1. Agent saves an unpinned artifact (v1, pinned = false).
+        let unpinned = store
+            .pin_whiteboard_artifact_with_pin(
+                &project_id,
+                "Draft Report",
+                &"a".repeat(64),
+                12,
+                "text/markdown",
+                ArtifactProvenance::Generated {
+                    producer: "Claude".into(),
+                    rel_path: "draft.md".into(),
+                },
+                "ignored",
+                Some(&owner_seat),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!unpinned.pinned);
+        assert_eq!(unpinned.version, 1);
+
+        // Snapshot list still returns unpinned artifact with pinned = false.
+        let list = store.list_whiteboard_artifacts(&project_id).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].pinned);
+        assert_eq!(list[0].artifact_id, unpinned.artifact_id);
+
+        // 2. Owner updates artifact -> same artifact_id, version 2, preserves pinned = false.
+        let v2 = store
+            .update_whiteboard_artifact_version(
+                &project_id,
+                &unpinned.artifact_id,
+                &owner_seat,
+                Some("Final Report"),
+                &"b".repeat(64),
+                24,
+                "text/markdown",
+                ArtifactProvenance::Generated {
+                    producer: "Claude".into(),
+                    rel_path: "final.md".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2.artifact_id, unpinned.artifact_id);
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.title, "Final Report");
+        assert!(!v2.pinned);
+
+        // Still only 1 entry in snapshot, pointing to newest version.
+        let list = store.list_whiteboard_artifacts(&project_id).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].version, 2);
+        assert_eq!(list[0].sha256, "b".repeat(64));
+
+        // Version history lists newest first (2, 1) and both versions are individually readable.
+        let versions = store
+            .list_whiteboard_artifact_versions(&project_id, &unpinned.artifact_id)
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, 2);
+        assert_eq!(versions[0].sha256, "b".repeat(64));
+        assert_eq!(versions[1].version, 1);
+        assert_eq!(versions[1].sha256, "a".repeat(64));
+
+        let read_v1 = store
+            .get_whiteboard_artifact_version(&project_id, &unpinned.artifact_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_v1.version, 1);
+        assert_eq!(read_v1.sha256, "a".repeat(64));
+        let read_latest = store
+            .get_whiteboard_artifact_version(&project_id, &unpinned.artifact_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_latest.version, 2);
+        assert_eq!(read_latest.sha256, "b".repeat(64));
+
+        // 3. Pinning and unpinning toggles pin state without dropping content or breaking reads.
+        let pinned = store
+            .set_whiteboard_artifact_pinned(&Principal::Desktop, &project_id, &unpinned.artifact_id, true)
+            .await
+            .unwrap();
+        assert!(pinned.pinned);
+        assert_eq!(pinned.version, 2);
+        let unpinned_again = store
+            .set_whiteboard_artifact_pinned(&Principal::Desktop, &project_id, &unpinned.artifact_id, false)
+            .await
+            .unwrap();
+        assert!(!unpinned_again.pinned);
+        assert!(store
+            .get_whiteboard_artifact_version(&project_id, &unpinned.artifact_id, None)
+            .await
+            .unwrap()
+            .is_some());
+
+        // 4. Another seat CANNOT update owner's artifact.
+        let err_other = store
+            .update_whiteboard_artifact_version(
+                &project_id,
+                &unpinned.artifact_id,
+                &other_seat,
+                None,
+                &"c".repeat(64),
+                10,
+                "text/markdown",
+                ArtifactProvenance::Generated {
+                    producer: "GPT".into(),
+                    rel_path: "hijack.md".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_other.to_wire_rejection().code, RejectionCode::Forbidden);
+
+        // 5. User-uploaded artifact (pinned_by_seat_id = None) CANNOT be updated by any agent.
+        let upload = store
+            .pin_whiteboard_artifact(
+                &project_id,
+                "User Screenshot",
+                &"d".repeat(64),
+                100,
+                "image/png",
+                ArtifactProvenance::Generated {
+                    producer: "upload".into(),
+                    rel_path: "shot.png".into(),
+                },
+                "ignored",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(upload.pinned);
+        let err_upload = store
+            .update_whiteboard_artifact_version(
+                &project_id,
+                &upload.artifact_id,
+                &owner_seat,
+                None,
+                &"e".repeat(64),
+                100,
+                "image/png",
+                ArtifactProvenance::Generated {
+                    producer: "Claude".into(),
+                    rel_path: "shot.png".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_upload.to_wire_rejection().code, RejectionCode::Forbidden);
     }
 }

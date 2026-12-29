@@ -224,20 +224,23 @@ export function retainWhiteboardDelivery(board: WhiteboardSnapshot, previous?: W
   };
 }
 
+/** One queued change, replayed on top of whatever the daemon last confirmed. */
+export type SettingsEdit = (base: GuildSettings) => GuildSettings;
+
 /**
- * Scope-bound pending optimistic settings patches shared between `adminActions` and
+ * Scope-bound pending optimistic settings edits shared between `adminActions` and
  * `connectionActions` so incoming `settings` events fold queued edits on top of the fetched
  * confirmed base instead of briefly reverting them.
  */
 export class SettingsOverlay {
   private nextPatchId = 1;
-  private readonly pendingByScope = new Map<string, Array<{ id: number; patch: Partial<GuildSettings> }>>();
+  private readonly pendingByScope = new Map<string, Array<{ id: number; edit: SettingsEdit }>>();
 
-  add(scopeKey: string, patch: Partial<GuildSettings>): number {
+  add(scopeKey: string, edit: SettingsEdit): number {
     const id = this.nextPatchId;
     this.nextPatchId += 1;
     const list = this.pendingByScope.get(scopeKey) ?? [];
-    list.push({ id, patch });
+    list.push({ id, edit });
     this.pendingByScope.set(scopeKey, list);
     return id;
   }
@@ -255,7 +258,7 @@ export class SettingsOverlay {
     const list = this.pendingByScope.get(scopeKey);
     if (!list || list.length === 0) return { ...confirmed };
     let merged: GuildSettings = { ...confirmed };
-    for (const entry of list) merged = { ...merged, ...entry.patch };
+    for (const entry of list) merged = entry.edit(merged);
     return merged;
   }
 

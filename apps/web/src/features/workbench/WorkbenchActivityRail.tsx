@@ -12,7 +12,7 @@ import { GuildTooltip, cx } from "../../ui";
 import { openWorkbenchView } from "./workbenchOpeners";
 import { activeWorkbenchTab } from "./workbenchSelectors";
 import { WORKBENCH_RAIL_PX } from "./workbenchTypes";
-import { WORKBENCH_VIEW_META, isWorkbenchViewAvailable, railControlState } from "./workbenchViews";
+import { isWorkbenchViewAvailable, railControlState, useWorkbenchViews } from "./workbenchViews";
 
 interface RailButtonProps {
   label: string;
@@ -57,6 +57,7 @@ export function WorkbenchActivityRail(): ReactElement {
   const hasPod = useGuildStore((state) => state.snapshot?.projects.some((pod) => pod.orphanedAt === null) ?? false);
   const controls = railControlState({ mode, groupCount, hasActiveTab: activeKind !== null });
   const availability = { hasSeat, hasPod };
+  const views = useWorkbenchViews();
 
   return (
     <div
@@ -67,7 +68,7 @@ export function WorkbenchActivityRail(): ReactElement {
       className="pcr-no-scrollbar flex min-h-0 flex-none flex-col items-center overflow-x-hidden overflow-y-auto border-s-2 border-gold/50 bg-vellum/70 py-1.5"
     >
       <div className="flex flex-col items-center gap-1">
-        {WORKBENCH_VIEW_META.map(({ view, labelKey, icon, kinds }) => {
+        {views.map(({ view, labelKey, icon, kinds }) => {
           const active = activeKind !== null && kinds.includes(activeKind);
           return (
             <RailButton

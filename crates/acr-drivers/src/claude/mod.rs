@@ -37,13 +37,13 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::discovery::{
-    discover_binary, validate_executable, verify_vendor_artifact_identity, ResolvedBinary, SemVer,
-    VersionPolicy,
+    discover_binary_with_options, validate_executable, verify_vendor_artifact_identity,
+    DiscoveryOptions, ResolvedBinary, SemVer, VersionPolicy,
 };
 use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::compose_literal_prompt;
 use crate::process::{
-    spawn_supervised_stdio_with_harness_env, ProcessTreeGuard, StderrRing, SupervisedChild,
+    spawn_supervised_stdio_with_policy, ProcessTreeGuard, StderrRing, SupervisedChild,
 };
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
@@ -59,15 +59,17 @@ use crate::transport::{
 };
 
 use self::wire::{
-    build_validated_claude_approval_reply, build_validated_claude_user_input_reply,
-    claude_permission_mode_flag, normalize_claude_frame, verify_pre_dispatch_controls_oracle,
-    world_server_matches, ClaudeControlBodyOut, ClaudeControlRequestOut, ClaudeInboundFrame,
-    ClaudeNormalizerState, ClaudeUserInner, ClaudeUserMessageOut, ClaudeVerifiedSnapshot,
+    build_claude_context_metrics, build_validated_claude_approval_reply,
+    build_validated_claude_user_input_reply, claude_permission_mode_flag, normalize_claude_frame,
+    parse_claude_context_usage, verify_pre_dispatch_controls_oracle, world_server_matches,
+    ClaudeControlBodyOut, ClaudeControlRequestOut, ClaudeInboundFrame, ClaudeNormalizerState,
+    ClaudeUserInner, ClaudeUserMessageOut, ClaudeVerifiedSnapshot,
 };
 
 pub const CLAUDE_PINNED_VERSION: &str = "2.1.346";
 pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.346";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
+const CONTEXT_USAGE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Flag settings that ask Claude Code to stream readable thinking summaries.
 const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
 
@@ -96,6 +98,9 @@ const CLAUDE_PROVIDER_SWITCHED_CREDENTIAL_ENV_KEYS: &[(&str, &[&str])] = &[
         &["GOOGLE_APPLICATION_CREDENTIALS"],
     ),
 ];
+/// Newer models get Claude Code's to-do tools only when the session asks for them. The live task
+/// list is built from their calls.
+const CLAUDE_TODO_TOOLS_ENV: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
 /// Claude Code removes provider credentials from the environment of every subprocess it spawns.
 const CLAUDE_SUBPROCESS_ENV_SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
 
@@ -106,9 +111,19 @@ fn valid_claude_config_dir(value: &std::ffi::OsStr) -> Option<PathBuf> {
     (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
 }
 
-/// The Claude Code config dir every launch and transcript lookup agrees on: an absolute
-/// `CLAUDE_CONFIG_DIR`, otherwise `<OS account home>/.claude`.
+/// The Claude Code config dir every launch and transcript lookup agrees on: an explicit
+/// configured override (if absolute), then an absolute `CLAUDE_CONFIG_DIR`, otherwise
+/// `<OS account home>/.claude`.
 pub(crate) fn resolve_claude_config_dir() -> Option<PathBuf> {
+    resolve_claude_config_dir_with_override(None)
+}
+
+pub(crate) fn resolve_claude_config_dir_with_override(
+    override_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.and_then(|p| valid_claude_config_dir(p.as_os_str())) {
+        return Some(dir);
+    }
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .as_deref()
         .and_then(valid_claude_config_dir)
@@ -117,18 +132,40 @@ pub(crate) fn resolve_claude_config_dir() -> Option<PathBuf> {
 
 /// The harness extras every Claude Code launch forces. Host provider variables (`ANTHROPIC_*`,
 /// Bedrock, Vertex, Foundry) are already inherited by default, so this only adds:
-/// - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` whenever a provider credential is set and non-empty,
-///   so Claude Code's own Bash, hook and MCP subprocesses never see it;
-/// - an absolute `CLAUDE_CONFIG_DIR`, so the CLI reads the same config dir every launch and
-///   transcript lookup agree on. A relative one is never forwarded (nor inherited).
+/// - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` whenever a provider credential is set and non-empty
+///   (or always when `claude.scrubSecrets = "always"`), so Claude Code's own Bash, hook and MCP
+///   subprocesses never see it;
+/// - an absolute `CLAUDE_CONFIG_DIR` (configured override or host env), so the CLI reads the same
+///   config dir every launch and transcript lookup agree on. A relative one is never forwarded.
 ///
 /// `lookup` reads the child's effective environment (see [`collect_claude_provider_env_for`]).
+#[cfg(test)]
 pub(crate) fn collect_claude_provider_env_from<F>(lookup: F) -> BTreeMap<String, RedactedSecret>
 where
     F: Fn(&str) -> Option<String>,
 {
+    collect_claude_provider_env_from_with_settings(
+        lookup,
+        None,
+        crate::runtime_settings::ClaudeScrubSecrets::Auto,
+    )
+}
+
+pub(crate) fn collect_claude_provider_env_from_with_settings<F>(
+    lookup: F,
+    config_dir_override: Option<&Path>,
+    scrub_secrets: crate::runtime_settings::ClaudeScrubSecrets,
+) -> BTreeMap<String, RedactedSecret>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut env = BTreeMap::new();
-    if let Some(dir) = lookup("CLAUDE_CONFIG_DIR") {
+    if let Some(dir) = config_dir_override.and_then(|p| valid_claude_config_dir(p.as_os_str())) {
+        let s = dir.to_string_lossy().into_owned();
+        if !s.contains('\0') {
+            env.insert("CLAUDE_CONFIG_DIR".to_string(), RedactedSecret::new(s));
+        }
+    } else if let Some(dir) = lookup("CLAUDE_CONFIG_DIR") {
         if !dir.contains('\0') && valid_claude_config_dir(dir.as_ref()).is_some() {
             env.insert("CLAUDE_CONFIG_DIR".to_string(), RedactedSecret::new(dir));
         }
@@ -144,7 +181,7 @@ where
         || CLAUDE_PROVIDER_SWITCHED_CREDENTIAL_ENV_KEYS
             .iter()
             .any(|(switch, keys)| is_truthy(switch) && keys.iter().any(|key| is_set(key)));
-    if has_credentials {
+    if has_credentials || scrub_secrets == crate::runtime_settings::ClaudeScrubSecrets::Always {
         env.insert(
             CLAUDE_SUBPROCESS_ENV_SCRUB.to_string(),
             RedactedSecret::new("1"),
@@ -157,33 +194,54 @@ where
 /// environment the child really gets, so a seat value (in whichever spelling wins on Windows)
 /// decides exactly as it does for the CLI. Seats cannot set `CLAUDE_CONFIG_DIR`, so the one
 /// forwarded is always the daemon's, which [`resolve_claude_config_dir`] reads too.
-fn collect_claude_provider_env_for(
+fn collect_claude_provider_env_for_with_settings(
     overrides: &BTreeMap<String, RedactedSecret>,
+    settings: &crate::runtime_settings::DriverRuntimeSettings,
 ) -> BTreeMap<String, RedactedSecret> {
-    let effective = crate::process::build_sanitized_env(0, overrides);
-    collect_claude_provider_env_from(|key| {
-        crate::process::child_env_value(&effective, key).map(str::to_owned)
-    })
+    let effective = crate::process::build_sanitized_env_with_policy(0, overrides, &settings.process);
+    collect_claude_provider_env_from_with_settings(
+        |key| crate::process::child_env_value(&effective, key).map(str::to_owned),
+        settings.config_dir_for(HarnessKind::ClaudeCode),
+        settings.claude.scrub_secrets,
+    )
 }
 
-fn collect_claude_provider_env() -> BTreeMap<String, RedactedSecret> {
-    collect_claude_provider_env_for(&BTreeMap::new())
-}
-
-/// The session's per-seat env plus the provider env it forwards, shared by `preview_launch` and
-/// `spawn_session` so the preview lists exactly the variable names the session receives.
+#[cfg(test)]
 fn claude_session_env(
     request: &DriverLaunchRequest,
 ) -> (
     BTreeMap<String, RedactedSecret>,
     BTreeMap<String, RedactedSecret>,
 ) {
-    let mut environment = request.env_allowlist.clone();
-    environment.insert(
-        "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
-        RedactedSecret::new("1"),
-    );
-    let claude_env = collect_claude_provider_env_for(&environment);
+    claude_session_env_with_settings(
+        request,
+        &crate::runtime_settings::DriverRuntimeSettingsHandle::default(),
+    )
+}
+
+/// The session's per-seat env plus the provider env it forwards, shared by `preview_launch` and
+/// `spawn_session` so the preview lists exactly the variable names the session receives.
+fn claude_session_env_with_settings(
+    request: &DriverLaunchRequest,
+    runtime_settings: &crate::runtime_settings::DriverRuntimeSettingsHandle,
+) -> (
+    BTreeMap<String, RedactedSecret>,
+    BTreeMap<String, RedactedSecret>,
+) {
+    let snap = runtime_settings.snapshot();
+    let mut environment =
+        runtime_settings.merged_env_overrides(HarnessKind::ClaudeCode, &request.env_allowlist);
+    if snap.claude.file_checkpoints {
+        environment.insert(
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
+            RedactedSecret::new("1"),
+        );
+    }
+    let inherited = crate::process::build_sanitized_env_with_policy(0, &environment, &snap.process);
+    if crate::process::child_env_value(&inherited, CLAUDE_TODO_TOOLS_ENV).is_none() {
+        environment.insert(CLAUDE_TODO_TOOLS_ENV.into(), RedactedSecret::new("1"));
+    }
+    let claude_env = collect_claude_provider_env_for_with_settings(&environment, &snap);
     (environment, claude_env)
 }
 
@@ -236,6 +294,7 @@ pub struct ClaudeCodeDriver {
     live_probe: crate::health::LiveProbeCache,
     executable_override: Option<PathBuf>,
     peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
+    runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
 }
 
 impl Default for ClaudeCodeDriver {
@@ -284,6 +343,7 @@ impl ClaudeCodeDriver {
             executable_override: None,
             live_probe: Default::default(),
             peer_read_access: None,
+            runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle::default(),
         }
     }
 
@@ -300,11 +360,28 @@ impl ClaudeCodeDriver {
         self
     }
 
+    pub fn with_runtime_settings(
+        mut self,
+        settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
+    ) -> Self {
+        self.runtime_settings = settings;
+        self
+    }
+
     fn resolve_executable(&self) -> DriverResult<ResolvedBinary> {
+        let snap = self.runtime_settings.snapshot();
+        let common = snap.common_for(HarnessKind::ClaudeCode);
         let resolved = if let Some(overridden) = &self.executable_override {
             validate_executable(overridden)?
         } else {
-            discover_binary(HarnessKind::ClaudeCode, &[])?
+            discover_binary_with_options(
+                HarnessKind::ClaudeCode,
+                &[],
+                &DiscoveryOptions {
+                    order: common.discovery_order,
+                    search_dirs: common.search_dirs,
+                },
+            )?
         };
         verify_vendor_artifact_identity(HarnessKind::ClaudeCode, None, &resolved)?;
         Ok(resolved)
@@ -318,10 +395,16 @@ impl ClaudeCodeDriver {
     }
 
     fn probe(&self) -> crate::health::HarnessProbe<'_> {
+        let probe_timeout = self
+            .runtime_settings
+            .snapshot()
+            .common_for(HarnessKind::ClaudeCode)
+            .probe_timeout;
         crate::health::HarnessProbe {
             manifest: &self.manifest,
             policy: &self.version_policy,
             cache: &self.live_probe,
+            probe_timeout,
         }
     }
 
@@ -333,19 +416,35 @@ impl ClaudeCodeDriver {
     ) -> DriverResult<(Value, Value, crate::health::ProbeDetails)> {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
+        let snap = self.runtime_settings.snapshot();
+        let cli_env = if isolated {
+            BTreeMap::new()
+        } else {
+            self.runtime_settings.load_cli_env(HarnessKind::ClaudeCode)
+        };
         let claude_env = if isolated {
             BTreeMap::new()
         } else {
-            collect_claude_provider_env()
+            collect_claude_provider_env_for_with_settings(&cli_env, &snap)
         };
-        // Both probe kinds inherit the host's `ANTHROPIC_BASE_URL`, so a 3P endpoint skips the
-        // subscription usage request either way.
-        let anthropic_base_url = std::env::var("ANTHROPIC_BASE_URL").ok();
+        // Both probe kinds inherit the host's `ANTHROPIC_BASE_URL` (or configured CLI env), so a
+        // 3P endpoint skips the subscription usage request either way.
+        let anthropic_base_url = cli_env
+            .get("ANTHROPIC_BASE_URL")
+            .map(|s| s.expose_secret().to_owned())
+            .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok());
         let auth_args = ["auth", "status", "--json"];
         let verified_status = if !isolated {
-            let status =
-                crate::health::read_probe_json_with_env(resolved, cwd, &auth_args, &claude_env)
-                    .await;
+            let status = crate::health::read_probe_json_with_env_and_policy(
+                resolved,
+                cwd,
+                &auth_args,
+                Duration::from_secs(5),
+                &cli_env,
+                &claude_env,
+                &snap.process,
+            )
+            .await;
             match status
                 .as_ref()
                 .and_then(|value| value.get("loggedIn"))
@@ -391,14 +490,15 @@ impl ClaudeCodeDriver {
                 4991,
             )?
         } else {
-            spawn_supervised_stdio_with_harness_env(
+            spawn_supervised_stdio_with_policy(
                 "claude-probe".into(),
                 &resolved.canonical_path,
                 &args,
                 cwd,
                 4991,
-                &BTreeMap::new(),
+                &cli_env,
                 &claude_env,
+                &snap.process,
             )?
         };
 
@@ -635,7 +735,27 @@ impl ClaudeCodeDriver {
         let mut approved_mcps = HashSet::new();
         approved_mcps.insert("acr_world".to_string());
         let expected_version = expected_claude_version(&verified_cli_version);
+        let snap = self.runtime_settings.snapshot();
+        let claude_common = snap.common_for(HarnessKind::ClaudeCode);
+        let request_timeout = claude_common.request_timeout;
+        // A resumed session goes on with its saved list; a fork starts with an empty one.
+        let resumed = request
+            .resume_binding
+            .as_ref()
+            .filter(|r| r.claude_fork.is_none());
+        let config_dir =
+            resolve_claude_config_dir_with_override(snap.config_dir_for(HarnessKind::ClaudeCode));
+        let tasks = match (resumed, config_dir) {
+            (Some(resume), Some(dir)) => {
+                let session = resume.harness_session_id.clone();
+                tokio::task::spawn_blocking(move || transcript::saved_tasks(&dir, &session))
+                    .await
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
         let normalizer = Arc::new(Mutex::new(ClaudeNormalizerState {
+            tasks,
             prompt_suggestions,
             trust_profile: request.trust_profile,
             expected_cwd: Some(request.canonical_cwd.clone()),
@@ -647,6 +767,8 @@ impl ClaudeCodeDriver {
             policy_revision,
             model_slug: request.model_slug.clone(),
             peer_read_access: self.peer_read_access.clone(),
+            max_idle_subagents: Some(claude_common.max_idle_subagents),
+            runtime_settings: Some(self.runtime_settings.clone()),
             ..Default::default()
         }));
 
@@ -676,20 +798,20 @@ impl ClaudeCodeDriver {
         let pub_seat_mode = Arc::clone(&seat_permission_mode);
         let pub_next_ctrl_id = Arc::clone(&next_ctrl_id);
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
-            let prepare_live = |events: crate::transport::EventBatch| async {
+            let prepare_live = |mut events: crate::transport::EventBatch| async {
                 let restore_turn = match events.last().map(|(_, event)| &event.event) {
                     Some(DriverEvent::TurnTerminal { turn_id, .. })
                         if pub_normalizer.lock().await.plan_turn_id.as_ref()
                             == Some(turn_id) =>
                     {
-                        Some(turn_id)
+                        Some(turn_id.clone())
                     }
                     _ => None,
                 };
                 if let Some(turn_id) = restore_turn {
                     let _dispatch = pub_dispatch_lock.lock().await;
                     let still_planning =
-                        pub_normalizer.lock().await.plan_turn_id.as_ref() == Some(turn_id);
+                        pub_normalizer.lock().await.plan_turn_id.as_ref() == Some(&turn_id);
                     if still_planning {
                         let mode = pub_seat_mode.lock().await.clone();
                         let restored = send_claude_control(
@@ -709,6 +831,26 @@ impl ClaudeCodeDriver {
                         let mut norm = pub_normalizer.lock().await;
                         norm.expected_permission_mode = Some(mode);
                         norm.plan_turn_id = None;
+                    }
+                }
+                if let Some(term_idx) = events
+                    .iter()
+                    .rposition(|(_, ev)| matches!(ev.event, DriverEvent::TurnTerminal { .. }))
+                {
+                    let ack_pending = pub_ack_gate.lock().await.is_some();
+                    if !ack_pending {
+                        if let Some(ev) = maybe_fetch_claude_context_metrics(
+                            &pub_normalizer,
+                            &pub_writer,
+                            &pub_pending,
+                            &pub_next_ctrl_id,
+                            &events[term_idx].1.fence,
+                            events[term_idx].1.origin,
+                        )
+                        .await
+                        {
+                            events.insert(term_idx, (true, ev));
+                        }
                     }
                 }
                 let mut gate = pub_ack_gate.lock().await;
@@ -940,11 +1082,12 @@ impl ClaudeCodeDriver {
             let world =
                 crate::codex::load_verified_world_entry(request.mcp_config_path.as_deref())?;
             let init_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
-            let mut init_resp = send_claude_control(
+            let mut init_resp = send_claude_control_with_timeout(
                 &writer,
                 &pending_controls,
                 init_id,
                 ClaudeControlBodyOut::Initialize,
+                request_timeout,
                 false,
             )
             .await?;
@@ -954,11 +1097,12 @@ impl ClaudeCodeDriver {
                 .and_then(|entry| entry.get("command"))
                 .and_then(Value::as_str);
             let mcp_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
-            let mut mcp_resp = send_claude_control(
+            let mut mcp_resp = send_claude_control_with_timeout(
                 &writer,
                 &pending_controls,
                 mcp_id,
                 ClaudeControlBodyOut::McpStatus,
+                request_timeout,
                 false,
             )
             .await
@@ -1038,11 +1182,40 @@ impl ClaudeCodeDriver {
                 tracing::warn!("claude does not report the acr_world server of this app");
             }
 
-            Ok((init_resp, mcp_resp, smart))
+            let mut supports_context_usage = init_resp
+                .get("claude_code_version")
+                .and_then(Value::as_str)
+                .is_some()
+                || init_resp.get("capabilities").is_some();
+            let mut startup_context_usage = None;
+            if supports_context_usage {
+                match fetch_claude_context_usage(&writer, &pending_controls, &next_ctrl_id).await {
+                    Ok(usage) => startup_context_usage = usage,
+                    Err(unsupported) => {
+                        if unsupported {
+                            supports_context_usage = false;
+                        }
+                    }
+                }
+            }
+
+            Ok((
+                init_resp,
+                mcp_resp,
+                smart,
+                supports_context_usage,
+                startup_context_usage,
+            ))
         }
         .await;
 
-        let (init_resp, mcp_resp, smart_approval) = match bootstrap_res {
+        let (
+            init_resp,
+            mcp_resp,
+            smart_approval,
+            supports_context_usage,
+            startup_context_usage,
+        ) = match bootstrap_res {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = reader_cancel_tx.send(true);
@@ -1127,6 +1300,13 @@ impl ClaudeCodeDriver {
             let mut norm = normalizer.lock().await;
             norm.pre_dispatch_verified = true;
             norm.world_server_verified = world_server_verified;
+            norm.supports_context_usage = supports_context_usage;
+            if let Some((used, limit)) = startup_context_usage {
+                norm.context_window_limit = Some(limit);
+                if verified_session_id.is_some() {
+                    norm.last_context_metrics = Some((used, limit));
+                }
+            }
             let conflict = matches!(
                 (&verified_session_id, &norm.observed_session_id),
                 (Some(expected), Some(actual)) if expected != actual
@@ -1192,6 +1372,34 @@ impl ClaudeCodeDriver {
                         control_tx.try_send(catalog).map_err(|_| DriverError::Closed)?;
                     }
                 }
+                if let (Some(sid), Some((used, limit))) =
+                    (verified_session_id.as_ref(), startup_context_usage)
+                {
+                    if let Some(metrics) = build_claude_context_metrics(
+                        &immutable_fence,
+                        sid,
+                        used,
+                        limit,
+                        Utc::now(),
+                    ) {
+                        let ctx_ev = FencedDriverEvent {
+                            fence: immutable_fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::ContextMetricsUpdated { metrics },
+                        };
+                        if g.events.iter().any(|(_, ev)| {
+                            matches!(ev.event, DriverEvent::SessionBound { .. })
+                        }) {
+                            g.events.push((true, ctx_ev));
+                        } else {
+                            control_tx
+                                .try_send(ctx_ev)
+                                .map_err(|_| DriverError::Closed)?;
+                        }
+                    }
+                }
                 let startup_batch: Vec<(bool, FencedDriverEvent)> = std::mem::take(&mut g.events)
                     .into_iter()
                     .map(|(is_ctrl, mut ev)| {
@@ -1246,6 +1454,7 @@ impl ClaudeCodeDriver {
 
         let session = ClaudeSession {
             launched_with_skip_permissions: request.approval_mode == ApprovalMode::FullControl,
+            request_timeout,
             seat_permission_mode,
             fence: immutable_fence,
             writer,
@@ -1365,14 +1574,28 @@ pub fn build_claude_launch_args_with_snapshot(
     request: &DriverLaunchRequest,
     snapshot: Option<&ClaudeVerifiedSnapshot>,
 ) -> Vec<String> {
-    build_claude_launch_args_for_profile(request, snapshot, false)
+    build_claude_launch_args_with_settings(
+        request,
+        snapshot,
+        &crate::runtime_settings::DriverRuntimeSettings::default(),
+    )
 }
 
-fn build_claude_launch_args_for_profile(
+fn build_claude_inline_settings(show_thinking: bool, disable_hooks: bool) -> String {
+    match (show_thinking, disable_hooks) {
+        (true, false) => CLAUDE_THINKING_SETTINGS.to_string(),
+        (true, true) => r#"{"showThinkingSummaries":true,"disableAllHooks":true}"#.to_string(),
+        (false, true) => r#"{"showThinkingSummaries":false,"disableAllHooks":true}"#.to_string(),
+        (false, false) => r#"{"showThinkingSummaries":false}"#.to_string(),
+    }
+}
+
+pub(crate) fn build_claude_launch_args_with_settings(
     request: &DriverLaunchRequest,
     snapshot: Option<&ClaudeVerifiedSnapshot>,
-    isolate_project_config: bool,
+    settings: &crate::runtime_settings::DriverRuntimeSettings,
 ) -> Vec<String> {
+    use crate::runtime_settings::ClaudeSettingSources;
     let mut args = vec![
         "-p".to_string(),
         "--input-format".to_string(),
@@ -1403,20 +1626,40 @@ fn build_claude_launch_args_for_profile(
         args.extend(["--effort".to_owned(), effort.clone()]);
     }
 
-    // On Untrusted workspaces, pass `--setting-sources user` so user-level MCPs, connectors,
-    // skills, plugins, and hooks still work while project/local repo files (`.claude/settings*.json`,
-    // `.mcp.json`, project hooks) cannot affect the harness or auto-run commands.
-    // On UserTrusted workspaces, omit `--setting-sources` so Claude loads all native sources.
-    let _ = isolate_project_config;
+    // On Untrusted workspaces, ALWAYS lock `--setting-sources user` so project/local repo files
+    // cannot affect the harness or auto-run commands. On UserTrusted workspaces, apply the
+    // configured `claude.settingSources` preference (`Auto` omits the flag, matching baseline).
     if request.trust_profile == TrustProfile::Untrusted {
         args.push("--setting-sources".to_string());
         args.push("user".to_string());
+    } else {
+        match settings.claude.setting_sources {
+            ClaudeSettingSources::Auto => {}
+            ClaudeSettingSources::User => {
+                args.push("--setting-sources".to_string());
+                args.push("user".to_string());
+            }
+            ClaudeSettingSources::UserProject => {
+                args.push("--setting-sources".to_string());
+                args.push("user,project".to_string());
+            }
+            ClaudeSettingSources::All => {
+                args.push("--setting-sources".to_string());
+                args.push("user,project,local".to_string());
+            }
+        }
     }
     // Claude streams thinking text only when summaries are on; the room shows it collapsed.
     let settings_file = snapshot.and_then(|snap| snap.settings_path.as_ref());
     if settings_file.is_none() {
         args.push("--settings".to_string());
-        args.push(CLAUDE_THINKING_SETTINGS.to_string());
+        args.push(build_claude_inline_settings(
+            settings.claude.show_thinking,
+            settings.claude.disable_hooks,
+        ));
+    }
+    if settings.claude.skip_own_mcp {
+        args.push("--strict-mcp-config".to_string());
     }
     if let Some(snap) = snapshot {
         if let Some(settings_path) = settings_file {
@@ -1463,6 +1706,17 @@ fn build_claude_launch_args_for_profile(
         }
     }
 
+    let extra_args = &settings.common_for(HarnessKind::ClaudeCode).extra_args;
+    if !extra_args.is_empty()
+        && acr_core::setting_specs::validate_cli_extra_args_for(
+            Some(HarnessKind::ClaudeCode),
+            extra_args,
+        )
+        .is_ok()
+    {
+        args.extend(extra_args.iter().cloned());
+    }
+
     args
 }
 
@@ -1485,32 +1739,50 @@ impl AgentDriver for ClaudeCodeDriver {
     }
 
     async fn read_provider_usage(&self) -> acr_core::history::ProviderUsage {
+        self.read_provider_usage_with_quota().await.0
+    }
+
+    async fn read_provider_usage_with_quota(
+        &self,
+    ) -> (
+        acr_core::history::ProviderUsage,
+        Vec<acr_core::harness_health::HarnessQuotaWindow>,
+    ) {
         use acr_core::history::ProviderUsage;
         let Ok(binary) = self.resolve_executable() else {
-            return ProviderUsage::empty(
-                HarnessKind::ClaudeCode,
-                Some("DRIVER_UNAVAILABLE".into()),
+            return (
+                ProviderUsage::empty(HarnessKind::ClaudeCode, Some("DRIVER_UNAVAILABLE".into())),
+                Vec::new(),
             );
         };
         match self.probe_at(&binary, false, true).await {
-            Ok((_, _, details)) => details.provider_usage.unwrap_or_else(|| {
+            Ok((_, _, details)) => {
+                let usage = details.provider_usage.unwrap_or_else(|| {
+                    ProviderUsage::empty(
+                        HarnessKind::ClaudeCode,
+                        Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                    )
+                });
+                (usage, details.quota)
+            }
+            Err(DriverError::AuthRequired) => (
+                ProviderUsage::empty(HarnessKind::ClaudeCode, Some("HARNESS_SIGNED_OUT".into())),
+                Vec::new(),
+            ),
+            Err(_) => (
                 ProviderUsage::empty(
                     HarnessKind::ClaudeCode,
                     Some("PROVIDER_USAGE_UNAVAILABLE".into()),
-                )
-            }),
-            Err(DriverError::AuthRequired) => {
-                ProviderUsage::empty(HarnessKind::ClaudeCode, Some("HARNESS_SIGNED_OUT".into()))
-            }
-            Err(_) => ProviderUsage::empty(
-                HarnessKind::ClaudeCode,
-                Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                ),
+                Vec::new(),
             ),
         }
     }
 
     async fn fork_checkpoint(&self, session: &str) -> Option<String> {
-        let config_dir = resolve_claude_config_dir()?;
+        let snap = self.runtime_settings.snapshot();
+        let config_dir =
+            resolve_claude_config_dir_with_override(snap.config_dir_for(HarnessKind::ClaudeCode))?;
         let session = session.to_owned();
         tokio::task::spawn_blocking(move || transcript::fork_checkpoint(&config_dir, &session))
             .await
@@ -1523,7 +1795,9 @@ impl AgentDriver for ClaudeCodeDriver {
         session: &str,
         turn: &str,
     ) -> Option<crate::protocol::ClaudeRewindParent> {
-        let config_dir = resolve_claude_config_dir()?;
+        let snap = self.runtime_settings.snapshot();
+        let config_dir =
+            resolve_claude_config_dir_with_override(snap.config_dir_for(HarnessKind::ClaudeCode))?;
         let session = session.to_owned();
         let turn = turn.to_owned();
         tokio::task::spawn_blocking(move || transcript::rewind_parent(&config_dir, &session, &turn))
@@ -1539,7 +1813,9 @@ impl AgentDriver for ClaudeCodeDriver {
         if !acr_core::transcript::is_native_session_uuid(session_id) {
             return None;
         }
-        let config_dir = resolve_claude_config_dir()?;
+        let snap = self.runtime_settings.snapshot();
+        let config_dir =
+            resolve_claude_config_dir_with_override(snap.config_dir_for(HarnessKind::ClaudeCode))?;
         let session = session_id.to_owned();
         let turn = turn_id.to_owned();
         tokio::task::spawn_blocking(move || transcript::read(&config_dir, &session, &turn))
@@ -1555,17 +1831,20 @@ impl AgentDriver for ClaudeCodeDriver {
             .resolve_executable()
             .ok()
             .map(|path| path.path.to_string_lossy().into_owned());
-        let mut args = build_claude_launch_args(request);
+        let snap = self.runtime_settings.snapshot();
+        let mut args = build_claude_launch_args_with_settings(request, None, &snap);
         if request.world_skill_dir.is_some()
             && !args.iter().any(|arg| arg == "--append-system-prompt-file")
         {
             args.extend(["--append-system-prompt-file".into(), "[generated]".into()]);
         }
-        let (environment, claude_env) = claude_session_env(request);
-        let environment = crate::process::sanitized_env_names_with_harness_extras(
+        let (environment, claude_env) =
+            claude_session_env_with_settings(request, &self.runtime_settings);
+        let environment = crate::process::sanitized_env_names_with_harness_extras_and_policy(
             request.port_base,
             &environment,
             &claude_env,
+            &snap.process,
         );
         claude_launch_details(request, executable.as_deref(), &args, Some(environment))
     }
@@ -1625,7 +1904,8 @@ impl AgentDriver for ClaudeCodeDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let mut args = build_claude_launch_args(&plan.request);
+        let snap = self.runtime_settings.snapshot();
+        let mut args = build_claude_launch_args_with_settings(&plan.request, None, &snap);
         // The supported 2.1.340 baseline already has this print/stream-json flag.
         let prompt_suggestions = plan.prompt_suggestions
             && SemVer::parse_from_banner(&plan.verified_cli_version)
@@ -1633,8 +1913,9 @@ impl AgentDriver for ClaudeCodeDriver {
         if prompt_suggestions {
             args.extend(["--prompt-suggestions".into(), "true".into()]);
         }
-        let (environment, claude_env) = claude_session_env(&plan.request);
-        let proc = spawn_supervised_stdio_with_harness_env(
+        let (environment, claude_env) =
+            claude_session_env_with_settings(&plan.request, &self.runtime_settings);
+        let proc = spawn_supervised_stdio_with_policy(
             plan.request.connection_id.clone(),
             &PathBuf::from(&plan.executable_path),
             &args,
@@ -1642,6 +1923,7 @@ impl AgentDriver for ClaudeCodeDriver {
             plan.request.port_base,
             &environment,
             &claude_env,
+            &snap.process,
         )?;
 
         let mut launch_details = claude_launch_details(
@@ -1679,35 +1961,563 @@ impl AgentDriver for ClaudeCodeDriver {
         })
     }
 
-    async fn run_btw(
+    async fn open_btw_session(
         &self,
-        req: crate::btw::BtwDriverRequest,
-        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
-        cancel: watch::Receiver<bool>,
-    ) -> DriverResult<()> {
+        req: crate::btw::BtwSessionOpenRequest,
+    ) -> DriverResult<Arc<dyn crate::btw::BtwSession>> {
         let resolved = self.resolve_executable()?;
         let has_source = req
             .source_session_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        if has_source {
-            match run_claude_btw_once(&resolved.canonical_path, &req, true, &events, cancel.clone())
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err((err, false)) if !*cancel.borrow() => {
-                    tracing::warn!(
-                        error = %err,
-                        seat_id = %req.seat_id,
-                        "Claude /btw fork attempt failed before output; falling back to fresh ephemeral run"
-                    );
+        Ok(Arc::new(ClaudeBtwSession {
+            exe: resolved.canonical_path,
+            req,
+            runtime_settings: self.runtime_settings.clone(),
+            forked_from_session: std::sync::atomic::AtomicBool::new(has_source),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            state: tokio::sync::Mutex::new(ClaudeBtwState::default()),
+        }))
+    }
+}
+
+struct ClaudeBtwProcessHandle {
+    child: SupervisedChild,
+    tree_guard: ProcessTreeGuard,
+    stderr_ring: StderrRing,
+    stderr_task: JoinHandle<bool>,
+}
+
+impl Drop for ClaudeBtwProcessHandle {
+    fn drop(&mut self) {
+        self.stderr_task.abort();
+    }
+}
+
+struct ClaudeBtwLiveProc {
+    stdin: crate::process::ChildStdinPipe,
+    stdout_rx: mpsc::Receiver<String>,
+    reader_task: tokio::task::AbortHandle,
+    proc: Option<ClaudeBtwProcessHandle>,
+    normalizer: ClaudeNormalizerState,
+    forked_source: bool,
+}
+
+impl Drop for ClaudeBtwLiveProc {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+impl ClaudeBtwLiveProc {
+    fn bind_io(
+        stdin: crate::process::ChildStdinPipe,
+        stdout: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        proc: Option<ClaudeBtwProcessHandle>,
+        forked_source: bool,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<String>(256);
+        let reader_task = crate::transport::spawn_ndjson_reader(
+            stdout,
+            move |line| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(line).await;
+                    Ok(())
                 }
-                Err((err, _)) => return Err(err),
+            },
+            |_| async {},
+        )
+        .abort_handle();
+        Self {
+            stdin,
+            stdout_rx: rx,
+            reader_task,
+            proc,
+            normalizer: ClaudeNormalizerState::default(),
+            forked_source,
+        }
+    }
+
+    fn stderr_snapshot(&self) -> String {
+        self.proc
+            .as_ref()
+            .map(|p| p.stderr_ring.snapshot_redacted())
+            .unwrap_or_default()
+    }
+
+    async fn terminate(mut self) {
+        self.reader_task.abort();
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut self.stdin).await;
+        if let Some(mut proc) = self.proc.take() {
+            let _ = proc
+                .tree_guard
+                .terminate_and_verify(&mut proc.child, None)
+                .await;
+            proc.stderr_task.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClaudeBtwState {
+    live: Option<ClaudeBtwLiveProc>,
+    dirty: bool,
+    closed: bool,
+}
+
+struct ClaudeBtwSession {
+    exe: PathBuf,
+    req: crate::btw::BtwSessionOpenRequest,
+    runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
+    forked_from_session: std::sync::atomic::AtomicBool,
+    closed: std::sync::atomic::AtomicBool,
+    state: tokio::sync::Mutex<ClaudeBtwState>,
+}
+
+impl ClaudeBtwSession {
+    #[cfg(test)]
+    fn from_duplex(
+        req: crate::btw::BtwSessionOpenRequest,
+        stdin: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+        stdout: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        forked_source: bool,
+    ) -> Self {
+        let live = ClaudeBtwLiveProc::bind_io(
+            crate::process::ChildStdinPipe::from_async_write(stdin),
+            stdout,
+            None,
+            forked_source,
+        );
+        Self {
+            exe: PathBuf::new(),
+            req,
+            runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle::default(),
+            forked_from_session: std::sync::atomic::AtomicBool::new(forked_source),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            state: tokio::sync::Mutex::new(ClaudeBtwState {
+                live: Some(live),
+                dirty: false,
+                closed: false,
+            }),
+        }
+    }
+
+    fn spawn_proc(&self, fork_source: bool) -> DriverResult<ClaudeBtwLiveProc> {
+        let compat = self.req.as_compat_request(String::new());
+        let cwd = PathBuf::from(&self.req.canonical_cwd);
+        let args = build_claude_btw_args(&compat, fork_source);
+        let snap = self.runtime_settings.snapshot();
+        let cli_env = self.runtime_settings.load_cli_env(HarnessKind::ClaudeCode);
+        let claude_env = collect_claude_provider_env_for_with_settings(&cli_env, &snap);
+        let proc = spawn_supervised_stdio_with_policy(
+            format!("btw-claude-{}", self.req.btw_id),
+            &self.exe,
+            &args,
+            &cwd,
+            self.req.port_base,
+            &cli_env,
+            &claude_env,
+            &snap.process,
+        )?;
+        Ok(ClaudeBtwLiveProc::bind_io(
+            proc.stdin,
+            proc.stdout,
+            Some(ClaudeBtwProcessHandle {
+                child: proc.child,
+                tree_guard: proc.tree_guard,
+                stderr_ring: proc.stderr_ring,
+                stderr_task: proc.stderr_task,
+            }),
+            fork_source,
+        ))
+    }
+
+    async fn run_turn_on_proc(
+        live: &mut ClaudeBtwLiveProc,
+        req: &crate::btw::BtwSessionOpenRequest,
+        turn: &crate::btw::BtwTurnRequest,
+        events: &mpsc::Sender<crate::btw::BtwDriverEvent>,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<bool, (DriverError, bool, bool)> {
+        use crate::btw::{format_btw_turn_prompt, BtwDriverEvent};
+        use tokio::io::AsyncWriteExt;
+
+        if *cancel.borrow() {
+            return Ok(true);
+        }
+
+        let mut text = format_btw_turn_prompt(turn.turn_number, &turn.prompt);
+        crate::trait_def::append_file_mentions(&mut text, &turn.mentions);
+        let payload = claude_attachment_content(text, &turn.attachments, true)
+            .map_err(|err| (err, false, false))?;
+        let user_frame = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": payload.content,
+            }
+        });
+        live.normalizer.active_human_turn_uuid = Some(turn.turn_key.clone());
+        let fence = req.display_fence(live.normalizer.observed_session_id.clone());
+
+        if let Err(err) = live
+            .stdin
+            .write_all(format!("{user_frame}\n").as_bytes())
+            .await
+        {
+            return Err((
+                DriverError::Protocol(format!("failed to write Claude /btw prompt: {err}")),
+                false,
+                true,
+            ));
+        }
+        if let Err(err) = live.stdin.flush().await {
+            return Err((
+                DriverError::Protocol(format!("failed to flush Claude /btw prompt: {err}")),
+                false,
+                true,
+            ));
+        }
+
+        let mut emitted_output = false;
+        let mut started_emitted = false;
+        if live.normalizer.observed_session_id.is_some() {
+            started_emitted = true;
+            let _ = events
+                .send(BtwDriverEvent::Started {
+                    forked_from_session: live.forked_source,
+                })
+                .await;
+        }
+
+        loop {
+            if *cancel.borrow() {
+                break;
+            }
+            let next_line = tokio::select! {
+                _ = cancel.changed() => break,
+                line = live.stdout_rx.recv() => line,
+            };
+            let Some(line) = next_line else {
+                if *cancel.borrow() {
+                    return Ok(false);
+                }
+                let stderr = live.stderr_snapshot();
+                let detail = if stderr.trim().is_empty() {
+                    "Claude /btw process exited before terminal result frame".to_string()
+                } else {
+                    stderr.trim().to_string()
+                };
+                return Err((DriverError::Protocol(detail), emitted_output, true));
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            match frame.get("type").and_then(Value::as_str).unwrap_or("") {
+                "system" if frame.get("subtype").and_then(Value::as_str) == Some("init") => {
+                    if let Some(id) = frame["session_id"].as_str().filter(|id| !id.is_empty()) {
+                        live.normalizer.observed_session_id = Some(id.to_owned());
+                    }
+                    if !started_emitted {
+                        started_emitted = true;
+                        let _ = events
+                            .send(BtwDriverEvent::Started {
+                                forked_from_session: live.forked_source,
+                            })
+                            .await;
+                    }
+                }
+                "stream_event" | "assistant" | "user" => {
+                    if !started_emitted && frame["type"] != "user" {
+                        started_emitted = true;
+                        let _ = events
+                            .send(BtwDriverEvent::Started {
+                                forked_from_session: live.forked_source,
+                            })
+                            .await;
+                    }
+                    if frame
+                        .get("parent_tool_use_id")
+                        .is_some_and(|id| !id.is_null())
+                    {
+                        continue;
+                    }
+                    if let Ok(wire_frame) = serde_json::from_value::<ClaudeInboundFrame>(frame) {
+                        if let Ok(normalized) =
+                            normalize_claude_frame(&fence, &mut live.normalizer, wire_frame)
+                        {
+                            for (_, item) in normalized {
+                                if let Some(chat) = BtwDriverEvent::from_display(item) {
+                                    emitted_output = true;
+                                    let _ = events.send(chat).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                "control_request" => {
+                    if let Some(req_id) = frame.get("request_id").and_then(Value::as_str) {
+                        let deny = json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": req_id,
+                                "response": {
+                                    "behavior": "deny",
+                                    "message": "Read-only /btw side question cannot execute privileged actions."
+                                }
+                            }
+                        });
+                        let _ = live.stdin.write_all(format!("{deny}\n").as_bytes()).await;
+                        let _ = live.stdin.flush().await;
+                    }
+                }
+                "result" => {
+                    if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        let msg = frame
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Claude /btw returned an error");
+                        return Err((DriverError::Protocol(msg.to_string()), emitted_output, false));
+                    }
+                    if !started_emitted {
+                        let _ = events
+                            .send(BtwDriverEvent::Started {
+                                forked_from_session: live.forked_source,
+                            })
+                            .await;
+                    }
+                    if let Ok(wire_frame) = serde_json::from_value::<ClaudeInboundFrame>(frame) {
+                        if let Ok(normalized) =
+                            normalize_claude_frame(&fence, &mut live.normalizer, wire_frame)
+                        {
+                            for (_, item) in normalized {
+                                if matches!(item.thread_scope, ThreadScope::Lead)
+                                    && matches!(&item.event, DriverEvent::AssistantSnapshot { .. })
+                                {
+                                    let _ = events
+                                        .send(BtwDriverEvent::Chat(Box::new(item.event)))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    let _ = events.send(BtwDriverEvent::Completed).await;
+                    return Ok(true);
+                }
+                _ => {}
             }
         }
-        run_claude_btw_once(&resolved.canonical_path, &req, false, &events, cancel)
+
+        // Turn was cancelled (or timed out): interrupt ONLY the active turn and drain until its
+        // terminal `result` frame so a subsequent question cannot read stale output.
+        let interrupt = json!({
+            "type": "control_request",
+            "request_id": format!("btw-int-{}", Uuid::new_v4().simple()),
+            "request": { "subtype": "interrupt" }
+        });
+        if live
+            .stdin
+            .write_all(format!("{interrupt}\n").as_bytes())
             .await
-            .map_err(|(err, _)| err)
+            .is_err()
+            || live.stdin.flush().await.is_err()
+        {
+            return Ok(false);
+        }
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(line) = live.stdout_rx.recv().await {
+                if let Ok(frame) = serde_json::from_str::<Value>(line.trim()) {
+                    if frame.get("type").and_then(Value::as_str) == Some("result") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        Ok(matches!(settled, Ok(true)))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::btw::BtwSession for ClaudeBtwSession {
+    fn forked_from_session(&self) -> bool {
+        self.forked_from_session.load(Ordering::Acquire)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    async fn ask(
+        &self,
+        turn: crate::btw::BtwTurnRequest,
+        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        let mut guard = self.state.lock().await;
+        if guard.closed || guard.dirty {
+            if let Some(dead) = guard.live.take() {
+                dead.terminate().await;
+            }
+            guard.closed = true;
+            guard.dirty = false;
+            self.closed.store(true, Ordering::Release);
+            return Err(DriverError::Closed);
+        }
+
+        // First turn spawns the persistent process (stored in `guard.live` with `dirty = true`
+        // BEFORE awaiting I/O so dropping `ask` mid-turn never leaks an untracked process or
+        // unread stdout tail).
+        if guard.live.is_none() {
+            let has_source = self
+                .req
+                .source_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_source {
+                let forked_proc = self.spawn_proc(true)?;
+                guard.live = Some(forked_proc);
+                guard.dirty = true;
+                let res = Self::run_turn_on_proc(
+                    guard.live.as_mut().expect("just inserted"),
+                    &self.req,
+                    &turn,
+                    &events,
+                    &mut cancel,
+                )
+                .await;
+                match res {
+                    Ok(true) => {
+                        guard.dirty = false;
+                        self.forked_from_session.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                    Ok(false) => {
+                        if let Some(dead) = guard.live.take() {
+                            dead.terminate().await;
+                        }
+                        guard.dirty = false;
+                        guard.closed = true;
+                        self.closed.store(true, Ordering::Release);
+                        return Err(DriverError::Closed);
+                    }
+                    Err((err, false, _)) if !*cancel.borrow() => {
+                        tracing::warn!(
+                            error = %err,
+                            seat_id = %self.req.seat_id,
+                            "Claude /btw fork attempt failed before output; falling back to fresh ephemeral run"
+                        );
+                        if let Some(dead) = guard.live.take() {
+                            dead.terminate().await;
+                        }
+                        guard.dirty = false;
+                        self.forked_from_session.store(false, Ordering::Release);
+                    }
+                    Err((err, _, broken)) => {
+                        guard.dirty = false;
+                        if broken {
+                            if let Some(dead) = guard.live.take() {
+                                dead.terminate().await;
+                            }
+                            guard.closed = true;
+                            self.closed.store(true, Ordering::Release);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            let fresh_proc = self.spawn_proc(false)?;
+            self.forked_from_session.store(false, Ordering::Release);
+            guard.live = Some(fresh_proc);
+            guard.dirty = true;
+            let res = Self::run_turn_on_proc(
+                guard.live.as_mut().expect("just inserted"),
+                &self.req,
+                &turn,
+                &events,
+                &mut cancel,
+            )
+            .await;
+            return match res {
+                Ok(true) => {
+                    guard.dirty = false;
+                    Ok(())
+                }
+                Ok(false) => {
+                    if let Some(dead) = guard.live.take() {
+                        dead.terminate().await;
+                    }
+                    guard.dirty = false;
+                    guard.closed = true;
+                    self.closed.store(true, Ordering::Release);
+                    Err(DriverError::Closed)
+                }
+                Err((err, _, broken)) => {
+                    guard.dirty = false;
+                    if broken {
+                        if let Some(dead) = guard.live.take() {
+                            dead.terminate().await;
+                        }
+                        guard.closed = true;
+                        self.closed.store(true, Ordering::Release);
+                    }
+                    Err(err)
+                }
+            };
+        }
+
+        guard.dirty = true;
+        let res = Self::run_turn_on_proc(
+            guard.live.as_mut().expect("live process checked above"),
+            &self.req,
+            &turn,
+            &events,
+            &mut cancel,
+        )
+        .await;
+        match res {
+            Ok(true) => {
+                guard.dirty = false;
+                Ok(())
+            }
+            Ok(false) => {
+                if let Some(dead) = guard.live.take() {
+                    dead.terminate().await;
+                }
+                guard.dirty = false;
+                guard.closed = true;
+                self.closed.store(true, Ordering::Release);
+                Err(DriverError::Closed)
+            }
+            Err((err, _, broken)) => {
+                guard.dirty = false;
+                if broken {
+                    if let Some(dead) = guard.live.take() {
+                        dead.terminate().await;
+                    }
+                    guard.closed = true;
+                    self.closed.store(true, Ordering::Release);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn close(&self) {
+        let mut guard = self.state.lock().await;
+        guard.closed = true;
+        guard.dirty = false;
+        self.closed.store(true, Ordering::Release);
+        if let Some(live) = guard.live.take() {
+            live.terminate().await;
+        }
     }
 }
 
@@ -1773,207 +2583,6 @@ pub(crate) fn build_claude_btw_args(
     args
 }
 
-async fn run_claude_btw_once(
-    exe: &Path,
-    req: &crate::btw::BtwDriverRequest,
-    fork_source: bool,
-    events: &mpsc::Sender<crate::btw::BtwDriverEvent>,
-    mut cancel: watch::Receiver<bool>,
-) -> Result<(), (DriverError, bool)> {
-    use crate::btw::{format_btw_prompt, BtwDriverEvent};
-    use crate::ndjson::{read_ndjson_line, NdjsonRead, MAX_NDJSON_LINE_BYTES};
-    use tokio::io::{AsyncWriteExt, BufReader};
-
-    let cwd = PathBuf::from(&req.canonical_cwd);
-    let args = build_claude_btw_args(req, fork_source);
-    let claude_env = collect_claude_provider_env();
-    let mut proc = spawn_supervised_stdio_with_harness_env(
-        format!("btw-claude-{}", req.btw_id),
-        exe,
-        &args,
-        &cwd,
-        req.port_base,
-        &BTreeMap::new(),
-        &claude_env,
-    )
-    .map_err(|err| (err, false))?;
-
-    let mut stdin = proc.stdin;
-    let mut stdout_reader = BufReader::new(proc.stdout);
-    let mut line_buf = Vec::new();
-    let user_frame = json!({
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": format_btw_prompt(&req.prompt),
-        }
-    });
-    let mut emitted_output = false;
-    let mut normalizer = ClaudeNormalizerState {
-        active_human_turn_uuid: Some(req.btw_id.clone()),
-        ..Default::default()
-    };
-    let fence = req.display_fence(None);
-    let mut started_emitted = false;
-    let mut run_result: Result<(), DriverError> = Ok(());
-
-    if let Err(err) = stdin
-        .write_all(format!("{user_frame}\n").as_bytes())
-        .await
-    {
-        run_result = Err(DriverError::Protocol(format!(
-            "failed to write Claude /btw prompt: {err}"
-        )));
-    } else if let Err(err) = stdin.flush().await {
-        run_result = Err(DriverError::Protocol(format!(
-            "failed to flush Claude /btw prompt: {err}"
-        )));
-    }
-
-    if run_result.is_ok() {
-        loop {
-            if *cancel.borrow() {
-                break;
-            }
-            let next_line = tokio::select! {
-                _ = cancel.changed() => break,
-                line = read_ndjson_line(&mut stdout_reader, &mut line_buf, MAX_NDJSON_LINE_BYTES) => line,
-            };
-            let line = match next_line {
-                Ok(NdjsonRead::Line(line)) => line,
-                Ok(NdjsonRead::Eof) => {
-                    if !*cancel.borrow() {
-                        let stderr = proc.stderr_ring.snapshot_redacted();
-                        let detail = if stderr.trim().is_empty() {
-                            "Claude /btw process exited before terminal result frame".to_string()
-                        } else {
-                            stderr.trim().to_string()
-                        };
-                        run_result = Err(DriverError::Protocol(detail));
-                    }
-                    break;
-                }
-                Err(err) => {
-                    run_result = Err(err);
-                    break;
-                }
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            match frame.get("type").and_then(Value::as_str).unwrap_or("") {
-                "system" if frame.get("subtype").and_then(Value::as_str) == Some("init") => {
-                    if let Some(id) = frame["session_id"].as_str().filter(|id| !id.is_empty()) {
-                        normalizer.observed_session_id = Some(id.to_owned());
-                    }
-                    if !started_emitted {
-                        started_emitted = true;
-                        let _ = events
-                            .send(BtwDriverEvent::Started {
-                                forked_from_session: fork_source,
-                            })
-                            .await;
-                    }
-                }
-                "stream_event" | "assistant" | "user" => {
-                    if !started_emitted && frame["type"] != "user" {
-                        started_emitted = true;
-                        let _ = events
-                            .send(BtwDriverEvent::Started {
-                                forked_from_session: fork_source,
-                            })
-                            .await;
-                    }
-                    if frame
-                        .get("parent_tool_use_id")
-                        .is_some_and(|id| !id.is_null())
-                    {
-                        continue;
-                    }
-                    if let Ok(wire_frame) =
-                        serde_json::from_value::<ClaudeInboundFrame>(frame)
-                    {
-                        if let Ok(normalized) =
-                            normalize_claude_frame(&fence, &mut normalizer, wire_frame)
-                        {
-                            for (_, item) in normalized {
-                                if let Some(chat) = BtwDriverEvent::from_display(item) {
-                                    emitted_output = true;
-                                    let _ = events.send(chat).await;
-                                }
-                            }
-                        }
-                    }
-                }
-                "control_request" => {
-                    // Fail-closed deny any unexpected permission/control request in /btw.
-                    if let Some(req_id) = frame.get("request_id").and_then(Value::as_str) {
-                        let deny = json!({
-                            "type": "control_response",
-                            "response": {
-                                "subtype": "success",
-                                "request_id": req_id,
-                                "response": {
-                                    "behavior": "deny",
-                                    "message": "Read-only /btw side question cannot execute privileged actions."
-                                }
-                            }
-                        });
-                        let _ = stdin.write_all(format!("{deny}\n").as_bytes()).await;
-                        let _ = stdin.flush().await;
-                    }
-                }
-                "result" => {
-                    if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        let msg = frame
-                            .get("result")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Claude /btw returned an error");
-                        run_result = Err(DriverError::Protocol(msg.to_string()));
-                        break;
-                    }
-                    if !started_emitted {
-                        let _ = events
-                            .send(BtwDriverEvent::Started {
-                                forked_from_session: fork_source,
-                            })
-                            .await;
-                    }
-                    if let Ok(wire_frame) =
-                        serde_json::from_value::<ClaudeInboundFrame>(frame)
-                    {
-                        if let Ok(normalized) =
-                            normalize_claude_frame(&fence, &mut normalizer, wire_frame)
-                        {
-                            for (_, item) in normalized {
-                                if matches!(item.thread_scope, ThreadScope::Lead)
-                                    && matches!(&item.event, DriverEvent::AssistantSnapshot { .. })
-                                {
-                                    let _ = events
-                                        .send(BtwDriverEvent::Chat(Box::new(item.event)))
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                    let _ = events.send(BtwDriverEvent::Completed).await;
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    drop(stdin);
-    let _ = proc.tree_guard.terminate_and_verify(&mut proc.child, None).await;
-    proc.stderr_task.abort();
-    run_result.map_err(|err| (err, emitted_output))
-}
-
 /// Only one human prompt can be in the write/ACK window under turn_dispatch_lock.
 /// Once its first output has been staged, preserve FIFO even for later frames
 /// without a turn ID (e.g. approval withdrawal or subagent completion).
@@ -2004,6 +2613,7 @@ impl ClaudePendingAck {
 
 struct ClaudeSession {
     launched_with_skip_permissions: bool,
+    request_timeout: Duration,
     seat_permission_mode: Arc<Mutex<String>>,
     fence: SessionFence,
     writer: NdjsonWriterHandle,
@@ -2030,6 +2640,23 @@ struct ClaudeSession {
 impl ClaudeSession {
     fn next_request_id(&self) -> String {
         format!("ctrl_{}", self.next_ctrl_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn send_control(
+        &self,
+        request_id: String,
+        body: ClaudeControlBodyOut,
+        allow_while_draining: bool,
+    ) -> DriverResult<Value> {
+        send_claude_control_with_timeout(
+            &self.writer,
+            &self.pending_controls,
+            request_id,
+            body,
+            self.request_timeout,
+            allow_while_draining,
+        )
+        .await
     }
 
     /// Emits a direct ACK or staged control event; on control backpressure/close failure,
@@ -2122,16 +2749,15 @@ impl DriverSession for ClaudeSession {
                 "Claude rewind has an invalid session or checkpoint".into(),
             ));
         }
-        let response = send_claude_control(
-            &self.writer,
-            &self.pending_controls,
-            self.next_request_id(),
-            ClaudeControlBodyOut::RewindFiles {
-                user_message_id: checkpoint.into(),
-            },
-            false,
-        )
-        .await?;
+        let response = self
+            .send_control(
+                self.next_request_id(),
+                ClaudeControlBodyOut::RewindFiles {
+                    user_message_id: checkpoint.into(),
+                },
+                false,
+            )
+            .await?;
         if response["canRewind"].as_bool() != Some(true) {
             return Err(DriverError::Unsupported(
                 "Claude did not find a restorable checkpoint".into(),
@@ -2304,9 +2930,7 @@ impl DriverSession for ClaudeSession {
                     }
                 }
                 if plan {
-                    send_claude_control(
-                        &self.writer,
-                        &self.pending_controls,
+                    self.send_control(
                         self.next_request_id(),
                         ClaudeControlBodyOut::SetPermissionMode {
                             mode: "plan".into(),
@@ -2368,7 +2992,7 @@ impl DriverSession for ClaudeSession {
                 }
 
                 let mut ag = self.pending_ack_gate.lock().await;
-                let staged = ag.take().expect("serialized start installed its ACK gate").buffer;
+                let mut staged = ag.take().expect("serialized start installed its ACK gate").buffer;
                 self.emit_control_or_fence(FencedDriverEvent {
                     fence: self.fence.clone(),
                     thread_scope: ThreadScope::Lead,
@@ -2381,6 +3005,26 @@ impl DriverSession for ClaudeSession {
                     },
                 })
                 .await?;
+                if let Some(term_idx) = staged
+                    .control
+                    .iter()
+                    .rposition(|ev| matches!(ev.event, DriverEvent::TurnTerminal { .. }))
+                {
+                    if self.control_tx.capacity() > 0 {
+                        if let Some(ev) = maybe_fetch_claude_context_metrics(
+                            &self.normalizer,
+                            &self.writer,
+                            &self.pending_controls,
+                            &self.next_ctrl_id,
+                            &staged.control[term_idx].fence,
+                            staged.control[term_idx].origin,
+                        )
+                        .await
+                        {
+                            staged.control.insert(term_idx, ev);
+                        }
+                    }
+                }
                 for ev in staged.deltas {
                     emit_fenced_event(&self.control_tx, &self.delta_tx, false, ev).await?;
                 }
@@ -2592,9 +3236,7 @@ impl DriverSession for ClaudeSession {
                     .await?;
                 }
                 "claude:stop" | "/stop" => {
-                    send_claude_control(
-                        &self.writer,
-                        &self.pending_controls,
+                    self.send_control(
                         self.next_request_id(),
                         ClaudeControlBodyOut::Interrupt,
                         false,
@@ -2681,14 +3323,13 @@ impl DriverSession for ClaudeSession {
                         ));
                     }
                     let mode = self.seat_permission_mode.lock().await.clone();
-                    if let Err(error) = send_claude_control(
-                        &self.writer,
-                        &self.pending_controls,
-                        self.next_request_id(),
-                        ClaudeControlBodyOut::SetPermissionMode { mode: mode.clone() },
-                        false,
-                    )
-                    .await
+                    if let Err(error) = self
+                        .send_control(
+                            self.next_request_id(),
+                            ClaudeControlBodyOut::SetPermissionMode { mode: mode.clone() },
+                            false,
+                        )
+                        .await
                     {
                         self.writer.close();
                         return Err(error);
@@ -2831,9 +3472,7 @@ impl DriverSession for ClaudeSession {
                     *self.seat_permission_mode.lock().await = mode.to_owned();
                     return Ok(());
                 }
-                send_claude_control(
-                    &self.writer,
-                    &self.pending_controls,
+                self.send_control(
                     self.next_request_id(),
                     ClaudeControlBodyOut::SetPermissionMode {
                         mode: mode.to_owned(),
@@ -2872,14 +3511,13 @@ impl DriverSession for ClaudeSession {
             }
             DriverRequest::Shutdown => {
                 self.writer.enter_draining();
-                let _ = send_claude_control(
-                    &self.writer,
-                    &self.pending_controls,
-                    self.next_request_id(),
-                    ClaudeControlBodyOut::Interrupt,
-                    true,
-                )
-                .await;
+                let _ = self
+                    .send_control(
+                        self.next_request_id(),
+                        ClaudeControlBodyOut::Interrupt,
+                        true,
+                    )
+                    .await;
             }
         }
         Ok(())
@@ -2967,6 +3605,25 @@ async fn send_claude_control(
     body: ClaudeControlBodyOut,
     allow_while_draining: bool,
 ) -> DriverResult<Value> {
+    send_claude_control_with_timeout(
+        writer,
+        pending,
+        request_id,
+        body,
+        CONTROL_TIMEOUT,
+        allow_while_draining,
+    )
+    .await
+}
+
+async fn send_claude_control_with_timeout(
+    writer: &NdjsonWriterHandle,
+    pending: &PendingRpcTable<String>,
+    request_id: String,
+    body: ClaudeControlBodyOut,
+    timeout: Duration,
+    allow_while_draining: bool,
+) -> DriverResult<Value> {
     call_rpc_with_timeout(
         writer,
         pending,
@@ -2976,11 +3633,81 @@ async fn send_claude_control(
             request_id,
             request: body,
         },
-        CONTROL_TIMEOUT,
+        timeout,
         allow_while_draining,
         "claude.control_request",
     )
     .await
+}
+
+/// Queries `get_context_usage` once if supported and constructs a deduplicated
+/// `ContextMetricsUpdated` event anchored to `term_fence` / `term_origin`.
+async fn maybe_fetch_claude_context_metrics(
+    normalizer: &Mutex<ClaudeNormalizerState>,
+    writer: &NdjsonWriterHandle,
+    pending: &PendingRpcTable<String>,
+    next_id: &AtomicU64,
+    term_fence: &SessionFence,
+    term_origin: EventOrigin,
+) -> Option<FencedDriverEvent> {
+    if !normalizer.lock().await.supports_context_usage {
+        return None;
+    }
+    match fetch_claude_context_usage(writer, pending, next_id).await {
+        Ok(Some((used, limit))) => {
+            let mut norm = normalizer.lock().await;
+            norm.context_window_limit = Some(limit);
+            if norm.last_context_metrics == Some((used, limit)) {
+                return None;
+            }
+            let session_id = norm
+                .observed_session_id
+                .clone()
+                .or_else(|| term_fence.harness_session_id.clone())?;
+            let metrics =
+                build_claude_context_metrics(term_fence, &session_id, used, limit, Utc::now())?;
+            norm.last_context_metrics = Some((used, limit));
+            Some(FencedDriverEvent {
+                fence: term_fence.clone(),
+                thread_scope: ThreadScope::Lead,
+                origin: term_origin,
+                emitted_at: Utc::now(),
+                event: DriverEvent::ContextMetricsUpdated { metrics },
+            })
+        }
+        Ok(None) => None,
+        Err(unsupported) => {
+            if unsupported {
+                normalizer.lock().await.supports_context_usage = false;
+            }
+            None
+        }
+    }
+}
+
+/// Best-effort query of Claude Code's `get_context_usage` control request (`detail: "summary"`).
+/// Returns `Err(true)` when the CLI explicitly rejects the request (unsupported version) so we
+/// stop asking on subsequent turns, and `Err(false)` on transient timeout/transport errors.
+async fn fetch_claude_context_usage(
+    writer: &NdjsonWriterHandle,
+    pending: &PendingRpcTable<String>,
+    next_id: &AtomicU64,
+) -> Result<Option<(i64, i64)>, bool> {
+    let id = format!("ctrl_{}", next_id.fetch_add(1, Ordering::Relaxed));
+    match send_claude_control_with_timeout(
+        writer,
+        pending,
+        id,
+        ClaudeControlBodyOut::GetContextUsage { detail: "summary" },
+        CONTEXT_USAGE_TIMEOUT,
+        false,
+    )
+    .await
+    {
+        Ok(resp) => Ok(parse_claude_context_usage(&resp)),
+        Err(DriverError::Protocol(_)) => Err(true),
+        Err(_) => Err(false),
+    }
 }
 
 /// Adds the app's own server to the running process. A refusal only costs the room tools.
@@ -3244,7 +3971,7 @@ mod project_settings_tests {
         request.mcp_config_path = Some("owner-only-mcp.json".into());
         let trusted = build_claude_launch_args(&request);
         assert_eq!(
-            build_claude_launch_args_for_profile(&request, None, true),
+            build_claude_launch_args_with_snapshot(&request, None),
             trusted
         );
         for forbidden in ["--safe-mode", "--strict-mcp-config", "--setting-sources"] {
@@ -3267,7 +3994,7 @@ mod project_settings_tests {
         request.trust_profile = TrustProfile::Untrusted;
         let untrusted = build_claude_launch_args(&request);
         assert_eq!(
-            build_claude_launch_args_for_profile(&request, None, true),
+            build_claude_launch_args_with_snapshot(&request, None),
             untrusted,
         );
         for forbidden in ["--safe-mode", "--strict-mcp-config"] {
@@ -3527,7 +4254,8 @@ fn claude_attachment_content(
             kind.filter(|_| file.handed_over == HandedOver::Native && encoded <= budget as u64)
         {
             let bytes = acr_core::artifact_fs::read_no_follow_bounded(&file.path, FILE_LIMIT)
-                .map_err(|_| {
+                .map_err(|error| {
+                    tracing::warn!(%error, "staged attachment could not be read");
                     DriverError::VerificationFailed("staged attachment could not be read".into())
                 })?;
             if bytes.len() as u64 != file.file.size_bytes {
@@ -5272,6 +6000,767 @@ mod attachment_frame_tests {
 
         drop(session);
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn claude_context_usage_emits_on_startup_mid_turn_and_before_turn_terminal() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let ctx_calls = Arc::new(AtomicUsize::new(0));
+        let ctx_calls_srv = Arc::clone(&ctx_calls);
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            while let Ok(Some(line)) = reader.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                match msg.get("type").and_then(Value::as_str) {
+                    Some("control_request") => {
+                        let req_id = msg["request_id"].as_str().unwrap();
+                        let subtype = msg["request"]["subtype"].as_str().unwrap();
+                        let response = match subtype {
+                            "initialize" => json!({
+                                "claude_code_version": "2.1.346",
+                                "current_permission_mode": "manual",
+                                "commands": [],
+                                "capabilities": ["get_usage_detached_v1"]
+                            }),
+                            "mcp_status" => json!({ "mcpServers": [{ "name": "acr_world" }] }),
+                            "get_context_usage" => {
+                                assert_eq!(msg["request"]["detail"], "summary");
+                                let call = ctx_calls_srv.fetch_add(1, Ordering::SeqCst);
+                                if call == 0 {
+                                    json!({ "totalTokens": 2965, "maxTokens": 1_000_000 })
+                                } else {
+                                    json!({ "totalTokens": 4200, "maxTokens": 400_000 })
+                                }
+                            }
+                            other => panic!("unexpected control_request: {other}"),
+                        };
+                        let resp = json!({
+                            "type": "control_response",
+                            "response": { "subtype": "success", "request_id": req_id, "response": response }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    Some("user") => {
+                        let uuid = msg["uuid"].as_str().unwrap();
+                        for frame in [
+                            json!({
+                                "type": "command_lifecycle",
+                                "command_uuid": uuid,
+                                "state": "started",
+                                "session_id": "sess-ctx-live"
+                            }),
+                            json!({
+                                "type": "system",
+                                "subtype": "init",
+                                "session_id": "sess-ctx-live",
+                                "cwd": "/tmp/ws-ctx",
+                                "model": "claude-opus-5-5",
+                                "claude_code_version": "2.1.346",
+                                "permissionMode": "manual",
+                                "mcp_servers": [{ "name": "acr_world" }]
+                            }),
+                            json!({
+                                "type": "stream_event",
+                                "session_id": "sess-ctx-live",
+                                "event": {
+                                    "type": "message_start",
+                                    "message": {
+                                        "id": "msg-1",
+                                        "usage": {
+                                            "input_tokens": 10,
+                                            "cache_creation_input_tokens": 3000,
+                                            "cache_read_input_tokens": 600
+                                        }
+                                    }
+                                }
+                            }),
+                            // Same step usage on assistant frame must be deduped.
+                            json!({
+                                "type": "assistant",
+                                "session_id": "sess-ctx-live",
+                                "message": {
+                                    "id": "msg-1",
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": "OK" }],
+                                    "usage": {
+                                        "input_tokens": 10,
+                                        "cache_creation_input_tokens": 3000,
+                                        "cache_read_input_tokens": 600
+                                    }
+                                }
+                            }),
+                            json!({
+                                "type": "result",
+                                "subtype": "success",
+                                "is_error": false,
+                                "session_id": "sess-ctx-live",
+                                "result": "OK",
+                                "usage": {
+                                    "input_tokens": 10,
+                                    "output_tokens": 4,
+                                    "cache_creation_input_tokens": 3000,
+                                    "cache_read_input_tokens": 600
+                                },
+                                "modelUsage": {
+                                    "claude-opus-5-5": { "contextWindow": 1_000_000 }
+                                }
+                            }),
+                        ] {
+                            writer
+                                .write_all(format!("{frame}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut req = DriverLaunchRequest {
+            connection_id: "conn-ctx-1".into(),
+            seat_id: "seat-claude-ctx".into(),
+            harness: HarnessKind::ClaudeCode,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/ws-ctx".into(),
+            model_slug: "claude-opus-5-5".into(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::Living,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: TrustProfile::UserTrusted,
+            resume_binding: Some(crate::protocol::ResumeBinding {
+                harness_session_id: "sess-ctx-live".into(),
+                canonical_cwd: "/tmp/ws-ctx".into(),
+                trust_profile: TrustProfile::UserTrusted,
+                fork_session: false,
+                claude_fork: None,
+            }),
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 0,
+            env_allowlist: BTreeMap::new(),
+        };
+        req.canonical_cwd = "/tmp/ws-ctx".into();
+
+        let driver = ClaudeCodeDriver::new();
+        let (session, mut channels) = driver
+            .spawn_with_launch_profile(
+                req,
+                "2.1.346".into(),
+                1,
+                client_out,
+                client_in,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "req-ctx-1".into(),
+                    prompt_text: "Reply OK".into(),
+                    target_thread: ThreadScope::Lead,
+                    attributed_context: None,
+                    child_handle: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let mut saw_terminal = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.control.recv().await {
+                match ev.event {
+                    DriverEvent::ContextMetricsUpdated { metrics } => {
+                        assert!(!saw_terminal, "ContextMetricsUpdated must arrive before TurnTerminal");
+                        assert_eq!(metrics.harness_session_id, "sess-ctx-live");
+                        seen.push((metrics.context_tokens_used, metrics.context_window_limit));
+                    }
+                    DriverEvent::TurnTerminal {
+                        outcome: TurnOutcome::Completed,
+                        ..
+                    } => {
+                        saw_terminal = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("turn should complete with context metrics");
+
+        assert!(saw_terminal);
+        assert_eq!(
+            seen,
+            vec![(2965, 1_000_000), (3610, 1_000_000), (4200, 400_000)]
+        );
+        assert_eq!(ctx_calls.load(Ordering::SeqCst), 2);
+        drop(session);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn claude_context_usage_falls_back_to_result_iterations_when_control_unsupported() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let ctx_calls = Arc::new(AtomicUsize::new(0));
+        let ctx_calls_srv = Arc::clone(&ctx_calls);
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            while let Ok(Some(line)) = reader.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                match msg.get("type").and_then(Value::as_str) {
+                    Some("control_request") => {
+                        let req_id = msg["request_id"].as_str().unwrap();
+                        let subtype = msg["request"]["subtype"].as_str().unwrap();
+                        let resp = match subtype {
+                            "initialize" => json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": req_id,
+                                    "response": {
+                                        "claude_code_version": "2.1.330",
+                                        "current_permission_mode": "manual",
+                                        "commands": []
+                                    }
+                                }
+                            }),
+                            "mcp_status" => json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": req_id,
+                                    "response": { "mcpServers": [{ "name": "acr_world" }] }
+                                }
+                            }),
+                            "get_context_usage" => {
+                                ctx_calls_srv.fetch_add(1, Ordering::SeqCst);
+                                json!({
+                                    "type": "control_response",
+                                    "response": {
+                                        "subtype": "error",
+                                        "request_id": req_id,
+                                        "error": "unknown control subtype"
+                                    }
+                                })
+                            }
+                            other => panic!("unexpected control_request: {other}"),
+                        };
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    Some("user") => {
+                        let uuid = msg["uuid"].as_str().unwrap();
+                        for frame in [
+                            json!({
+                                "type": "command_lifecycle",
+                                "command_uuid": uuid,
+                                "state": "started",
+                                "session_id": "sess-ctx-fb"
+                            }),
+                            json!({
+                                "type": "system",
+                                "subtype": "init",
+                                "session_id": "sess-ctx-fb",
+                                "cwd": "/tmp/ws-ctx-fb",
+                                "model": "claude-sonnet-5-5",
+                                "claude_code_version": "2.1.330",
+                                "permissionMode": "manual",
+                                "mcp_servers": [{ "name": "acr_world" }]
+                            }),
+                            // Multi-step turn: top-level usage sums 2 calls (10000), last iteration is 6500.
+                            json!({
+                                "type": "result",
+                                "subtype": "success",
+                                "is_error": false,
+                                "session_id": "sess-ctx-fb",
+                                "result": "Done",
+                                "usage": {
+                                    "input_tokens": 200,
+                                    "output_tokens": 50,
+                                    "cache_creation_input_tokens": 4000,
+                                    "cache_read_input_tokens": 5800,
+                                    "iterations": [
+                                        { "input_tokens": 100, "cache_creation_input_tokens": 2000, "cache_read_input_tokens": 1400 },
+                                        { "input_tokens": 100, "cache_creation_input_tokens": 2000, "cache_read_input_tokens": 4400 }
+                                    ]
+                                },
+                                "modelUsage": {
+                                    "claude-sonnet-5-5": { "contextWindow": 200_000 }
+                                }
+                            }),
+                        ] {
+                            writer
+                                .write_all(format!("{frame}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-ctx-fb".into(),
+            seat_id: "seat-claude-ctx-fb".into(),
+            harness: HarnessKind::ClaudeCode,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/ws-ctx-fb".into(),
+            model_slug: "claude-sonnet-5-5".into(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::Living,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 0,
+            env_allowlist: BTreeMap::new(),
+        };
+
+        let driver = ClaudeCodeDriver::new();
+        let (session, mut channels) = driver
+            .spawn_with_launch_profile(
+                req,
+                "2.1.330".into(),
+                1,
+                client_out,
+                client_in,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "req-ctx-fb".into(),
+                    prompt_text: "Check".into(),
+                    target_thread: ThreadScope::Lead,
+                    attributed_context: None,
+                    child_handle: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = channels.control.recv().await {
+                match ev.event {
+                    DriverEvent::ContextMetricsUpdated { metrics } => {
+                        seen.push((metrics.context_tokens_used, metrics.context_window_limit));
+                    }
+                    DriverEvent::TurnTerminal { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("fallback turn should finish");
+
+        assert_eq!(seen, vec![(6500, 200_000)]);
+        assert_eq!(
+            ctx_calls.load(Ordering::SeqCst),
+            1,
+            "unsupported get_context_usage must stop polling after first protocol rejection"
+        );
+        drop(session);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in Claude CLI"]
+    async fn claude_live_context_usage_emits_running_and_idle() {
+        let dir = TempDir::create();
+        let driver = ClaudeCodeDriver::new();
+        let req = DriverLaunchRequest {
+            seat_id: "seat-live-ctx".into(),
+            connection_id: "conn-live-ctx".into(),
+            harness: HarnessKind::ClaudeCode,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: dir.0.to_string_lossy().into_owned(),
+            model_slug: "claude-haiku-4-5".into(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: TrustProfile::Untrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 0,
+            env_allowlist: BTreeMap::new(),
+        };
+        let plan = driver.prepare_launch(req).await.expect("prepare claude");
+        let (session, mut channels) = driver.spawn_session(plan).await.expect("spawn claude");
+        let fence = session.fence().clone();
+        session
+            .send_fenced(
+                &fence,
+                DriverRequest::StartTurn {
+                    client_request_id: "req-live-ctx".into(),
+                    prompt_text: "Reply with ONLY the single word OK.".into(),
+                    target_thread: ThreadScope::Lead,
+                    attributed_context: None,
+                    child_handle: None,
+                },
+            )
+            .await
+            .expect("start live turn");
+
+        let mut seen = Vec::new();
+        let mut saw_terminal = false;
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while let Some(ev) = channels.control.recv().await {
+                match ev.event {
+                    DriverEvent::ContextMetricsUpdated { metrics } => {
+                        seen.push((
+                            metrics.context_tokens_used,
+                            metrics.context_window_limit,
+                            metrics.harness_session_id.clone(),
+                        ));
+                    }
+                    DriverEvent::TurnTerminal { .. } => {
+                        saw_terminal = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("live Claude turn should finish");
+
+        println!("live Claude ContextMetricsUpdated sequence: {seen:?}");
+        assert!(saw_terminal, "turn must reach TurnTerminal");
+        assert!(
+            !seen.is_empty(),
+            "must observe ContextMetricsUpdated during/after live Claude turn"
+        );
+        assert!(
+            seen.iter().all(|(used, limit, _)| *used > 0 && *limit > 0 && used <= limit),
+            "every ContextMetricsUpdated must have positive used <= limit: {seen:?}"
+        );
+        let _ = session.kill_process_tree().await;
+    }
+
+    #[test]
+    fn claude_runtime_settings_preserve_defaults_and_apply_overrides() {
+        use crate::runtime_settings::{
+            ClaudeScrubSecrets, ClaudeSettingSources, DriverRuntimeSettings,
+            DriverRuntimeSettingsHandle,
+        };
+        let req_trusted = DriverLaunchRequest {
+            connection_id: "conn-cfg-1".into(),
+            seat_id: "seat-cfg-1".into(),
+            harness: HarnessKind::ClaudeCode,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/repo".into(),
+            model_slug: "claude-sonnet-4-6".into(),
+            effort: None,
+            approval_mode: ApprovalMode::AutoWorkspace,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 4300,
+            env_allowlist: BTreeMap::new(),
+        };
+        let mut req_untrusted = req_trusted.clone();
+        req_untrusted.trust_profile = TrustProfile::Untrusted;
+
+        // Default settings produce the exact baseline args.
+        let default_settings = DriverRuntimeSettings::default();
+        assert_eq!(
+            build_claude_launch_args_with_settings(&req_trusted, None, &default_settings),
+            build_claude_launch_args(&req_trusted),
+        );
+
+        let mut custom = DriverRuntimeSettings::default();
+        custom.claude.show_thinking = false;
+        custom.claude.disable_hooks = true;
+        custom.claude.skip_own_mcp = true;
+        custom.claude.setting_sources = ClaudeSettingSources::UserProject;
+        custom.claude.file_checkpoints = false;
+        custom.claude.scrub_secrets = ClaudeScrubSecrets::Always;
+        custom
+            .common
+            .entry(HarnessKind::ClaudeCode)
+            .or_insert_with(|| {
+                crate::runtime_settings::CommonCliSettings::default_for(HarnessKind::ClaudeCode)
+            })
+            .extra_args = vec!["--max-turns".into(), "4".into()];
+        let cfg_dir = std::env::temp_dir().join("acr-claude-cfg-test");
+        custom
+            .common
+            .get_mut(&HarnessKind::ClaudeCode)
+            .unwrap()
+            .config_dir = Some(cfg_dir.clone());
+
+        let args_trusted = build_claude_launch_args_with_settings(&req_trusted, None, &custom);
+        assert!(args_trusted.windows(2).any(|w| {
+            w[0] == "--settings"
+                && w[1] == r#"{"showThinkingSummaries":false,"disableAllHooks":true}"#
+        }));
+        assert!(args_trusted.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(args_trusted
+            .windows(2)
+            .any(|w| w == ["--setting-sources", "user,project"]));
+        assert!(args_trusted
+            .windows(2)
+            .any(|w| w == ["--max-turns", "4"]));
+
+        // Untrusted workspace remains locked to `--setting-sources user` even if setting is UserProject.
+        let args_untrusted = build_claude_launch_args_with_settings(&req_untrusted, None, &custom);
+        assert!(args_untrusted
+            .windows(2)
+            .any(|w| w == ["--setting-sources", "user"]));
+        assert!(!args_untrusted
+            .windows(2)
+            .any(|w| w == ["--setting-sources", "user,project"]));
+
+        let handle = DriverRuntimeSettingsHandle::new(custom);
+        handle.set_cli_env_loader(Arc::new(|harness| {
+            assert_eq!(harness, HarnessKind::ClaudeCode);
+            BTreeMap::from([(
+                "CUSTOM_CLAUDE_FLAG".into(),
+                RedactedSecret::new("from-vault"),
+            )])
+        }));
+        let (env, claude_env) = claude_session_env_with_settings(&req_trusted, &handle);
+        assert!(
+            !env.contains_key("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"),
+            "file_checkpoints=false must omit CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"
+        );
+        assert_eq!(
+            env.get("CUSTOM_CLAUDE_FLAG").map(|s| s.expose_secret()),
+            Some("from-vault")
+        );
+        // Set for this process already when the tests run inside an agent's session.
+        let inherited = std::env::var(CLAUDE_TODO_TOOLS_ENV).ok();
+        let child_env =
+            crate::process::build_sanitized_env_with_policy(0, &env, &handle.snapshot().process);
+        assert_eq!(
+            crate::process::child_env_value(&child_env, CLAUDE_TODO_TOOLS_ENV),
+            Some(inherited.as_deref().unwrap_or("1"))
+        );
+        let mut without_todos = req_trusted.clone();
+        without_todos
+            .env_allowlist
+            .insert(CLAUDE_TODO_TOOLS_ENV.into(), RedactedSecret::new("0"));
+        let (env_without, _) = claude_session_env_with_settings(&without_todos, &handle);
+        assert_eq!(
+            env_without
+                .get(CLAUDE_TODO_TOOLS_ENV)
+                .map(|s| s.expose_secret()),
+            Some("0"),
+            "the user's own value wins"
+        );
+        assert_eq!(
+            claude_env
+                .get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")
+                .map(|s| s.expose_secret()),
+            Some("1")
+        );
+        assert_eq!(
+            claude_env
+                .get("CLAUDE_CONFIG_DIR")
+                .map(|s| s.expose_secret()),
+            Some(cfg_dir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_btw_session_cancel_settles_cleanly_for_followup_and_marks_dropped_ask_dirty() {
+        use crate::btw::{BtwDriverEvent, BtwSession, BtwSessionOpenRequest, BtwTurnRequest};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (stdin_client, stdin_server) = tokio::io::duplex(16 * 1024);
+        let (stdout_server, stdout_client) = tokio::io::duplex(16 * 1024);
+
+        let peer = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdin_server);
+            let mut writer = stdout_server;
+            let mut line = String::new();
+
+            // Turn 1 arrives -> stream init + partial assistant, wait for interrupt -> emit result.
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let init = json!({"type":"system","subtype":"init","session_id":"sess-claude-btw"});
+            writer
+                .write_all(format!("{init}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let ctrl: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(ctrl["request"]["subtype"], "interrupt");
+            let stale_res = json!({"type":"result","subtype":"success","is_error":false,"session_id":"sess-claude-btw","result":"stale cancelled answer"});
+            writer
+                .write_all(format!("{stale_res}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Turn 2 arrives -> emit fresh answer + result.
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let fresh = json!({"type":"result","subtype":"success","is_error":false,"session_id":"sess-claude-btw","result":"fresh followup answer"});
+            writer
+                .write_all(format!("{fresh}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Turn 3 arrives -> peer hangs without sending result (caller drops ask mid-flight).
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let open_req = BtwSessionOpenRequest {
+            btw_id: "btw-claude-test".into(),
+            seat_id: "seat-1".into(),
+            canonical_cwd: "/repo".into(),
+            model_slug: "claude-sonnet-4-6".into(),
+            effort: None,
+            trust_profile: TrustProfile::UserTrusted,
+            source_session_id: Some("src-1".into()),
+            claude_resume_at: None,
+            port_base: 0,
+            turn_timeout: Duration::from_secs(30),
+        };
+        let session = ClaudeBtwSession::from_duplex(open_req, stdin_client, stdout_client, true);
+
+        // Turn 1: cancelled mid-turn -> sends interrupt and drains stale `result` cleanly.
+        let (ev_tx1, mut ev_rx1) = mpsc::channel(16);
+        let (c1_tx, c1_rx) = watch::channel(false);
+        let ask1 = session.ask(
+            BtwTurnRequest {
+                turn_key: "btw-claude-test".into(),
+                turn_number: 1,
+                prompt: "slow question".into(),
+                attachments: vec![],
+                mentions: vec![],
+            },
+            ev_tx1,
+            c1_rx,
+        );
+        let trigger_cancel = async {
+            assert!(matches!(
+                ev_rx1.recv().await,
+                Some(BtwDriverEvent::Started { .. })
+            ));
+            let _ = c1_tx.send(true);
+        };
+        let (res1, ()) = tokio::join!(ask1, trigger_cancel);
+        assert!(res1.is_ok(), "clean interrupt settle must return Ok");
+        assert!(!session.is_closed(), "clean interrupt must keep fork open");
+
+        // Turn 2: follow-up MUST read fresh answer, never stale cancelled result.
+        let (ev_tx2, mut ev_rx2) = mpsc::channel(16);
+        let (_c2_tx, c2_rx) = watch::channel(false);
+        session
+            .ask(
+                BtwTurnRequest {
+                    turn_key: "btw-claude-test-t2".into(),
+                    turn_number: 2,
+                    prompt: "follow-up".into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                },
+                ev_tx2,
+                c2_rx,
+            )
+            .await
+            .unwrap();
+        let mut texts = Vec::new();
+        while let Ok(ev) = ev_rx2.try_recv() {
+            if let BtwDriverEvent::Chat(ev) = ev {
+                if let DriverEvent::AssistantSnapshot { text, .. } = *ev {
+                    texts.push(text);
+                }
+            }
+        }
+        assert_eq!(texts, vec!["fresh followup answer"]);
+
+        // Turn 3: drop `ask` future mid-flight -> session MUST mark itself dirty and fail closed
+        // on any subsequent `ask`, and `close()` must not deadlock.
+        let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+        let (_c3_tx, c3_rx) = watch::channel(false);
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(40),
+            session.ask(
+                BtwTurnRequest {
+                    turn_key: "btw-claude-test-t3".into(),
+                    turn_number: 3,
+                    prompt: "hang".into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                },
+                ev_tx3,
+                c3_rx,
+            ),
+        )
+        .await;
+        assert!(dropped.is_err());
+
+        let (ev_tx4, _ev_rx4) = mpsc::channel(16);
+        let (_c4_tx, c4_rx) = watch::channel(false);
+        let err4 = session
+            .ask(
+                BtwTurnRequest {
+                    turn_key: "btw-claude-test-t4".into(),
+                    turn_number: 4,
+                    prompt: "must reject dirty session".into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                },
+                ev_tx4,
+                c4_rx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err4, DriverError::Closed));
+        assert!(session.is_closed());
+        session.close().await;
+        peer.abort();
     }
 }
 

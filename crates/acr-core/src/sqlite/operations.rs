@@ -1137,6 +1137,33 @@ impl SqliteStore {
             ));
         }
 
+        if current == OperationState::Dispatching && next_state == OperationState::Accepted {
+            let custom_threshold = super::devices::load_guild_settings_from(&mut tx)
+                .await
+                .ok()
+                .and_then(|s| s.effective_opt_u32("collab.longChainTurns", None))
+                .map(|t| i64::from(t.clamp(10, 500)));
+            if let Some(t) = custom_threshold {
+                if t != 50 {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO chain_milestones (root_id, project_id, turns)
+                         SELECT c.root_id, c.project_id, c.turns
+                         FROM operations o
+                         JOIN causal_roots c ON c.root_id = o.root_causal_id
+                         WHERE o.op_id = ? AND o.kind = 'agent_wake' AND c.project_id IS NOT NULL
+                           AND (c.turns = ? OR (c.turns >= ? AND c.turns % ? = 0))",
+                    )
+                    .bind(op_id)
+                    .bind(t)
+                    .bind(t)
+                    .bind(2 * t)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                }
+            }
+        }
+
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;

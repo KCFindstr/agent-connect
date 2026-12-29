@@ -230,11 +230,18 @@ const DEMO_LIGHTING_MOODS_MD_ZH = `## 小屋光线氛围
 2. **午后** - 柔和暖阳洒满主工作桌区域。
 3. **暖灯之夜** - 低环境天光搭配柔和台灯与纸灯笼暖光。`;
 
+const DEMO_PALETTE_NOTES_MD = `## Palette scratch notes
+
+- Dusk rooms lean on the lavender ramp; keep the gold accent for rewards only.
+- Try a cooler shadow tint under the rug before the next lighting pass.
+- Not pinned: kept here so links to it keep working.`;
+
 const TEXT_BY_ID: ReadonlyMap<string, string> = new Map([
   [DEMO_ARTIFACTS.telemetryReport.artifactId, DEMO_SPRINT_TELEMETRY_HTML],
   [DEMO_ARTIFACTS.hudLayout.artifactId, DEMO_HUD_LAYOUT_MD],
   [DEMO_ARTIFACTS.lightingMoods.artifactId, DEMO_LIGHTING_MOODS_MD],
   [DEMO_ARTIFACTS.companion.artifactId, DEMO_COMPANION_RS],
+  [DEMO_ARTIFACTS.paletteNotes.artifactId, DEMO_PALETTE_NOTES_MD],
 ]);
 
 const TEXT_BY_ID_ZH: ReadonlyMap<string, string> = new Map([

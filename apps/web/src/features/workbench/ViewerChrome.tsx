@@ -4,7 +4,7 @@
  * Under it, only where the content comes from and its size; type and sandboxing are in the tooltip.
  */
 import { RotateCw } from "lucide-react";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
 import type { GuildMenuItem } from "../../ui";
@@ -16,13 +16,15 @@ import type { RichMenuEntryOptions } from "../shared/RichContextMenu";
 import { RichMenuButton, fullscreenMenuItem } from "../shared/RichContextMenu";
 import type { RichMenuTarget } from "../shared/richMenu";
 
-export function ViewerHeader({ mime, name, folder, title, tooltip, mode, onModeChange, onFullscreen, onRefresh, menuTarget, menuExtra }: {
+export function ViewerHeader({ mime, name, folder, title, tooltip, picker, mode, onModeChange, onFullscreen, onRefresh, menuTarget, menuExtra }: {
   mime?: string | null;
   /** File name or path, which picks the icon. */
   name: string;
   folder?: boolean;
   title: string;
   tooltip?: string;
+  /** Chooses what is shown, next to the title. */
+  picker?: ReactNode;
   mode: PreviewMode;
   /** Omit when the content reads only one way. */
   onModeChange?: (mode: PreviewMode) => void;
@@ -46,6 +48,7 @@ export function ViewerHeader({ mime, name, folder, title, tooltip, mode, onModeC
       <span title={tooltip ?? title} className="pcr-display min-w-0 flex-1 truncate text-[13.5px] text-ink">
         {title}
       </span>
+      {picker}
       {onModeChange ? <PreviewModeTabs mode={mode} onChange={onModeChange} /> : null}
       {menuTarget ? <RichMenuButton target={menuTarget} omit={["openPreview"]} lead={lead} extra={menuExtra} /> : null}
     </>

@@ -33,6 +33,8 @@ pub struct ListenerConfig {
     pub enabled: bool,
     #[serde(default)]
     pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_port: Option<u16>,
 }
 
 impl Default for ListenerConfig {
@@ -41,8 +43,22 @@ impl Default for ListenerConfig {
             schema_version: LISTENER_CONFIG_SCHEMA_VERSION,
             enabled: false,
             origin: None,
+            preferred_port: None,
         }
     }
+}
+
+/// Persists the preferred port (`remote.port`) into `companion-listener.json` so the next launch
+/// binds it cleanly without opening SQLite before bootstrap.
+pub fn sync_preferred_port(data_dir: &Path, port: u16) -> CoreResult<()> {
+    let path = listener_config_path(data_dir);
+    let mut cfg = load_listener_config(&path).unwrap_or_default();
+    let next = (port != COMPANION_DEFAULT_PORT).then_some(port);
+    if cfg.preferred_port != next {
+        cfg.preferred_port = next;
+        save_listener_config(&path, &cfg)?;
+    }
+    Ok(())
 }
 
 /// Optional CLI overrides applied on top of `<data_dir>/companion-listener.json` for headless runs.
@@ -62,7 +78,10 @@ pub struct CompanionCliOverrides {
 
 impl ListenerConfig {
     pub fn requires_restart(&self, loaded: &Self) -> bool {
-        self.enabled != loaded.enabled || (self.enabled && self.origin != loaded.origin)
+        self.enabled != loaded.enabled
+            || (self.enabled
+                && (self.origin != loaded.origin
+                    || self.preferred_port != loaded.preferred_port))
     }
 
     /// Applies this saved listener config to `DaemonConfig` and reserves a LAN `TcpListener` when
@@ -75,6 +94,7 @@ impl ListenerConfig {
         if !self.enabled {
             return Ok(None);
         }
+        let preferred_port = self.preferred_port.unwrap_or(COMPANION_DEFAULT_PORT);
         let (mode, origin, bind, listener) = match self.origin.as_deref() {
             Some(origin) if origin.starts_with("https://") => {
                 let mode = if config.companion.cloudflare_access_aud.is_some() {
@@ -85,7 +105,7 @@ impl ListenerConfig {
                 (
                     mode,
                     canonical_companion_origin(origin)?,
-                    COMPANION_PROXY_BIND.to_owned(),
+                    format!("127.0.0.1:{preferred_port}"),
                     None,
                 )
             }
@@ -100,8 +120,14 @@ impl ListenerConfig {
                     })?,
                 };
                 let explicit = origin.is_some_and(|value| value[7..].contains(':'));
-                let listener =
-                    reserve_lan_listener(*requested.ip(), explicit.then_some(requested.port()))?;
+                let port_hint = if explicit {
+                    Some(requested.port())
+                } else if preferred_port != COMPANION_DEFAULT_PORT {
+                    Some(preferred_port)
+                } else {
+                    None
+                };
+                let listener = reserve_lan_listener(*requested.ip(), port_hint)?;
                 let SocketAddr::V4(address) = listener
                     .local_addr()
                     .map_err(|err| CoreError::Storage(err.to_string()))?
@@ -226,6 +252,7 @@ pub fn configure_headless_companion(
             schema_version: LISTENER_CONFIG_SCHEMA_VERSION,
             enabled: true,
             origin: Some(canonical),
+            preferred_port: None,
         }
     } else if let Some(lan_opt) = &overrides.lan {
         let origin = match lan_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -236,6 +263,7 @@ pub fn configure_headless_companion(
             schema_version: LISTENER_CONFIG_SCHEMA_VERSION,
             enabled: true,
             origin,
+            preferred_port: None,
         }
     } else {
         load_listener_config(&listener_config_path(&config.data_dir))?

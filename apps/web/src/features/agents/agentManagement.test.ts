@@ -70,6 +70,8 @@ export function runAgentManagementTests(): { passed: number } {
   assert(seatDraftOf(tuned, preset, pod).source.kind === "custom", "modes that differ from the preset are sent");
   assert(formForPreset({ ...preset, builtIn: false }, snapshot, pod, defaults).settings.approvalMode === "manual", "a saved preset keeps its own modes");
   assert(formForPreset(preset, snapshot, pod, { ...defaults, defaultApprovalMode: "full_control" }).settings.approvalMode === "manual", "Full Control is never a default here");
+  const perCli = { ...defaults, cliOptions: { [preset.settings.harness]: { "seat.approvalMode": "manual" } } };
+  assert(formForPreset(preset, { ...snapshot, seats: [] }, pod, perCli).settings.approvalMode === "manual", "a CLI's own default mode wins over the general one");
   const untrusted = { ...pod, repoTrustHash: null, trusted: false };
   const own = { ...preset, builtIn: false, settings: { ...preset.settings, approvalMode: "auto_workspace" as const } };
   assert(formForPreset(preset, { ...snapshot, seats: [] }, untrusted, defaults).settings.approvalMode === "manual", "an untrusted project starts at Manual whatever the default");

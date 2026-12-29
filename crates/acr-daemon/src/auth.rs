@@ -7,6 +7,7 @@
 //! - Cloudflare Access JWT structural + `aud`/`exp` verification in Named Tunnel mode
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -432,6 +433,9 @@ pub struct DefaultCompanionAuthService {
     sessions: Mutex<HashMap<String, StoredSession>>,
     rate_limits: Arc<Mutex<HashMap<String, BackoffRecord>>>,
     argon2_permits: Arc<Semaphore>,
+    phone_session_ttl_hours: AtomicI64,
+    desktop_session_ttl_hours: AtomicI64,
+    default_pairing_ttl_secs: AtomicI64,
 }
 
 impl DefaultCompanionAuthService {
@@ -454,6 +458,9 @@ impl DefaultCompanionAuthService {
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             // Bound concurrent Argon2id hashes to prevent CPU/RAM exhaustion (P1-12).
             argon2_permits: Arc::new(Semaphore::new(4)),
+            phone_session_ttl_hours: AtomicI64::new(STANDARD_SESSION_TTL_HOURS),
+            desktop_session_ttl_hours: AtomicI64::new(DESKTOP_SESSION_TTL_HOURS),
+            default_pairing_ttl_secs: AtomicI64::new(180),
         })
     }
 
@@ -485,7 +492,36 @@ impl DefaultCompanionAuthService {
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             // Bound concurrent Argon2id hashes to prevent CPU/RAM exhaustion (P1-12).
             argon2_permits: Arc::new(Semaphore::new(4)),
+            phone_session_ttl_hours: AtomicI64::new(STANDARD_SESSION_TTL_HOURS),
+            desktop_session_ttl_hours: AtomicI64::new(DESKTOP_SESSION_TTL_HOURS),
+            default_pairing_ttl_secs: AtomicI64::new(180),
         }
+    }
+
+    /// Updates session cookie lifetimes (`remote.phoneSessionHours`, `remote.desktopSessionHours`)
+    /// and default pairing code TTL (`remote.pairingMinutes`).
+    pub fn sync_settings(&self, settings: &acr_core::settings::GuildSettings) {
+        let phone_h = settings
+            .effective_i64("remote.phoneSessionHours", None)
+            .clamp(1, 720);
+        let desktop_h = settings
+            .effective_i64("remote.desktopSessionHours", None)
+            .clamp(1, 720);
+        let pairing_secs = (settings
+            .effective_f64("remote.pairingMinutes", None)
+            .clamp(0.5, 30.0)
+            * 60.0)
+            .round() as i64;
+        self.phone_session_ttl_hours
+            .store(phone_h, Ordering::Relaxed);
+        self.desktop_session_ttl_hours
+            .store(desktop_h, Ordering::Relaxed);
+        self.default_pairing_ttl_secs
+            .store(pairing_secs.clamp(30, 1800), Ordering::Relaxed);
+    }
+
+    pub fn default_pairing_ttl_secs(&self) -> i64 {
+        self.default_pairing_ttl_secs.load(Ordering::Relaxed)
     }
 
     /// Configures the cryptographic Cloudflare Access JWT verifier required for Named Tunnel mode (P0-06).
@@ -985,9 +1021,9 @@ impl DefaultCompanionAuthService {
             .await?;
 
         let ttl_hours = if acr_core::policy::scopes_grant_desktop_authority(&effective_scopes) {
-            DESKTOP_SESSION_TTL_HOURS
+            self.desktop_session_ttl_hours.load(Ordering::Relaxed)
         } else {
-            STANDARD_SESSION_TTL_HOURS
+            self.phone_session_ttl_hours.load(Ordering::Relaxed)
         };
         if effective_remember_me {
             self.issue_persisted_session_for_device(&device_id, ChronoDuration::hours(ttl_hours))

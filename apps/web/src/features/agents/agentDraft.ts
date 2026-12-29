@@ -28,7 +28,7 @@ export const AGENT_LIMITS = { nameBytes: 128, modelId: 160, effort: 80 } as cons
 /** Full Control is chosen later in the Inspector, behind its own warning. */
 const DEFAULT_MODES: readonly ApprovalMode[] = ["manual", "auto_workspace", SMART_MODE];
 export const AUTONOMY_CHOICES: readonly AutonomyMode[] = ["living", "work_focused", "silent"];
-export type AgentDefaults = Pick<GuildSettings, "defaultApprovalMode" | "defaultAutonomyMode"> & Partial<Pick<GuildSettings, "defaultModels">>;
+export type AgentDefaults = Pick<GuildSettings, "defaultApprovalMode" | "defaultAutonomyMode"> & Partial<Pick<GuildSettings, "defaultModels" | "cliOptions">>;
 
 export interface AgentForm {
   presetId: string;
@@ -101,7 +101,8 @@ function settingsFor(preset: SeatPreset, defaults: AgentDefaults | null, pod: Pr
     base.effort = model.effort;
   }
   if (preset.builtIn && defaults !== null) {
-    const mode = defaults.defaultApprovalMode;
+    const own = defaults.cliOptions?.[preset.settings.harness]?.["seat.approvalMode"];
+    const mode = DEFAULT_MODES.find((value) => value === own) ?? defaults.defaultApprovalMode;
     if (DEFAULT_MODES.includes(mode)) base.approvalMode = seatModeFor(mode, { available: smart, reason: null });
     base.autonomyMode = defaults.defaultAutonomyMode;
   }

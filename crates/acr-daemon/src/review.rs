@@ -105,8 +105,13 @@ impl DaemonHandle {
             .mention_folder(&query.tree.project_id, query.tree.seat_id.as_deref())
             .await?;
         let git = ReviewGit::open(folder).await?.ok_or_else(file_not_found)?;
-        git.file_diff(&query.path, query.scope, query.ignore_whitespace)
-            .await
+        git.file_diff(
+            &query.path,
+            query.scope,
+            query.ignore_whitespace,
+            query.context_lines,
+        )
+        .await
     }
 
     pub async fn list_git_branches(
@@ -168,6 +173,7 @@ impl DaemonHandle {
             &query.commit.sha,
             &query.path,
             query.ignore_whitespace,
+            query.context_lines,
         )
         .await
     }
@@ -513,6 +519,7 @@ mod tests {
             commit: commit.clone(),
             path: "src/main.rs".into(),
             ignore_whitespace: false,
+            context_lines: None,
         };
         let contents_query = DiffFileContentsQuery {
             tree: query.clone(),
@@ -593,6 +600,12 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(wire.commit.tree.seat_id.as_deref(), Some("s"));
+        assert_eq!(wire.context_lines, None);
+        let wire_ctx: GitCommitFileQuery = serde_json::from_value(serde_json::json!({
+            "projectId": "p", "sha": "abcdef1", "path": "a.txt", "contextLines": 10
+        }))
+        .unwrap();
+        assert_eq!(wire_ctx.context_lines, Some(10));
         let wire: GitCommitHistoryQuery =
             serde_json::from_value(serde_json::json!({ "projectId": "p" })).unwrap();
         assert_eq!((wire.limit, wire.skip, wire.page_size()), (None, None, 30));

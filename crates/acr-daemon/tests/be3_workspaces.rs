@@ -1824,6 +1824,7 @@ async fn removing_or_pruning_worktree_clears_only_affected_sleeping_seat_session
             branch_ref: "refs/heads/acr/old-switched".into(),
             base_oid: "0000000000000000000000000000000000000000".into(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            branch_created_by_app: true,
         })
         .await
         .unwrap();

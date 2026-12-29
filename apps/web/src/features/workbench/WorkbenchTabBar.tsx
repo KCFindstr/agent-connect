@@ -12,7 +12,7 @@ import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";
 import { isBtwActive, liveSeats, useBtwStore, useChatUnreadStore, useGuildStore, useUiStore } from "../../stores";
 import { CountBubble, GuildMenu, cx, useWheelScrollX } from "../../ui";
 import { WorkbenchTabIcon, useWorkbenchTabMeta } from "./WorkbenchTabIcon";
-import { WORKBENCH_EXTRA_TAB_VIEWS, WORKBENCH_VIEW_META, isWorkbenchViewAvailable } from "./workbenchViews";
+import { WORKBENCH_EXTRA_TAB_VIEWS, isWorkbenchViewAvailable, useWorkbenchViews } from "./workbenchViews";
 import { openWorkbenchView } from "./workbenchOpeners";
 import type { WorkbenchGroup, WorkbenchTab } from "./workbenchTypes";
 
@@ -139,7 +139,7 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
         onContextMenu({ x: event.clientX, y: event.clientY, groupId: group.id, tabId: tab.id });
       }}
       className={cx(
-        "group relative flex h-full max-w-[12rem] min-w-[5.5rem] flex-none items-center border-e border-gold/30 text-[12.5px] transition-colors",
+        "pcr-quiet-host relative flex h-full max-w-[12rem] min-w-[5.5rem] flex-none items-center border-e border-gold/30 text-[12.5px] transition-colors",
         active ? "bg-parchment-elevated text-ink" : "bg-vellum/45 text-ink-soft hover:bg-vellum/80 hover:text-ink",
         markSide === "before" && "shadow-[inset_3px_0_0_var(--color-sky)]",
         markSide === "after" && "shadow-[inset_-3px_0_0_var(--color-sky)]",
@@ -182,10 +182,8 @@ function WorkbenchTabItem({ group, tab, index, active, groupActive, mark, onMark
         tabIndex={-1}
         aria-label={`${t("common.close")}: ${label}`}
         onClick={() => closeTab(group.id, tab.id)}
-        className={cx(
-          "me-1 grid size-[18px] flex-none place-items-center rounded-sm text-ink-muted transition-opacity hover:bg-rose/20 hover:text-rose-deep",
-          active ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
-        )}
+        data-shown={active || undefined}
+        className="pcr-quiet me-1 grid size-[18px] flex-none place-items-center rounded-sm text-ink-muted hover:bg-rose/20 hover:text-rose-deep"
       >
         <X size={12} strokeWidth={2.6} aria-hidden="true" />
       </button>
@@ -213,6 +211,7 @@ export function WorkbenchTabBar({ shown, group, groupActive, idBase, onContextMe
   const hasSeat = useGuildStore((state) => liveSeats(state.snapshot).length > 0);
   const hasPod = useGuildStore((state) => state.snapshot?.projects.some((pod) => pod.orphanedAt === null) ?? false);
   const availability = { hasSeat, hasPod };
+  const views = useWorkbenchViews();
   const [mark, setMark] = useState<DropMark | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   useEffect(() => {
@@ -319,7 +318,7 @@ export function WorkbenchTabBar({ shown, group, groupActive, idBase, onContextMe
         align="end"
         label={t("workbench.newTab")}
         items={[
-          ...WORKBENCH_VIEW_META.map(({ view, labelKey, icon: Icon }) => ({
+          ...views.map(({ view, labelKey, icon: Icon }) => ({
             id: view,
             label: t(labelKey),
             icon: <Icon size={14} />,

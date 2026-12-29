@@ -112,14 +112,55 @@ fn claude_todos_and_ordered_task_tools_use_the_current_turn() {
         checklist(updated, "turn", "TodoWrite")[0].status,
         TaskListItemStatus::InProgress
     );
+    // The next turn goes on with the open task.
     state.active_human_turn_uuid = Some("next".into());
+    let updated = tool(
+        &mut state,
+        "TaskUpdate",
+        "finish",
+        json!({ "task_id": "7", "status": "completed" }),
+    );
+    let items = checklist(updated, "next", "TodoWrite");
+    assert_eq!(items[0].content, "Review implementation");
+    assert_eq!(items[0].status, TaskListItemStatus::Completed);
+    // A new task after a finished list starts a new list.
+    state.active_human_turn_uuid = Some("third".into());
     let created = tool(
         &mut state,
         "TaskCreate",
         "new",
         json!({ "subject": "Check output" }),
     );
-    assert_eq!(checklist(created, "next", "TodoWrite").len(), 1);
+    let items = checklist(created, "third", "TodoWrite");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].content, "Check output");
+}
+
+#[test]
+fn claude_full_list_drops_its_oldest_finished_task_for_a_new_one() {
+    let item = |id: usize, status| {
+        let content = format!("Task {id}");
+        (id.to_string(), TaskListItem { content, status })
+    };
+    let mut state = ClaudeNormalizerState {
+        observed_session_id: Some("root".into()),
+        active_human_turn_uuid: Some("turn".into()),
+        tasks: (0..50)
+            .map(|id| item(id, TaskListItemStatus::Pending))
+            .collect(),
+        ..Default::default()
+    };
+    state.tasks[3].1.status = TaskListItemStatus::Completed;
+    let frame = serde_json::from_value(json!({
+        "type": "assistant", "session_id": "root",
+        "message": { "content": [{ "type": "tool_use", "name": "TaskCreate", "id": "new", "input": { "subject": "New" } }] }
+    }))
+    .unwrap();
+    let events = normalize_claude_frame(&fence(), &mut state, frame).unwrap();
+    let items = checklist(events, "turn", "TodoWrite");
+    assert_eq!(items.len(), 50);
+    assert!(items.iter().all(|item| item.content != "Task 3"));
+    assert_eq!(items[49].content, "New");
 }
 
 #[test]

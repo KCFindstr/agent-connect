@@ -42,9 +42,19 @@ impl AgyHelper {
         .await
         .is_none()
         {
-            tracing::warn!("Could not clean up the Antigravity prompt suggestion session");
+            tracing::warn!("Could not clean up the Antigravity ephemeral session");
         }
     }
+}
+
+/// Removes a temporary Antigravity conversation created by `/btw` or prediction helpers.
+/// Caller MUST ensure `id` is not a parent conversation ID.
+pub(super) async fn clean_agy_conversation(binary: ResolvedBinary, id: String) {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return;
+    }
+    AgyHelper::clean(binary, trimmed.to_owned()).await;
 }
 
 impl Drop for AgyHelper {
@@ -117,18 +127,30 @@ impl Predictions {
                 uses: 0,
             });
         }
+        let snap = driver.runtime_settings.snapshot();
+        let harness = driver.vendor.harness_kind();
+        let cli_env = driver.runtime_settings.load_cli_env(harness);
+        let harness_env = acp_harness_env(driver.vendor, &snap);
         let cwd = state
             .helper
             .as_ref()
             .map(|h| h.workspace.0.clone())
             .unwrap_or_else(|| PathBuf::from(&req.canonical_cwd));
-        let mut process = spawn_supervised_stdio(
+        let mut args = driver.vendor.base_args_for_mode(ApprovalMode::Manual);
+        if driver.vendor == AcpVendor::Antigravity {
+            if let Some(dir) = snap.config_dir_for(HarnessKind::Acp) {
+                args.extend(["--app-data-dir".into(), dir.to_string_lossy().into_owned()]);
+            }
+        }
+        let mut process = crate::process::spawn_supervised_stdio_with_policy(
             format!("prediction-{}", uuid::Uuid::new_v4()),
             &binary.canonical_path,
-            &driver.vendor.base_args(),
+            &args,
             &cwd,
             req.port_base,
-            &BTreeMap::new(),
+            &cli_env,
+            &harness_env,
+            &snap.process,
         )
         .ok()?;
         let _stderr = AbortOnDrop::new(process.stderr_task);
@@ -144,12 +166,13 @@ impl Predictions {
         )
         .await
         .ok()?;
+        let prediction_model = snap.agy.prediction_model.as_deref();
         let result = tokio::select! {
             biased;
             _ = cancel.changed() => None,
             _ = denied.changed() => None,
             _ = tokio::time::sleep(LIMIT) => None,
-            result = state.query(&sdk, &req, &output) => result,
+            result = state.query(&sdk, &req, &output, prediction_model) => result,
         };
         if let Some(id) = state.helper.as_ref().and_then(|h| h.id.as_ref()) {
             if result.is_none() {
@@ -234,6 +257,7 @@ impl Conversation {
         sdk: &AcpSdkClient,
         req: &PredictionRequest,
         output: &std::sync::Mutex<Output>,
+        preferred_model: Option<&str>,
     ) -> Option<String> {
         let raw = sdk
             .call_rpc("initialize", build_initialize_params(), LIMIT)
@@ -279,7 +303,8 @@ impl Conversation {
                 models = antigravity::read_agy_model_efforts(&helper.binary, &helper.workspace.0)
                     .await?;
             }
-            let (model, effort) = helper_model(&models, &req.model_slug)?;
+            let (model, effort) =
+                helper_model_with_override(&models, &req.model_slug, preferred_model)?;
             match configure_read_only_session(
                 AcpVendor::Antigravity,
                 sdk,
@@ -359,11 +384,22 @@ fn advertised_models(session: &Value) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
+#[cfg(test)]
 fn helper_model<'a>(
     models: &'a BTreeMap<String, Vec<String>>,
     current: &'a str,
 ) -> Option<(&'a str, Option<&'a str>)> {
-    let model = if models.contains_key(HELPER_MODEL) {
+    helper_model_with_override(models, current, None)
+}
+
+fn helper_model_with_override<'a>(
+    models: &'a BTreeMap<String, Vec<String>>,
+    current: &'a str,
+    preferred: Option<&'a str>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let model = if let Some(custom) = preferred.filter(|m| models.contains_key(*m)) {
+        custom
+    } else if models.contains_key(HELPER_MODEL) {
         HELPER_MODEL
     } else {
         tracing::info!("Antigravity helper model unavailable; using the seat model");
@@ -512,6 +548,14 @@ mod tests {
         );
         assert_eq!(
             helper_model(&models, "primary"),
+            Some(("gemini-helium", Some("low")))
+        );
+        assert_eq!(
+            helper_model_with_override(&models, "primary", Some("primary")),
+            Some(("primary", Some("medium")))
+        );
+        assert_eq!(
+            helper_model_with_override(&models, "primary", Some("nonexistent-model")),
             Some(("gemini-helium", Some("low")))
         );
         models.remove("gemini-helium");

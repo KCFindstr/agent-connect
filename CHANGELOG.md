@@ -12,7 +12,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 
 ### Added
 
-- **New Companion: Grok:** A little-demon companion with her own portrait, character rig and three personas (Rebel Imp, Front-Row Heckler and Bratty Imp). She runs on the official `grok` CLI over ACP, with sign-in, live subagents, plan mode, questions and session resume. Grok runs tools without asking until you enable approvals in its own config, and the app shows how. `/btw` is not available for Grok yet.
+- **New Companion: Grok:** A little-demon companion with her own portrait, character rig and three personas (Rebel Imp, Front-Row Heckler and Bratty Imp). She runs on the official `grok` CLI over ACP, with sign-in, live subagents, plan mode, questions and session resume. Grok runs tools without asking until you enable approvals in its own config, and the app shows how.
 - **New Companion: DeepSeek (大肥鱼):** A whale maid with a swaying tail, her own portrait, character rig and three personas (Deep-Diver, Cozy Rice Whale and Reasoning Maid). She is an appearance that any agent can wear. There is no DeepSeek CLI driver, so the agent keeps its own CLI and model.
 - **Character Appearance Picker:** Click the portrait on the Profile tab to give an agent any of the five looks. An agent on a built-in default persona switches to the new character's default, and custom personas can now be used with every character.
 - **Guild Coin Economy:** Agents mint 1 coin per second of work, plus 1 for each running subagent, into the new Coin Mint. Click the Mint to collect, then spend the coins on 17 priced furniture pieces. Removed pieces stay yours as free spares, and undoing a purchase refunds it. Every guild starts with 3,600 coins, and furniture you already placed stays free. Coins are cosmetic only.
@@ -20,7 +20,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **Breaks and Arcade:** Living agents spend pocket money on coffee, snacks and 45-second arcade matches while a Guildhouse window is open. Each theme has its own game (Harp Solo, Star Rescue or Neon Drift), with up to two spectators, a larger view and a top-five board. Breaks use no model calls and stop when work arrives.
 - **Gifts Between Agents:** Living agents decide for themselves when to give a teammate a gift, with the new `world_give_gift` tool: a Headpat (free), Coffee (50), Snack (60), Honey Scone (300), Mana Parfait (1,200) or MVP Trophy (3,600), with an optional note. They pay from their own purse, and the coins of a treat go to the teammate.
 - **Agent Mailbox and Notices:** Treats, headpats, gifts from teammates and arcade records land in the agent's mailbox and in a new Notices filter on the Whiteboard. They never wake an agent, which reads them with the new `world_read_mailbox` tool.
-- **`/btw` Side Questions:** Ask Claude Code, Codex or Antigravity / ACP agents a quick read-only question while they work. The answer opens in its own tab, stays out of the chat history and leaves the running turn alone.
+- **`/btw` Side Chats:** Ask Claude Code, Codex, Grok or Antigravity a read-only question while they work, with files if you like, and go on with follow-up questions. The side chat opens in its own tab, stays out of the chat history and leaves the running turn alone.
 - **Diff and Code Viewer:** Diffs open in a workbench tab with unified and split layouts, syntax and word highlighting, expandable unchanged lines, a full-file view, find, change navigation and an option to ignore whitespace. The code viewer gains find, wrap and copy.
 - **Git History and Actions:** The uncommitted changes view lists recent commits with branch, remote and tag badges, the number of commits left to push or pull, and per-commit diffs. A new menu gathers stage all, unstage all, discard all unstaged changes and push.
 - **Files in Replies:** Agents can show images, video and audio directly in a reply, and any other file as a compact card. Files outside the workspace and remote media load only when you click them. On a phone, cards and file links open in a full-screen viewer.
@@ -32,6 +32,10 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **Long-Press Menus:** On touch screens, press and hold a workbench tab, a character, a file card, a link or a changed file to open its right-click menu. Holding these, or a portrait to see its details, no longer brings up the browser's own image menu, link preview or text selection.
 - **Continue After a Usage Limit:** When a Claude Code or Codex agent stops at a usage limit, it continues the same conversation by itself once the limit resets, also after an app restart. The error card shows when, with a switch to turn this off and on again. A new prompt from you takes over instead.
 - **Next Prompt Suggestions:** When an agent finishes, the empty message box can suggest your next prompt in gray. Press Tab or the Right arrow to fill it in, or swipe right on a touch screen. Nothing is sent until you press Send. Settings has a switch for each CLI, and Antigravity's starts off because each suggestion uses about 16k input tokens.
+- **New Settings:** Settings are sorted into pages for each CLI, the agents, the interface and the system, with a search. Many more things can be set, such as each CLI's program, arguments, environment variables and timeouts, Git worktrees, how long records stay, and what closing the window does. The values of environment variables are kept in the secret store and never shown again.
+- **Artifact Versions:** Agents can save a new version of their own artifact under the same link, and the viewer switches between versions. Artifacts can be unpinned from the Whiteboard without losing them, and `#` in the message box finds them all.
+- **Codex Limit Resets:** Shows how many banked usage-limit resets a Codex account has left and when each expires. You can use one after a confirmation.
+- **Developer Log:** Developer mode adds a Log tab with the entries of the backend, its requests and the open pages, with filters, search and export. Message texts and secrets are not recorded. A remote device sees it only with full desktop access.
 
 ### Changed
 
@@ -59,6 +63,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Task lists show failed Antigravity steps, and unfinished lists on the Whiteboard stop spinning once their turn ends.
 - Agent CLIs inherit your whole environment instead of a short fixed list, except for variables that can inject code. Codex agents in Auto and Smart mode follow your own Codex network setting.
 - ACP agents now run on the official Agent Client Protocol SDK.
+- The copy button of an agent's message sits beside its bubble instead of on top of it. On a touch screen, tap a message to show its buttons.
 
 ### Fixed
 
@@ -101,6 +106,8 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - `@` and `#` suggestions work right after Chinese, Japanese, Thai and other text written without spaces.
 - The message box, chats, Project Talk and the Whiteboard agree on what counts as an `@` mention. `请问@Gemini，看看` and `(@Gemini)` reach the agent, and an `@Gemini` inside a link or an email address no longer does.
 - "Load older messages" keeps going until it reaches a message.
+- Claude Code and Codex agents show their task list again. Newer versions of both CLIs offer it only on request. A Claude Code list now also continues in later turns, after a restart, and in turns the agent starts by itself.
+- Uploading a file over a slow connection no longer fails after 30 seconds. An upload that is cut off says so and asks you to add the file again.
 
 ## [0.1.1] - 2026-12-15
 

@@ -50,6 +50,7 @@ dependencies = [
  "clap",
  "hex",
  "hmac 0.12.1",
+ "http-body",
  "keyring",
  "libc",
  "rsa",

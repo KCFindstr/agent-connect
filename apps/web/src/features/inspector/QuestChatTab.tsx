@@ -17,7 +17,8 @@ import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { pendingTurnSince } from "../shared/workSummary";
 import { ComposerBar } from "./ComposerBar";
-import { ContextFillPillView } from "./composer/ContextFillPill";
+import { ContextFillPillView, contextPercent } from "./composer/ContextFillPill";
+import { UsageCard } from "./composer/UsageCard";
 import { draftKey } from "./composer/drafts";
 import { editResendChatMessage } from "./composer/editResendMessage";
 import type { ApprovalSurface } from "./approvals/useApprovalSurface";
@@ -149,13 +150,15 @@ function useChildContextPill(seat: SeatInstance, child: SubagentSummary | null):
   const runtime = useRuntime(child ? seat.seatId : null);
   const context = useGuildStore((state) => (child ? childSessionContextFor(state.ledgers, seat, runtime, child) : null));
   if (!child || !context || context.contextWindowLimit <= 0) return null;
+  const { contextTokensUsed: used, contextWindowLimit: limit, fillRatio } = context;
   return (
     <ContextFillPillView
       resetKey={child.childId}
-      usedTokens={context.contextTokensUsed}
-      limitTokens={context.contextWindowLimit}
-      fillRatio={context.fillRatio}
+      usedTokens={used}
+      limitTokens={limit}
+      fillRatio={fillRatio}
       canCompact={false}
+      card={<UsageCard seat={seat} context={{ fillPct: contextPercent(used, limit, fillRatio), used, limit }} />}
     />
   );
 }

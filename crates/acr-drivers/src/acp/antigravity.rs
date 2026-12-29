@@ -38,8 +38,33 @@ pub(crate) async fn read_agy_model_efforts(
     binary: &ResolvedBinary,
     cwd: &Path,
 ) -> Option<BTreeMap<String, Vec<String>>> {
-    let bytes =
-        crate::health::read_probe_stdout(binary, cwd, &["models"], Duration::from_secs(5)).await?;
+    read_agy_model_efforts_with_env(
+        binary,
+        cwd,
+        &Default::default(),
+        &Default::default(),
+        &crate::runtime_settings::ProcessEnvPolicy::default(),
+    )
+    .await
+}
+
+pub(crate) async fn read_agy_model_efforts_with_env(
+    binary: &ResolvedBinary,
+    cwd: &Path,
+    env_allowlist: &BTreeMap<String, acr_core::ids::RedactedSecret>,
+    harness_env: &BTreeMap<String, acr_core::ids::RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let bytes = crate::health::read_probe_stdout_with_env_and_policy(
+        binary,
+        cwd,
+        &["models"],
+        Duration::from_secs(5),
+        env_allowlist,
+        harness_env,
+        policy,
+    )
+    .await?;
     let stdout = String::from_utf8_lossy(&bytes);
     let parsed = parse_agy_models_efforts(&stdout);
     (!parsed.is_empty()).then_some(parsed)

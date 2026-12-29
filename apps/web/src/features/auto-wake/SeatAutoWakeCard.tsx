@@ -17,6 +17,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
+import { guildNumber } from "../../stores/settingSpecsStore";
 import { GuildSelect, GuildToggle, cx } from "../../ui";
 import { ActiveHoursFields } from "./ActiveHoursFields";
 import {
@@ -57,12 +58,14 @@ export interface SeatAutoWakeCardProps {
 export function SeatAutoWakeCard({ seat, runtime, disabled }: SeatAutoWakeCardProps): ReactElement {
   const project = useGuildStore((state) => state.snapshot?.projects.find((pod) => pod.id === seat.projectId) ?? null);
   const setSeatAutoWake = useGuildStore((state) => state.setSeatAutoWake);
+  const defaultMinutes = useGuildStore((state) => guildNumber(state.settings, "autoWake.defaultMinutes", 120));
   return (
     <AutoWakeCard
       seat={seat}
       project={project}
       runtime={runtime}
       disabled={disabled}
+      defaultMinutes={defaultMinutes}
       onChange={(next) => void setSeatAutoWake(seat.seatId, next)}
     />
   );
@@ -73,12 +76,14 @@ export interface AutoWakeCardProps {
   project: ProjectPod | null;
   runtime: SeatRuntimeSnapshot | null;
   disabled?: boolean;
+  /** Interval of an agent that wakes on its own for the first time. */
+  defaultMinutes?: number;
   onChange: (next: SeatAutoWake) => void;
   /** Fixed clock (tests); the live card ticks on its own. */
   nowMs?: number;
 }
 
-export function AutoWakeCard({ seat, project, runtime, disabled = false, onChange, nowMs }: AutoWakeCardProps): ReactElement {
+export function AutoWakeCard({ seat, project, runtime, disabled = false, defaultMinutes, onChange, nowMs }: AutoWakeCardProps): ReactElement {
   const { t } = useI18n();
   const config = normalizeSeatAutoWake(seat.autoWake);
   const on = config?.enabled === true;
@@ -95,7 +100,7 @@ export function AutoWakeCard({ seat, project, runtime, disabled = false, onChang
             {t("autoWake.title")}
           </span>
         }
-        onChange={(next) => onChange(next ? enabledAutoWake(config) : { ...(config ?? DEFAULT_SEAT_AUTO_WAKE), enabled: false })}
+        onChange={(next) => onChange(next ? enabledAutoWake(config, defaultMinutes) : { ...(config ?? DEFAULT_SEAT_AUTO_WAKE), enabled: false })}
       />
       {on && config ? (
         <AutoWakeBody

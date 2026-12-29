@@ -160,13 +160,18 @@ pub fn clean_peer_text(text: &str, limit: usize) -> String {
 }
 
 pub fn prepare_peer_message(text: &str) -> (String, bool) {
-    let mut text = clean_peer_text(text, PEER_MESSAGE_LIMIT + 1);
-    if text.chars().count() <= PEER_MESSAGE_LIMIT {
+    prepare_peer_message_with_limit(text, PEER_MESSAGE_LIMIT)
+}
+
+pub fn prepare_peer_message_with_limit(text: &str, max_chars: usize) -> (String, bool) {
+    let limit = max_chars.clamp(4_000, 128_000);
+    let mut text = clean_peer_text(text, limit + 1);
+    if text.chars().count() <= limit {
         return (text, false);
     }
     let end = text
         .char_indices()
-        .nth(PEER_MESSAGE_LIMIT - TRUNCATION_MARKER.len())
+        .nth(limit - TRUNCATION_MARKER.len())
         .unwrap()
         .0;
     text.truncate(end);
@@ -537,6 +542,9 @@ pub struct InboxSeat {
     pub busy: bool,
 }
 
+/// Upper bound for per-project wake debounce override in seconds (matches project validation and UI).
+pub const MAX_PROJECT_WAKE_DEBOUNCE_SECONDS: u32 = 300;
+
 #[derive(Debug, Clone, Copy)]
 pub struct DeliveryWindow {
     pub now: DateTime<Utc>,
@@ -545,7 +553,7 @@ pub struct DeliveryWindow {
 
 impl DeliveryWindow {
     pub fn ready_at(self, oldest_ms: i64, last_ms: Option<i64>) -> i64 {
-        let delay = i64::from(self.debounce_seconds.min(120)) * 1000;
+        let delay = i64::from(self.debounce_seconds.min(MAX_PROJECT_WAKE_DEBOUNCE_SECONDS)) * 1000;
         oldest_ms.max(last_ms.unwrap_or(oldest_ms)) + delay
     }
 }
@@ -669,7 +677,7 @@ impl SqliteStore {
             " ORDER BY i.created_at_ms, i.rowid LIMIT 1",
         ))
         .bind(seat)
-        .bind(now - i64::from(window.debounce_seconds.min(120)) * 1000)
+        .bind(now - i64::from(window.debounce_seconds.min(MAX_PROJECT_WAKE_DEBOUNCE_SECONDS)) * 1000)
         .fetch_optional(&mut *tx)
         .await
         .map_err(storage)?
@@ -717,10 +725,26 @@ impl SqliteStore {
         {
             return Ok(Vec::new());
         }
-        sqlx::query_as("DELETE FROM chain_milestones RETURNING root_id, project_id, turns")
-            .fetch_all(&self.pool)
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "DELETE FROM chain_milestones RETURNING root_id, project_id, turns",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        let threshold = self
+            .load_guild_settings()
             .await
-            .map_err(storage)
+            .ok()
+            .map(|s| s.effective_opt_u32("collab.longChainTurns", None))
+            .unwrap_or(Some(50));
+        let Some(t) = threshold else {
+            return Ok(Vec::new());
+        };
+        let t = i64::from(t.clamp(10, 500));
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, turns)| *turns == t || (*turns >= t && *turns % (2 * t) == 0))
+            .collect())
     }
 
     pub async fn claim_inbox_turn(
@@ -1424,7 +1448,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         };
         let now = window.now.timestamp_millis();
-        let delay = i64::from(window.debounce_seconds.min(120)) * 1000;
+        let delay = i64::from(window.debounce_seconds.min(MAX_PROJECT_WAKE_DEBOUNCE_SECONDS)) * 1000;
         let allowed = sqlx::query(
             "INSERT INTO agent_delivery_seats (seat_id, last_steer_ms) VALUES (?, ?)
              ON CONFLICT (seat_id) DO UPDATE SET last_steer_ms = excluded.last_steer_ms
@@ -1801,6 +1825,11 @@ async fn deliver(
     preferred_root: Option<&str>,
 ) -> CoreResult<Vec<InboxItem>> {
     let steer = state == InboxState::Steered;
+    let batch_size = super::devices::load_guild_settings_from(&mut *conn)
+        .await
+        .ok()
+        .map(|s| i64::from(s.effective_u32("collab.batchSize", None).clamp(1, 50)))
+        .unwrap_or(DELIVERY_ITEMS);
     let rows = sqlx::query(concat!(
         "SELECT i.id, i.target_seat_id, i.from_seat_id, i.from_user,
                 COALESCE(sender.display_name, i.sender_name) AS sender_name,
@@ -1814,7 +1843,7 @@ async fn deliver(
         inbox_item_not_stopped_sql!("i", "c"),
         "))
          ORDER BY (i.root_id IS ?) DESC, i.created_at_ms, i.rowid LIMIT ?",
-    )).bind(seat).bind(steer).bind(preferred_root).bind(DELIVERY_ITEMS)
+    )).bind(seat).bind(steer).bind(preferred_root).bind(batch_size)
       .fetch_all(&mut *conn).await.map_err(storage)?;
     let mut chars = 0;
     let mut delivered = Vec::new();

@@ -101,6 +101,82 @@ pub(crate) struct UpdaterState {
     did_shutdown: Arc<AtomicBool>,
 }
 
+impl UpdaterState {
+    /// Installs an already-downloaded, signature-verified update during explicit app quit when
+    /// `desktop.installOnQuit` is enabled. Returns `true` if installation ran (and handled daemon
+    /// shutdown); returns `false` when no ready update exists or verification/install failed
+    /// before shutdown so normal quit can proceed cleanly.
+    pub(crate) async fn install_ready_update_on_quit(&self, daemon: &DaemonHandle) -> bool {
+        let (update, bytes) = {
+            let mut slot = self.inner.lock().await;
+            if slot.downloading {
+                return false;
+            }
+            let Some(update) = slot.update.clone() else {
+                return false;
+            };
+            if slot.downloaded_version.as_deref() != Some(update.version.as_str()) {
+                return false;
+            }
+            let Some(bytes) = slot.downloaded_bytes.take() else {
+                return false;
+            };
+            (update, bytes)
+        };
+
+        if let Err(err) = update.verify(&bytes) {
+            tracing::warn!(
+                version = %update.version,
+                error = %err,
+                "skipping install-on-quit because update signature verification failed"
+            );
+            return false;
+        }
+
+        let version = update.version.clone();
+        self.did_shutdown.store(false, Ordering::SeqCst);
+        let joined = tokio::task::spawn_blocking(move || update.install(&bytes)).await;
+        match joined {
+            Ok(Ok(())) => {
+                #[cfg(not(windows))]
+                {
+                    tracing::info!(
+                        version = %version,
+                        "installed downloaded update on quit; shutting down daemon cleanly"
+                    );
+                    if let Err(err) = daemon.graceful_shutdown().await {
+                        tracing::warn!(
+                            error = %err,
+                            "daemon graceful_shutdown reported an error after install-on-quit"
+                        );
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let _ = (&version, daemon);
+                }
+                true
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    version = %version,
+                    error = %err,
+                    "install-on-quit failed; falling back to normal quit"
+                );
+                self.did_shutdown.load(Ordering::SeqCst)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    version = %version,
+                    error = %err,
+                    "install-on-quit task panicked; falling back to normal quit"
+                );
+                self.did_shutdown.load(Ordering::SeqCst)
+            }
+        }
+    }
+}
+
 fn require_main_window(label: &str) -> Result<(), CoreRejection> {
     if label == "main" {
         return Ok(());

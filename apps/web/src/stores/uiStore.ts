@@ -2,12 +2,13 @@
  * UI shell store: which drawers / modals are open, the Inspector selection, Build Mode draft, and
  * ambient presentation (lighting mood + motion override, mirrored onto `<html>` via `ui/lib/theme`).
  */
-import type { ApprovalId, CampusSnapshot, ObjectId, ProjectId, SeatId } from "@acr/shared-types";
+import type { ApprovalId, CampusSnapshot, HarnessKind, ObjectId, ProjectId, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
 import {
+  btwTabSeatIds,
   buildTab,
   closeAllTabs,
   closeOtherTabs,
@@ -64,6 +65,7 @@ import {
   moodForTime,
 } from "../ui/lib/theme";
 import { useActivityStore } from "./activityStore";
+import { getDevicePref, onDevicePrefChange } from "./devicePrefs";
 import { useChatUnreadStore, visibleDesktopChatThreadKeys } from "./chatUnreadStore";
 import { usePocketStore } from "./pocketChatStore";
 
@@ -71,7 +73,32 @@ export const INSPECTOR_TABS = ["chat", "profile", "subagents", "artifacts", "tre
 export type InspectorTab = (typeof INSPECTOR_TABS)[number];
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
 export type StatsTab = "quotas" | "usage" | "turns" | "approvals" | "context" | "careers";
-export type SettingsTab = "harnesses" | "swarm" | "appearance" | "shortcuts" | "companion" | "data" | "about";
+/** One page of Settings; the CLI pages carry their harness's name. */
+export type SettingsTab =
+  | CliSettingsTab
+  | "defaults"
+  | "teamwork"
+  | "quota"
+  | "trust"
+  | "appearance"
+  | "guild"
+  | "chat"
+  | "code"
+  | "sound"
+  | "shortcuts"
+  | "computer"
+  | "companion"
+  | "data"
+  | "runtime"
+  | "developer"
+  | "about";
+export const CLI_SETTINGS_TABS = ["claude_code", "codex", "acp", "grok"] as const satisfies readonly HarnessKind[];
+export type CliSettingsTab = (typeof CLI_SETTINGS_TABS)[number];
+
+/** The page of this CLI, or the first CLI page for one without its own. */
+export function cliSettingsTab(harness: HarnessKind | null | undefined): CliSettingsTab {
+  return CLI_SETTINGS_TABS.find((tab) => tab === harness) ?? CLI_SETTINGS_TABS[0];
+}
 
 /** Layer 2 of the drag guard: an active seat was dropped onto another pod's station or rug. */
 export interface SeatMoveRequest {
@@ -151,6 +178,8 @@ export interface UiState extends PersistedUi {
   statsTab: StatsTab;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
+  /** Opened without naming a page: a phone then starts at the list of pages. */
+  settingsListFirst: boolean;
   /** Pending new coding desk / carpet awaiting the Project Setup form (null = closed). */
   projectSetupPreview: BuildPlacementPreview | null;
   /** Stable draft ID retained across repositioning when a founding anchor placement fails (P2 #4). */
@@ -272,6 +301,8 @@ export interface UiActions {
 
 export type UiStore = UiState & UiActions;
 
+const moodNow = (): LightingMood => moodForTime(new Date(), getDevicePref("appearance.moodHours"));
+
 function isLightingMood(value: unknown): value is LightingMood {
   return typeof value === "string" && (LIGHTING_MOODS as readonly string[]).includes(value);
 }
@@ -279,7 +310,7 @@ function isLightingMood(value: unknown): value is LightingMood {
 function defaultPersistedUi(): PersistedUi {
   return {
     guildTheme: DEFAULT_GUILD_THEME,
-    lightingMood: moodForTime(),
+    lightingMood: moodNow(),
     lightingAuto: true,
     reduceMotionOverride: null,
     graphicsQuality: DEFAULT_GRAPHICS_QUALITY,
@@ -692,6 +723,14 @@ applyLightingMood(persisted.lightingMood);
 applyMotionPreference(motionPreferenceOf(persisted.reduceMotionOverride));
 applyGraphicsQuality(persisted.graphicsQuality);
 
+type BtwCloseGuard = (seatIds: readonly SeatId[], close: () => void) => void;
+let guardBtwClose: BtwCloseGuard = (_seatIds, close) => close();
+
+/** Asked before the user closes the last `/btw` tab of these seats. */
+export function setBtwCloseGuard(guard: BtwCloseGuard): void {
+  guardBtwClose = guard;
+}
+
 export const useUiStore = create<UiStore>()((set, get) => {
   const setPersisted = (patch: Partial<PersistedUi>): void => {
     set(patch);
@@ -712,6 +751,19 @@ export const useUiStore = create<UiStore>()((set, get) => {
     set((state) => ({
       pocketViewers: [...state.pocketViewers.filter((open) => open.id !== viewer.id && !(section && SECTION_TAB_KINDS.has(open.kind))), viewer],
     }));
+  };
+  /** Closes tabs for the user, who is asked first when that ends a side chat. */
+  const closeTabs = (closeIn: (workbench: WorkbenchState) => WorkbenchState): void => {
+    const close = (): void =>
+      set((state) => {
+        const next = closeIn(state.workbench);
+        return next === state.workbench ? {} : { workbench: next };
+      });
+    const { workbench } = get();
+    const kept = btwTabSeatIds(closeIn(workbench));
+    const ending = [...btwTabSeatIds(workbench)].filter((seatId) => !kept.has(seatId));
+    if (ending.length > 0) guardBtwClose(ending, close);
+    else close();
   };
   return {
   ...persisted,
@@ -735,7 +787,8 @@ export const useUiStore = create<UiStore>()((set, get) => {
   statsOpen: false,
   statsTab: "quotas",
   settingsOpen: false,
-  settingsTab: "harnesses",
+  settingsTab: CLI_SETTINGS_TABS[0],
+  settingsListFirst: false,
   projectSetupPreview: null,
   projectFoundingDraftId: null,
   projectStorageOpen: false,
@@ -916,6 +969,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
         ...SHELL_ALL_RESET,
         settingsOpen: true,
         settingsTab: tab ?? state.settingsTab,
+        settingsListFirst: tab === undefined,
       }));
       return;
     }
@@ -976,7 +1030,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   toggleMinimap: () => setPersisted({ minimapOpen: !get().minimapOpen }),
   setGuildTheme: (guildTheme) => setPersisted({ guildTheme }),
   setLightingMood: (lightingMood) => setPersisted({ lightingMood, lightingAuto: false }),
-  setLightingAuto: (lightingAuto) => setPersisted(lightingAuto ? { lightingAuto, lightingMood: moodForTime() } : { lightingAuto }),
+  setLightingAuto: (lightingAuto) => setPersisted(lightingAuto ? { lightingAuto, lightingMood: moodNow() } : { lightingAuto }),
   setReduceMotionOverride: (reduceMotionOverride) => setPersisted({ reduceMotionOverride }),
   setGraphicsQuality: (graphicsQuality) => setPersisted({ graphicsQuality }),
   setEnterToSend: (enterToSend) => setPersisted({ enterToSend }),
@@ -1046,26 +1100,10 @@ export const useUiStore = create<UiStore>()((set, get) => {
       const next = moveTabToGroup(state.workbench, fromGroupId, tabId, toGroupId, targetIndex);
       return next === state.workbench ? {} : { workbench: next };
     }),
-  closeWorkbenchTab: (groupId, tabId) =>
-    set((state) => {
-      const next = closeTab(state.workbench, groupId, tabId);
-      return next === state.workbench ? {} : { workbench: next };
-    }),
-  closeOtherWorkbenchTabs: (groupId, tabId) =>
-    set((state) => {
-      const next = closeOtherTabs(state.workbench, groupId, tabId);
-      return next === state.workbench ? {} : { workbench: next };
-    }),
-  closeWorkbenchTabsToRight: (groupId, tabId) =>
-    set((state) => {
-      const next = closeTabsToRight(state.workbench, groupId, tabId);
-      return next === state.workbench ? {} : { workbench: next };
-    }),
-  closeAllWorkbenchTabs: (groupId) =>
-    set((state) => {
-      const next = closeAllTabs(state.workbench, groupId);
-      return next === state.workbench ? {} : { workbench: next };
-    }),
+  closeWorkbenchTab: (groupId, tabId) => closeTabs((workbench) => closeTab(workbench, groupId, tabId)),
+  closeOtherWorkbenchTabs: (groupId, tabId) => closeTabs((workbench) => closeOtherTabs(workbench, groupId, tabId)),
+  closeWorkbenchTabsToRight: (groupId, tabId) => closeTabs((workbench) => closeTabsToRight(workbench, groupId, tabId)),
+  closeAllWorkbenchTabs: (groupId) => closeTabs((workbench) => closeAllTabs(workbench, groupId)),
   setWorkbenchHosted: (hosted) => set((state) => (state.workbenchHosted === hosted ? {} : { workbenchHosted: hosted })),
   setPocketHosted: (hosted) => set({ pocketHosted: hosted, pocketViewers: NO_VIEWERS }),
   closePocketViewer: () => set((state) => ({ pocketViewers: state.pocketViewers.slice(0, -1) })),
@@ -1122,12 +1160,20 @@ export const useUiStore = create<UiStore>()((set, get) => {
 if (typeof window !== "undefined") {
   const clock = window.setInterval(() => {
     const { lightingAuto, lightingMood } = useUiStore.getState();
-    const next = moodForTime();
+    const next = moodNow();
     if (!lightingAuto || next === lightingMood) return;
     if (!prefersReducedMotion()) fadeIntoNextMood();
     useUiStore.setState({ lightingMood: next });
   }, 60_000);
-  import.meta.hot?.dispose(() => window.clearInterval(clock));
+  const stopMoodHours = onDevicePrefChange("appearance.moodHours", () => {
+    const { lightingAuto, lightingMood } = useUiStore.getState();
+    const next = moodNow();
+    if (lightingAuto && next !== lightingMood) useUiStore.setState({ lightingMood: next });
+  });
+  import.meta.hot?.dispose(() => {
+    window.clearInterval(clock);
+    stopMoodHours();
+  });
 }
 
 // Mirror ambient presentation onto <html> whenever theme, mood, or motion preference changes.

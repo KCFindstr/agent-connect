@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-close-btw"
+description = "Enables the close_btw command without any pre-configured scope."
+commands.allow = ["close_btw"]
+
+[[permission]]
+identifier = "deny-close-btw"
+description = "Denies the close_btw command without any pre-configured scope."
+commands.deny = ["close_btw"]

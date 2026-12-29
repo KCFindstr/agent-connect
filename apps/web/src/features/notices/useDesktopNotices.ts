@@ -40,6 +40,7 @@ import {
   useUiStore,
   type ParsedChatThreadKey,
 } from "../../stores";
+import { getDevicePref } from "../../stores/devicePrefs";
 import { getClient } from "../../stores/guild/support";
 import type { NoticeKind } from "../../stores/noticeChoices";
 import { isNoticeOn, isReplyAlertOn } from "../../stores/noticeChoices";
@@ -152,6 +153,12 @@ export function turnNoticeTarget(
   return { seatId, threadKey: seatThreadKey(seatId) };
 }
 
+/** Shown over a focused window too when asked for. A browser still waiting for permission is not prompted by a notice. */
+function showsInForeground(): boolean {
+  if (!getDevicePref("notice.foreground")) return false;
+  return isTauriAvailable() || (typeof Notification !== "undefined" && Notification.permission === "granted");
+}
+
 function show(kind: NoticeKind, title: string, body: string, target?: NoticeTarget): void {
   if (!isNoticeOn(kind) || !useGuildStore.getState().capabilities.desktopNotifications) return;
   void getClient()
@@ -159,6 +166,7 @@ function show(kind: NoticeKind, title: string, body: string, target?: NoticeTarg
       kind,
       title,
       body,
+      ...(showsInForeground() ? { force: true } : {}),
       ...(target?.seatId ? { seatId: target.seatId } : {}),
       ...(target?.approvalId ? { approvalId: target.approvalId } : {}),
       ...(target?.threadKey ? { threadKey: target.threadKey } : {}),

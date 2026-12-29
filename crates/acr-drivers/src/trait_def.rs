@@ -97,7 +97,7 @@ impl DriverDeltaSender {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PromptFile {
     pub file: acr_core::policy::PromptAttachment,
     pub path: std::path::PathBuf,
@@ -285,6 +285,41 @@ pub trait AgentDriver: Send + Sync {
         )
     }
 
+    async fn read_provider_usage_with_quota(
+        &self,
+    ) -> (
+        acr_core::history::ProviderUsage,
+        Vec<acr_core::harness_health::HarnessQuotaWindow>,
+    ) {
+        (self.read_provider_usage().await, Vec::new())
+    }
+
+    /// Returns the most recently observed banked reset credits without spawning a CLI.
+    async fn cached_quota_resets(&self) -> Option<acr_core::quota_resets::QuotaResets> {
+        None
+    }
+
+    /// Clears any passively cached banked reset inventory on this driver.
+    fn clear_cached_quota_resets(&self) {}
+
+    /// Reads banked usage-limit reset credits from the CLI if supported (read-only).
+    /// Returns `None` when this CLI exposes no banked reset inventory.
+    async fn read_quota_resets(&self) -> Option<acr_core::quota_resets::QuotaResets> {
+        None
+    }
+
+    /// Redeems one banked usage-limit reset on behalf of the user.
+    /// Must NEVER auto-retry when the CLI response is ambiguous (`UseQuotaResetOutcome::Unknown`).
+    async fn use_quota_reset(
+        &self,
+        _credit_id: Option<&str>,
+        _idempotency_key: &str,
+    ) -> DriverResult<acr_core::quota_resets::UseQuotaResetResult> {
+        Err(crate::protocol::DriverError::Unsupported(
+            "this CLI does not support redeeming banked quota resets".into(),
+        ))
+    }
+
     async fn claude_rewind_parent(
         &self,
         _session: &str,
@@ -332,17 +367,30 @@ pub trait AgentDriver: Send + Sync {
     /// Release any per-conversation helper after a session is discarded.
     async fn forget_predictions(&self, _seat_id: &str) {}
 
-    /// Executes a single-turn, read-only ephemeral `/btw` side question concurrently with any
-    /// active lead session. Harnesses that do not support `/btw` return `DriverError::Unsupported`.
-    async fn run_btw(
+    /// Opens a kept-alive, strictly read-only ephemeral `/btw` fork session supporting multi-turn
+    /// follow-up questions concurrently with any active lead session.
+    async fn open_btw_session(
         &self,
-        _req: crate::btw::BtwDriverRequest,
-        _events: mpsc::Sender<crate::btw::BtwDriverEvent>,
-        _cancel: watch::Receiver<bool>,
-    ) -> DriverResult<()> {
+        _req: crate::btw::BtwSessionOpenRequest,
+    ) -> DriverResult<std::sync::Arc<dyn crate::btw::BtwSession>> {
         Err(crate::protocol::DriverError::Unsupported(
             "Ephemeral /btw side questions are not supported by this harness".into(),
         ))
+    }
+
+    /// Executes a single-turn, read-only ephemeral `/btw` side question concurrently with any
+    /// active lead session. Delegates to [`open_btw_session`].
+    async fn run_btw(
+        &self,
+        req: crate::btw::BtwDriverRequest,
+        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        cancel: watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        let (open_req, turn_req) = req.into_open_and_turn(std::time::Duration::from_secs(120));
+        let session = self.open_btw_session(open_req).await?;
+        let res = session.ask(turn_req, events, cancel).await;
+        session.close().await;
+        res
     }
 }
 

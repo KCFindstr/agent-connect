@@ -335,8 +335,9 @@ impl WorldToolHandler {
                     .and_then(Value::as_str)
                     .filter(|emotion| EMOTIONS.contains(emotion))
                     .map(ToString::to_string);
-                self.store
-                    .record_room_event(
+                let (_, prune_warn) = self
+                    .store
+                    .record_room_event_reporting_prune_error(
                         &seat.seat_id,
                         &seat.display_name,
                         &seat.project_id,
@@ -346,6 +347,13 @@ impl WorldToolHandler {
                         },
                     )
                     .await?;
+                if let Some(error) = prune_warn {
+                    tracing::warn!(
+                        seat_id = %seat.seat_id,
+                        %error,
+                        "could not read guild settings for retention.worldEvents; skipped room-event pruning"
+                    );
+                }
                 let _ = self.events_tx.send(DaemonEvent::SeatSpeechBubble {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
@@ -376,14 +384,22 @@ impl WorldToolHandler {
                 if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Emote) {
                     return Ok(denied);
                 }
-                self.store
-                    .record_room_event(
+                let (_, prune_warn) = self
+                    .store
+                    .record_room_event_reporting_prune_error(
                         &seat.seat_id,
                         &seat.display_name,
                         &seat.project_id,
                         NewRoomEvent::Emote(emote.clone()),
                     )
                     .await?;
+                if let Some(error) = prune_warn {
+                    tracing::warn!(
+                        seat_id = %seat.seat_id,
+                        %error,
+                        "could not read guild settings for retention.worldEvents; skipped room-event pruning"
+                    );
+                }
                 let _ = self.events_tx.send(DaemonEvent::SeatEmote {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
@@ -424,14 +440,22 @@ impl WorldToolHandler {
                 if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Move) {
                     return Ok(denied);
                 }
-                self.store
-                    .record_room_event(
+                let (_, prune_warn) = self
+                    .store
+                    .record_room_event_reporting_prune_error(
                         &seat.seat_id,
                         &seat.display_name,
                         &seat.project_id,
                         NewRoomEvent::Move(target.clone()),
                     )
                     .await?;
+                if let Some(error) = prune_warn {
+                    tracing::warn!(
+                        seat_id = %seat.seat_id,
+                        %error,
+                        "could not read guild settings for retention.worldEvents; skipped room-event pruning"
+                    );
+                }
                 let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),

@@ -1,21 +1,15 @@
-/**
- * Pinned project artifacts pane on the Guild Whiteboard, backed by the shared `ArtifactList`.
- */
+/** The project's artifacts on the Guild Whiteboard. */
 import type { ReactElement } from "react";
 
-import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
-import { ArtifactList } from "../shared/ArtifactCard";
+import { ArtifactBrowser } from "../shared/ArtifactBrowser";
+
+const NO_ARTIFACTS: WhiteboardSnapshot["artifacts"] = [];
 
 export function PinnedArtifactsPane({ board }: { board: WhiteboardSnapshot | undefined }): ReactElement {
-  const { t } = useI18n();
   return (
     <div data-scroll-id="wb-artifacts" className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
-      <ArtifactList
-        artifacts={board?.artifacts ?? []}
-        emptyMessage={t("whiteboard.artifacts.empty")}
-        ariaLabel={t("whiteboard.pane.artifacts")}
-      />
+      <ArtifactBrowser artifacts={board?.artifacts ?? NO_ARTIFACTS} />
     </div>
   );
 }

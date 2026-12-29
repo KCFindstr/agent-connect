@@ -199,13 +199,48 @@ pub fn build_turn_sandbox_policy(
     canonical_cwd: &str,
     configured_network_access: bool,
 ) -> Value {
+    build_turn_sandbox_policy_with_options(
+        mode,
+        canonical_cwd,
+        configured_network_access,
+        crate::runtime_settings::CodexSandboxNetwork::ApprovalMode,
+        &[],
+    )
+}
+
+pub fn build_turn_sandbox_policy_with_options(
+    mode: ApprovalMode,
+    canonical_cwd: &str,
+    configured_network_access: bool,
+    network_override: crate::runtime_settings::CodexSandboxNetwork,
+    extra_writable_roots: &[std::path::PathBuf],
+) -> Value {
+    use crate::runtime_settings::CodexSandboxNetwork;
     match mode {
         ApprovalMode::FullControl => json!({ "type": "dangerFullAccess" }),
-        ApprovalMode::Manual | ApprovalMode::AutoWorkspace | ApprovalMode::Smart => json!({
-            "type": "workspaceWrite",
-            "writableRoots": [canonical_cwd],
-            "networkAccess": configured_network_access && mode != ApprovalMode::Manual,
-        }),
+        ApprovalMode::Manual | ApprovalMode::AutoWorkspace | ApprovalMode::Smart => {
+            let network = match network_override {
+                CodexSandboxNetwork::ApprovalMode => {
+                    configured_network_access && mode != ApprovalMode::Manual
+                }
+                CodexSandboxNetwork::Allow => true,
+                CodexSandboxNetwork::Deny => false,
+            };
+            let mut roots = vec![canonical_cwd.to_owned()];
+            for extra in extra_writable_roots {
+                if extra.is_absolute() {
+                    let s = extra.to_string_lossy().into_owned();
+                    if !s.is_empty() && !roots.iter().any(|existing| existing == &s) {
+                        roots.push(s);
+                    }
+                }
+            }
+            json!({
+                "type": "workspaceWrite",
+                "writableRoots": roots,
+                "networkAccess": network,
+            })
+        }
     }
 }
 
@@ -551,13 +586,42 @@ pub struct CollabAgentState {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexRateLimitsEnvelope {
     pub ordinary_usage_allowed: Option<bool>,
     pub rate_limits: Option<CodexRateLimitSnapshot>,
     #[serde(default, deserialize_with = "quota::nullable_limits")]
     pub rate_limits_by_limit_id: HashMap<String, CodexRateLimitSnapshot>,
+    #[serde(default)]
+    pub rate_limit_reset_credits: Option<CodexRateLimitResetCreditsSummary>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexRateLimitResetCreditsSummary {
+    #[serde(default)]
+    pub available_count: i64,
+    #[serde(default)]
+    pub credits: Option<Vec<CodexRateLimitResetCredit>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexRateLimitResetCredit {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub reset_type: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub granted_at: Option<i64>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -581,7 +645,7 @@ pub struct CodexRateLimitWindow {
     pub resets_at: Option<i64>,
 }
 
-mod quota;
+pub(crate) mod quota;
 mod turns;
 pub use quota::{quota_events_from_codex, quota_events_from_codex_stateful};
 
@@ -658,6 +722,8 @@ pub struct CodexNormalizerState {
     /// Server requests this driver doesn't handle, to be answered with "method not found" so
     /// Codex doesn't wait on them. Bounded; the session drains it after each frame.
     pub unhandled_server_requests: Vec<NativeRequestId>,
+    /// Configured cap on retained idle collab child threads (`cli.maxIdleSubagents`, default `MAX_IDLE_COLLAB_CHILDREN`).
+    pub max_idle_collab_children: Option<usize>,
 }
 
 impl CodexNormalizerState {
@@ -775,8 +841,12 @@ impl CodexNormalizerState {
     pub(crate) fn mark_collab_child_idle(&mut self, child_id: &str) -> Vec<String> {
         self.idle_collab_threads.retain(|id| id != child_id);
         self.idle_collab_threads.push_back(child_id.to_owned());
+        let max_idle = self
+            .max_idle_collab_children
+            .unwrap_or(MAX_IDLE_COLLAB_CHILDREN)
+            .clamp(1, 64);
         let mut evicted = Vec::new();
-        while self.idle_collab_threads.len() > MAX_IDLE_COLLAB_CHILDREN {
+        while self.idle_collab_threads.len() > max_idle {
             if let Some(oldest) = self.idle_collab_threads.pop_front() {
                 if oldest != child_id {
                     evicted.push(oldest);

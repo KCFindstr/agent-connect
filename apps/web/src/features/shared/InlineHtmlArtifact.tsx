@@ -17,7 +17,7 @@ import { toDaemonClientError } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { GuildMenuEntry } from "../../ui";
-import { GuildModal, GuildOverflowMenu, cx, pushToast } from "../../ui";
+import { GuildModal, GuildOverflowMenu, pushToast } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
 import type { PreviewMode as HtmlViewMode } from "./documentPreview";
 import type { InlineHtmlFrameOptions, InlineHtmlTheme } from "./artifactSandbox";
@@ -410,9 +410,6 @@ export function InlineHtmlArtifact({
     { kind: "separator", id: "sep-copy" },
     { id: "copyContents", label: t("richMenu.copyContents"), icon: <Copy size={13} className="text-oak" />, onSelect: () => copyToClipboard(code) },
   );
-  // Quiet until the embed is hovered, holds keyboard focus or has its menu open; always shown on touch-only coarse devices.
-  const revealOnInteract =
-    "pointer-events-none opacity-0 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100 transition-opacity duration-150 group-hover/html:pointer-events-auto group-hover/html:opacity-100 group-focus-within/html:pointer-events-auto group-focus-within/html:opacity-100 [@media(hover:none)_and_(pointer:coarse)]:pointer-events-auto [@media(hover:none)_and_(pointer:coarse)]:opacity-100";
 
   return (
     <section
@@ -422,7 +419,7 @@ export function InlineHtmlArtifact({
         if (event.pointerType !== "touch") setHovered(true);
       }}
       onPointerLeave={() => setHovered(false)}
-      className="group/html relative min-w-0 bg-transparent"
+      className="pcr-quiet-host relative min-w-0 bg-transparent"
     >
       {expanded ? (
         <>
@@ -432,11 +429,8 @@ export function InlineHtmlArtifact({
             <div
               role="toolbar"
               aria-label={title}
-              className={cx(
-                "flex items-center gap-0.5 rounded-lg bg-parchment-elevated/95 p-0.5 shadow-xs backdrop-blur-xs",
-                revealOnInteract,
-                hovered && "pointer-events-auto opacity-100",
-              )}
+              data-shown={hovered || undefined}
+              className="pcr-quiet flex items-center gap-0.5 rounded-lg bg-parchment-elevated/95 p-0.5 shadow-xs backdrop-blur-xs"
             >
               <PreviewModeTabs mode={mode} onChange={setMode} />
               <GuildOverflowMenu label={t("richMenu.more")} items={menu} />

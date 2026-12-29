@@ -600,6 +600,7 @@
   }
   /* Full-screen workbench and maximized drawers fill edge-to-edge without chamfered corners. */
   :root[data-guild-theme="cyberpunk"] .pcr-panel.rounded-none {
+    --cy-fill-paint: var(--cy-fill-sheet);
     --cy-tl: 0px;
     --cy-tr: 0px;
     --cy-br: 0px;
@@ -2128,11 +2129,12 @@
     box-shadow: 0 16px 32px -16px rgb(0 2 10 / 0.85);
   }
 
-  /* Pocket deck bars are full-bleed: no chamfer layers, luminous rails instead */
-  :root[data-guild-theme="cyberpunk"] .pcr-panel.rounded-none::before {
+  /* Pocket deck bars are full-bleed: no chamfer layers, luminous rails instead. Full-screen panels are
+   * square too, but those layers are their only background, so they keep them. */
+  :root[data-guild-theme="cyberpunk"] :is(header, nav).pcr-panel.rounded-none::before {
     display: none;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-panel.rounded-none::after {
+  :root[data-guild-theme="cyberpunk"] :is(header, nav).pcr-panel.rounded-none::after {
     display: none;
   }
 
@@ -3310,9 +3312,9 @@
    *     TransportModeCard, Graphics Quality cards, ApprovalPolicyCard, callout notes, check badges).
    *     Controls that carry their own selected look (filter pills, badges, buttons) are left out.
    * ========================================================================== */
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-pill,
-  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)),
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)) {
+  :root[data-guild-theme="cyberpunk"] :is(.pcr-filter-pill, .pcr-segment),
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-segment, .pcr-badge, .pcr-btn)),
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-segment, .pcr-badge, .pcr-btn)) {
     border-width: 1px;
     border-radius: 2px;
     border-color: rgb(0 240 255 / 0.34);
@@ -3327,17 +3329,17 @@
       box-shadow 140ms ease,
       background-color 120ms ease;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-pill:hover:not([aria-checked="true"], [aria-pressed="true"]),
-  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)):hover:not([aria-checked="true"]):not(:disabled),
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn)):hover:not([aria-checked="true"]):not(:disabled) {
+  :root[data-guild-theme="cyberpunk"] :is(.pcr-filter-pill, .pcr-segment):hover:not([aria-checked="true"], [aria-pressed="true"]),
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-segment, .pcr-badge, .pcr-btn)):hover:not([aria-checked="true"]):not(:disabled),
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-segment, .pcr-badge, .pcr-btn)):hover:not([aria-checked="true"]):not(:disabled) {
     translate: none;
     border-color: rgb(0 240 255 / 0.65);
     box-shadow:
       inset 0 0 0 1px rgb(0 240 255 / 0.16),
       0 0 14px -6px rgb(0 240 255 / 0.5);
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn))[aria-checked="true"],
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-badge, .pcr-btn))[aria-checked="true"] {
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-segment, .pcr-badge, .pcr-btn))[aria-checked="true"],
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:where(:not(.pcr-filter-pill, .pcr-segment, .pcr-badge, .pcr-btn))[aria-checked="true"] {
     scale: none;
     border-color: var(--cy-cyan-hi);
     background:
@@ -3350,8 +3352,8 @@
       inset 3px 0 0 var(--cy-cyan-hi),
       0 0 18px -6px rgb(0 240 255 / 0.65);
   }
-  /* Filter pills lock like the tabs beside them: tone wash, tone rim, and a beam along the bottom edge. */
-  :root[data-guild-theme="cyberpunk"] .pcr-filter-pill:is([aria-checked="true"], [aria-pressed="true"]) {
+  /* Filter pills and segments lock like the tabs beside them: tone wash, tone rim, and a beam along the bottom edge. */
+  :root[data-guild-theme="cyberpunk"] :is(.pcr-filter-pill, .pcr-segment):is([aria-checked="true"], [aria-pressed="true"]) {
     border-color: color-mix(in srgb, var(--tone-hi) 70%, transparent);
     background:
       linear-gradient(var(--tone-hi), var(--tone-hi)) center bottom / 100% 2px no-repeat,
@@ -3359,6 +3361,129 @@
       linear-gradient(180deg, var(--tone-wash) 0%, var(--tone-wash-2) 100%);
     color: var(--tone-on);
     box-shadow: none;
+  }
+  /* The neutral tone is as dark as an unlocked pill, so a locked one takes ice white instead. */
+  :root[data-guild-theme="cyberpunk"] .pcr-filter-pill.pcr-tone-neutral:is([aria-checked="true"], [aria-pressed="true"]) {
+    --tone-hi: #e8f4ff;
+    --tone: #8fa8cc;
+    --tone-on: #ffffff;
+    --tone-wash: #2f4268;
+    --tone-wash-2: #1f2d4a;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-segments {
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-stepper {
+    border: 1px solid rgb(0 240 255 / 0.4);
+    border-radius: 2px;
+    background: #08101f;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-stepper:has(input:focus-visible) {
+    border-color: var(--cy-cyan-hi);
+    box-shadow: 0 0 14px -4px rgb(0 240 255 / 0.65);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-stepper-btn {
+    background: rgb(0 240 255 / 0.1);
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-stepper-btn:hover:not(:disabled) {
+    background: rgb(0 240 255 / 0.24);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-stepper-btn:disabled {
+    background: rgb(0 240 255 / 0.04);
+    color: rgb(143 168 204 / 0.4);
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-zones-bar {
+    border: 1px solid rgb(0 240 255 / 0.4);
+    border-radius: 0;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-zones-part {
+    background:
+      repeating-linear-gradient(90deg, rgb(5 8 16 / 0.55) 0 1px, transparent 1px 8px),
+      linear-gradient(180deg, color-mix(in srgb, var(--tone) 62%, #060b18), color-mix(in srgb, var(--tone) 30%, #060b18));
+    opacity: 1;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-zones-handle::-webkit-slider-thumb {
+    border: 0;
+    border-radius: 0;
+    background: linear-gradient(180deg, #ffffff, var(--cy-cyan-hi));
+    box-shadow: none;
+    clip-path: polygon(0 0, 100% 0, 100% 24%, 62% 38%, 62% 62%, 100% 76%, 100% 100%, 0 100%, 0 76%, 38% 62%, 38% 38%, 0 24%);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-zones-handle::-moz-range-thumb {
+    border: 0;
+    border-radius: 0;
+    background: linear-gradient(180deg, #ffffff, var(--cy-cyan-hi));
+    box-shadow: none;
+    clip-path: polygon(0 0, 100% 0, 100% 24%, 62% 38%, 62% 62%, 100% 76%, 100% 100%, 0 100%, 0 76%, 38% 62%, 38% 38%, 0 24%);
+  }
+
+  /* Switch tiles: a dark cell that powers up, with the beam along its left edge. */
+  :root[data-guild-theme="cyberpunk"] .pcr-tile {
+    border: 1px solid rgb(143 168 204 / 0.26);
+    border-radius: 2px;
+    background: rgb(8 16 31 / 0.72);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tile:hover:not([data-disabled]) {
+    border-color: rgb(0 240 255 / 0.55);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tile[data-on] {
+    border-color: rgb(0 240 255 / 0.5);
+    background:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) left / 2px 100% no-repeat,
+      linear-gradient(90deg, rgb(0 240 255 / 0.15), rgb(0 240 255 / 0.03) 55%, transparent),
+      rgb(8 16 31 / 0.72);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tile-icon {
+    border-radius: 0;
+    background: rgb(143 168 204 / 0.12);
+    clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tile[data-on] .pcr-tile-icon {
+    background: rgb(0 240 255 / 0.2);
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-setting-note {
+    border-radius: 0;
+    background: rgb(255 209 102 / 0.16);
+    color: #ffd166;
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-tags {
+    border: 1px solid rgb(0 240 255 / 0.4);
+    border-radius: 2px;
+    background: #08101f;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tags:focus-within {
+    border-color: var(--cy-cyan-hi);
+    box-shadow: 0 0 14px -4px rgb(0 240 255 / 0.65);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tag {
+    border-radius: 0;
+    border-color: rgb(0 240 255 / 0.35);
+    background: rgb(0 240 255 / 0.1);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tag-remove {
+    border-radius: 0;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-folders {
+    border: 1px solid rgb(0 240 255 / 0.26);
+    border-radius: 2px;
+    background: rgb(8 16 31 / 0.72);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-folders > li + li {
+    border-color: rgb(0 240 255 / 0.16);
+  }
+  :root[data-guild-theme="cyberpunk"] :is(.pcr-sketch-page, .pcr-sketch-line) {
+    border-radius: 0;
   }
   /* Keep project hover dossier & coin cards sharp & angular in Cyberpunk too. */
   :root[data-guild-theme="cyberpunk"] .pcr-project-tag-card,

@@ -26,6 +26,7 @@ import { useMemo, useState } from "react";
 import type { TranslateFn, TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useUserName } from "../../stores";
+import { useDevicePref } from "../../stores/devicePrefs";
 import type { ChatToolCallEntry, ToolCallStatus } from "../../services";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx } from "../../ui";
@@ -312,6 +313,7 @@ function RenderedOutputBlock({ output, t }: { output: ParsedToolOutput; t: Trans
 export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEntry; compact?: boolean }): ReactElement {
   const { t } = useI18n();
   const userName = useUserName();
+  const expandTools = useDevicePref("chat.expandTools");
   const [showRaw, setShowRaw] = useState(false);
 
   const parsed = useMemo(
@@ -454,6 +456,7 @@ export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEn
 
   return (
     <Collapsible
+      defaultOpen={expandTools}
       compact={compact}
       header={
         <>

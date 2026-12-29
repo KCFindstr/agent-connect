@@ -9,6 +9,7 @@
  * - Automatic fade-out & suspend when `document.visibilityState === "hidden"`, resuming when visible.
  */
 import type { GuildTheme, LightingMood } from "../ui/lib/theme";
+import { getDevicePref, onDevicePrefChange } from "../stores/devicePrefs";
 import { DEFAULT_GUILD_THEME } from "../ui/lib/theme";
 
 export const AMBIENT_STORAGE_KEY = "acr.audio.ambient";
@@ -321,7 +322,7 @@ function getAudioContextCtor(): typeof AudioContext | null {
 
 function isDocumentHidden(): boolean {
   if (typeof document === "undefined") return false;
-  return document.visibilityState === "hidden";
+  return document.visibilityState === "hidden" && !getDevicePref("sound.ambientHidden");
 }
 
 function clearPendingSuspend(): void {
@@ -702,16 +703,21 @@ function handleVisibilityChange(): void {
   }
 }
 
+let stopHiddenPref: (() => void) | null = null;
+
 function armVisibility(): void {
   if (visibilityArmed || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
   visibilityArmed = true;
   document.addEventListener("visibilitychange", handleVisibilityChange);
+  stopHiddenPref = onDevicePrefChange("sound.ambientHidden", handleVisibilityChange);
 }
 
 function disarmVisibility(): void {
   if (!visibilityArmed || typeof document === "undefined" || typeof document.removeEventListener !== "function") return;
   visibilityArmed = false;
   document.removeEventListener("visibilitychange", handleVisibilityChange);
+  stopHiddenPref?.();
+  stopHiddenPref = null;
 }
 
 function handleUnlockGesture(): void {

@@ -201,9 +201,11 @@ export function normalizeSeatAutoWake(value: unknown): SeatAutoWake | null {
   };
 }
 
-/** The config a toggle-on saves: the kept schedule when there is one, else the default. */
-export function enabledAutoWake(stored: SeatAutoWake | null | undefined): SeatAutoWake {
-  return stored ? { ...stored, enabled: true } : DEFAULT_SEAT_AUTO_WAKE;
+/** The config a toggle-on saves: the kept schedule when there is one, else the default at `minutes`. */
+export function enabledAutoWake(stored: SeatAutoWake | null | undefined, minutes?: number): SeatAutoWake {
+  if (stored) return { ...stored, enabled: true };
+  if (minutes === undefined) return DEFAULT_SEAT_AUTO_WAKE;
+  return { ...DEFAULT_SEAT_AUTO_WAKE, schedule: { kind: "interval", minutes: clampIntervalMinutes(minutes) } };
 }
 
 // ── Eligibility ─────────────────────────────────────────────────────────────

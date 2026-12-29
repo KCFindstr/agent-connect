@@ -216,7 +216,13 @@ impl SqliteStore {
         principal: &Principal,
         query: &SearchQuery,
     ) -> CoreResult<SearchPage> {
-        self.search_history_with_budget(principal, query, Duration::from_millis(500))
+        let secs = self
+            .load_guild_settings()
+            .await
+            .ok()
+            .map(|s| s.effective_f64("history.searchSeconds", None).clamp(0.25, 10.0))
+            .unwrap_or(0.5);
+        self.search_history_with_budget(principal, query, Duration::from_secs_f64(secs))
             .await
     }
 

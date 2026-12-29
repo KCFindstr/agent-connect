@@ -8,7 +8,7 @@ import { captureScopeOrigin, getClient, isScopeOriginActive } from "./guild/supp
 import { useGuildStore } from "./guildStore";
 import { useHarnessHealth } from "./harnessHealthStore";
 import { useSetupWizard } from "./setupWizardStore";
-import { useUiStore } from "./uiStore";
+import { CLI_SETTINGS_TABS, useUiStore } from "./uiStore";
 
 const DRIFT_STORAGE_KEY = "acr.harness.driftSeen.v1";
 const DRIFT_KEPT = 12;
@@ -38,7 +38,7 @@ function announceDrift(health: readonly HarnessHealth[]): void {
   }
   // Setup and the CLI settings already list the version next to the CLI.
   const ui = useUiStore.getState();
-  if (useSetupWizard.getState().open || (ui.settingsOpen && ui.settingsTab === "harnesses")) return;
+  if (useSetupWizard.getState().open || (ui.settingsOpen && CLI_SETTINGS_TABS.some((tab) => tab === ui.settingsTab))) return;
   for (const item of fresh) {
     pushToast({
       tone: "info",

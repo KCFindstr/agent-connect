@@ -8,7 +8,7 @@ import type { LucideIcon } from "lucide-react";
 import { AtSign, ClipboardCopy, Copy, ExternalLink, Eye, FolderOpen, Link, SquareArrowOutUpRight, SquareTerminal } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
-import { toDaemonClientError } from "../../services";
+import { rejectionMessage, toDaemonClientError } from "../../services";
 import type { TransportCapabilities, TransportMode } from "../../services/types";
 import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
@@ -205,7 +205,7 @@ export async function runRichMenuAction(
         try {
           await getClient().openPromptAttachment(target.attachment.attachmentId);
         } catch (error) {
-          pushToast({ tone: "warning", title: target.attachment.name, message: toDaemonClientError(error).message });
+          pushToast({ tone: "warning", title: target.attachment.name, message: rejectionMessage(toDaemonClientError(error)) });
         }
       }
       return;

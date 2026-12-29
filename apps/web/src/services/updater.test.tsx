@@ -358,7 +358,6 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
     <AppUpdateSectionView
       currentVersion="0.1.0"
       canCheckUpdates
-      autoCheckEnabled
       checking={false}
       result={{
         status: "up_to_date",
@@ -370,7 +369,6 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
       locale="en"
       t={enT}
       onCheckForUpdates={noop}
-      onToggleAutoCheck={noop}
       onOpenTrustedUrl={noop}
     />,
   );
@@ -382,13 +380,11 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
     <AppUpdateSectionView
       currentVersion="0.1.0"
       canCheckUpdates
-      autoCheckEnabled
       checking={false}
       result={cleanAvailable}
       locale="en"
       t={enT}
       onCheckForUpdates={noop}
-      onToggleAutoCheck={noop}
       onOpenTrustedUrl={noop}
     />,
   );
@@ -404,8 +400,6 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
     <AppUpdateSectionView
       currentVersion="0.1.0"
       canCheckUpdates
-      autoCheckEnabled
-      autoDownloadEnabled
       checking={false}
       result={{ ...cleanAvailable, canAutoInstall: true }}
       downloadPhase="ready"
@@ -417,9 +411,6 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
       locale="en"
       t={enT}
       onCheckForUpdates={noop}
-      onToggleAutoCheck={noop}
-      onToggleAutoDownload={noop}
-      onChangeCheckInterval={noop}
       onDownloadUpdate={noop}
       onInstallUpdate={noop}
       onOpenTrustedUrl={noop}
@@ -428,15 +419,11 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
   assert(aboutReadyAuto.includes("Restart to update v0.2.0"), "About section shows Restart to update button when ready");
   assert(aboutReadyAuto.includes("Could not reach GitHub Releases"), "About section surfaces transient recheck error while keeping Restart button");
   assert(aboutReadyAuto.includes("2 agent(s) are currently working"), "About section warns when agents are active");
-  assert(aboutReadyAuto.includes("Download updates automatically"), "About section renders auto-download toggle");
-  assert(aboutReadyAuto.includes("Periodic background checks"), "About section renders check interval selector");
-  assert(aboutReadyAuto.includes("Every 6 hours"), "About section renders interval options");
 
   const aboutNotPublishedZh = renderToStaticMarkup(
     <AppUpdateSectionView
       currentVersion="0.1.0"
       canCheckUpdates
-      autoCheckEnabled
       checking={false}
       result={{
         status: "unavailable",
@@ -447,14 +434,12 @@ export async function runUpdaterTests(): Promise<{ passed: number }> {
       locale="zh-CN"
       t={zhT}
       onCheckForUpdates={noop}
-      onToggleAutoCheck={noop}
       onOpenTrustedUrl={noop}
     />,
   );
   assert(aboutNotPublishedZh.includes("应用更新"), "zh-CN About section renders localized heading");
   assert(aboutNotPublishedZh.includes("尚未发布"), "zh-CN About section renders unpublished repo explanation");
   assert(aboutNotPublishedZh.includes("检查更新"), "zh-CN About section renders localized check button");
-  assert(aboutNotPublishedZh.includes("启动时自动检查更新"), "zh-CN About section renders auto-check toggle");
   passed += 1;
 
   return { passed };

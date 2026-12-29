@@ -65,24 +65,35 @@ use crate::worktree::WorktreeManager;
 
 mod workspace_launch;
 use workspace_launch::{
-    is_default_app_open_allowed, is_workspace_root_rel_path, open_workspace_root_in_editor,
-    open_workspace_root_in_explorer, open_workspace_root_in_terminal, reveal_workspace_path,
-    validate_workspace_root_dir,
+    is_default_app_open_allowed, is_workspace_root_rel_path,
+    open_workspace_root_in_editor_with_prefs, open_workspace_root_in_explorer,
+    open_workspace_root_in_terminal_with_prefs, reveal_workspace_path, validate_workspace_root_dir,
+    WorkspaceLaunchPreferences,
 };
 
-/// Maximum allowed size (10 MiB) for a user-uploaded whiteboard artifact.
+/// Maximum allowed size (10 MiB) for a user-uploaded whiteboard artifact by default.
 pub const MAX_UPLOADED_ARTIFACT_BYTES: u64 = 10 * 1024 * 1024;
-/// Upper bound on base64-encoded payload length for `MAX_UPLOADED_ARTIFACT_BYTES`.
-const MAX_UPLOADED_ARTIFACT_BASE64_BYTES: usize = 14 * 1024 * 1024;
+/// Upper bound on configurable artifact size (`limits.artifactMb`, max 100 MiB).
+pub const MAX_CONFIGURABLE_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
 
-/// Decodes a standard base64-encoded uploaded whiteboard artifact payload, enforcing the 10 MiB cap.
+/// Decodes a standard base64-encoded uploaded whiteboard artifact payload, enforcing the default 10 MiB cap.
 pub fn decode_uploaded_artifact_base64(bytes_base64: &str) -> CoreResult<Vec<u8>> {
+    decode_uploaded_artifact_base64_with_limit(bytes_base64, MAX_UPLOADED_ARTIFACT_BYTES)
+}
+
+/// Decodes a standard base64-encoded uploaded whiteboard artifact payload, enforcing `max_bytes`.
+pub fn decode_uploaded_artifact_base64_with_limit(
+    bytes_base64: &str,
+    max_bytes: u64,
+) -> CoreResult<Vec<u8>> {
+    let max_bytes = max_bytes.clamp(1, MAX_CONFIGURABLE_ARTIFACT_BYTES);
+    let max_b64_bytes = ((max_bytes as usize).div_ceil(3)).saturating_mul(4).saturating_add(16);
     let trimmed = bytes_base64.trim();
-    if trimmed.len() > MAX_UPLOADED_ARTIFACT_BASE64_BYTES {
+    if trimmed.len() > max_b64_bytes {
         return Err(CoreError::rejected(
             RejectionCode::PolicyDenied,
             format!(
-                "uploaded artifact exceeds maximum allowed ceiling ({MAX_UPLOADED_ARTIFACT_BYTES} bytes)"
+                "uploaded artifact exceeds maximum allowed ceiling ({max_bytes} bytes)"
             ),
         ));
     }
@@ -94,11 +105,11 @@ pub fn decode_uploaded_artifact_base64(bytes_base64: &str) -> CoreResult<Vec<u8>
                 "invalid base64 uploaded artifact payload",
             )
         })?;
-    if u64::try_from(decoded.len()).unwrap_or(u64::MAX) > MAX_UPLOADED_ARTIFACT_BYTES {
+    if u64::try_from(decoded.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(CoreError::rejected(
             RejectionCode::PolicyDenied,
             format!(
-                "uploaded artifact size ({} bytes) exceeds maximum allowed ceiling ({MAX_UPLOADED_ARTIFACT_BYTES} bytes)",
+                "uploaded artifact size ({} bytes) exceeds maximum allowed ceiling ({max_bytes} bytes)",
                 decoded.len()
             ),
         ));
@@ -200,8 +211,13 @@ pub struct DaemonHandle {
     worktrees: Arc<WorktreeManager>,
     tools: Arc<WorldToolHandler>,
     ipc_auth: Arc<LocalIpcAuthStore>,
+    cli_env: Arc<crate::cli_env::CliEnvStore>,
+    active_settings: Arc<std::sync::RwLock<acr_core::setting_specs::ActiveSettingSpecs>>,
+    dev_log: Arc<crate::dev_log::DevLogStore>,
     companion_auth: Arc<DefaultCompanionAuthService>,
     ws_registry: Arc<DeviceWsRegistry>,
+    remote_max_connections: Arc<std::sync::atomic::AtomicUsize>,
+    remote_pairing_ttl_secs: Arc<std::sync::atomic::AtomicI64>,
     catalogs: Arc<RwLock<HashMap<SeatId, SeatCommandCatalog>>>,
     previews: Arc<RwLock<HashMap<String, RegisteredPreviewOrigin>>>,
     artifact_previews: crate::artifact_preview::InlineHtmlPreviewStore,
@@ -367,12 +383,13 @@ impl DaemonHandle {
                 vec![
                     config.worktrees_dir.clone(),
                     config.data_dir.join("workspaces"),
+                    attachment_store.artifact_reads_dir(),
                 ],
             );
         let runtime = Arc::new(
             RuntimeManager::new(store.clone(), events_tx.clone(), Arc::clone(&worktrees))
                 .with_attachment_store(Arc::clone(&attachment_store))
-                .with_peer_read_access(peer_read_access),
+                .with_peer_read_access(peer_read_access.clone()),
         );
         if !config.in_memory_db {
             release_earlier_runs(&store).await?;
@@ -385,7 +402,9 @@ impl DaemonHandle {
             WorldToolHandler::new(store.clone(), config.blobs_dir.clone(), events_tx.clone())
                 .with_dispatch_notify(runtime.dispatch_notifier())
                 .with_runtime(Arc::clone(&runtime))
-                .with_coins(Arc::clone(&coins)),
+                .with_coins(Arc::clone(&coins))
+                .with_attachment_store(Arc::clone(&attachment_store))
+                .with_peer_read_access(peer_read_access),
         );
         let ipc_auth = Arc::new(LocalIpcAuthStore::new(store.daemon_epoch()));
         runtime
@@ -407,6 +426,13 @@ impl DaemonHandle {
                 Arc::new(KeyringOrFileSecretVault::in_data_dir(&config.data_dir))
             }
         };
+        let cli_env = Arc::new(crate::cli_env::CliEnvStore::new(Arc::clone(&vault)));
+        runtime.set_cli_env_store(Arc::clone(&cli_env));
+        let active_settings = Arc::new(std::sync::RwLock::new(
+            crate::settings_registry::default_active_settings(),
+        ));
+        let dev_log = Arc::new(crate::dev_log::DevLogStore::new());
+        let initial_settings = store.load_guild_settings().await.ok();
         let companion_auth = Arc::new(DefaultCompanionAuthService::try_new(
             store.clone(),
             vault,
@@ -414,6 +440,8 @@ impl DaemonHandle {
             config.companion.cloudflare_access_aud.clone(),
         )?);
         let ws_registry = Arc::new(DeviceWsRegistry::new());
+        let remote_max_connections = Arc::new(std::sync::atomic::AtomicUsize::new(32));
+        let remote_pairing_ttl_secs = Arc::new(std::sync::atomic::AtomicI64::new(180));
 
         // Populate initial command catalogs for every seeded/active seat: `/guild:*` plus the
         // harness's baseline built-ins, then the cached CLI catalog if trust/cwd matches. Going
@@ -471,7 +499,7 @@ impl DaemonHandle {
             Arc::clone(&attachment_store),
         ));
 
-        Ok(Self {
+        let handle = Self {
             config: Arc::new(config),
             store,
             attachment_store,
@@ -481,8 +509,13 @@ impl DaemonHandle {
             worktrees,
             tools,
             ipc_auth,
+            cli_env,
+            active_settings,
+            dev_log,
             companion_auth,
             ws_registry,
+            remote_max_connections,
+            remote_pairing_ttl_secs,
             catalogs,
             previews: Arc::new(RwLock::new(HashMap::new())),
             artifact_previews: crate::artifact_preview::InlineHtmlPreviewStore::default(),
@@ -502,7 +535,127 @@ impl DaemonHandle {
             _shutdown_done_rx: shutdown_done_rx,
             events_tx,
             shutdown_tx,
-        })
+        };
+        if let Some(settings) = initial_settings.as_ref() {
+            handle.sync_runtime_settings_with_filter(settings, |key| {
+                settings.options.contains_key(key)
+            });
+        }
+        Ok(handle)
+    }
+
+    /// Synchronizes all in-memory global runtime controls with the latest `GuildSettings`.
+    pub fn sync_runtime_global_settings(&self, settings: &GuildSettings) {
+        self.sync_runtime_settings_with_filter(settings, |_| true);
+    }
+
+    fn sync_runtime_settings_with_filter(
+        &self,
+        settings: &GuildSettings,
+        mut sync_process_global_key: impl FnMut(&str) -> bool,
+    ) {
+        self.dev_log.sync_from_settings(settings);
+        if sync_process_global_key("persona.quieterInFocus") {
+            acr_core::persona::set_quieter_in_focus(
+                settings.effective_bool("persona.quieterInFocus", None),
+            );
+        }
+        if sync_process_global_key("approval.smartFallback") {
+            acr_core::approval_modes::set_smart_fallback_manual(
+                settings.effective_str("approval.smartFallback", None) == "manual",
+            );
+        }
+        if sync_process_global_key("autoWake.jitter") {
+            acr_core::auto_wake::set_auto_wake_jitter(
+                settings.effective_bool("autoWake.jitter", None),
+            );
+        }
+        if sync_process_global_key("limits.toolOutputKb") {
+            let tool_output_kb = settings
+                .effective_u64("limits.toolOutputKb", None)
+                .clamp(4, 256);
+            acr_core::tool_command::set_tool_output_max_bytes((tool_output_kb * 1024) as usize);
+        }
+        self.coins.sync_settings(settings);
+        self.companion_auth.sync_settings(settings);
+        let preview_minutes = settings
+            .effective_u64("remote.previewMinutes", None)
+            .clamp(5, 240);
+        self.artifact_previews
+            .set_scope_token_ttl_secs(preview_minutes * 60);
+        let max_conns = settings
+            .effective_u32("remote.maxConnections", None)
+            .clamp(4, 256) as usize;
+        self.remote_max_connections
+            .store(max_conns, Ordering::Relaxed);
+        let pairing_secs = (settings
+            .effective_f64("remote.pairingMinutes", None)
+            .clamp(0.5, 30.0)
+            * 60.0)
+            .round() as i64;
+        self.remote_pairing_ttl_secs
+            .store(pairing_secs.clamp(30, 1800), Ordering::Relaxed);
+        if sync_process_global_key("git.timeoutSeconds")
+            || sync_process_global_key("git.longTimeoutSeconds")
+            || sync_process_global_key("git.pushTags")
+        {
+            crate::git_actions::sync_git_action_settings(settings);
+        }
+        if sync_process_global_key("git.maxChangedFiles") {
+            let max_changed_files = settings
+                .effective_u32("git.maxChangedFiles", None)
+                .clamp(100, 5000) as usize;
+            crate::repository_inspection::set_max_changed_files(max_changed_files);
+        }
+        self.worktrees.sync_settings(settings);
+        self.runtime.sync_runtime_settings(settings);
+    }
+
+    /// Returns the configured maximum concurrent Remote Companion WebSocket connections (`remote.maxConnections`).
+    pub fn remote_max_connections(&self) -> usize {
+        self.remote_max_connections.load(Ordering::Relaxed)
+    }
+
+    /// Returns true when any seat currently has active runnable work (used by `desktop.closeAction = "ask"`).
+    pub async fn has_active_work(&self) -> bool {
+        let held = self.runtime.quota_held_seats().await;
+        self.store
+            .has_runnable_work(&held)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Returns the effective per-file prompt attachment size cap for `principal` in bytes.
+    pub async fn configured_attachment_file_limit(&self, principal: &Principal) -> usize {
+        let settings = self.store.load_guild_settings().await.ok();
+        if !principal.has_desktop_authority() {
+            settings
+                .as_ref()
+                .map(|s| {
+                    (s.effective_u64("limits.attachmentRemoteMb", None).clamp(5, 250)
+                        * 1024
+                        * 1024) as usize
+                })
+                .unwrap_or(acr_core::attachments::REMOTE_FILE_LIMIT)
+        } else {
+            settings
+                .as_ref()
+                .map(|s| {
+                    (s.effective_u64("limits.attachmentLocalMb", None).clamp(5, 250) * 1024 * 1024)
+                        as usize
+                })
+                .unwrap_or(acr_core::attachments::FILE_LIMIT)
+        }
+    }
+
+    /// Returns the effective maximum whiteboard artifact size in bytes (`limits.artifactMb`).
+    pub async fn configured_artifact_limit_bytes(&self) -> u64 {
+        self.store
+            .load_guild_settings()
+            .await
+            .ok()
+            .map(|s| s.effective_u64("limits.artifactMb", None).clamp(5, 100) * 1024 * 1024)
+            .unwrap_or(MAX_UPLOADED_ARTIFACT_BYTES)
     }
 
     /// Starts the supervised durable operation dispatch worker and tracks its join handle (P0-01, P1-17).
@@ -806,15 +959,6 @@ impl DaemonHandle {
                     .await?;
             }
             if !request.artifact_mentions.is_empty() {
-                if request.artifact_mentions.len() > acr_core::policy::MAX_ARTIFACT_MENTIONS {
-                    return Err(CoreError::rejected(
-                        RejectionCode::InvalidInput,
-                        format!(
-                            "artifactMentions exceeds maximum of {} items",
-                            acr_core::policy::MAX_ARTIFACT_MENTIONS
-                        ),
-                    ));
-                }
                 use acr_core::commands::{CommandArgs, PromptInputEnvelope};
                 let attributed_context = match &mut request.input {
                     PromptInputEnvelope::LiteralPrompt {
@@ -844,48 +988,10 @@ impl DaemonHandle {
                         ))
                     }
                 };
-                let mut seen = std::collections::HashSet::new();
-                for mention in &request.artifact_mentions {
-                    acr_core::ids::validate_single_component_id(
-                        "artifactId",
-                        &mention.artifact_id,
-                    )?;
-                    if !seen.insert(mention.artifact_id.clone()) {
-                        continue;
-                    }
-                    let artifact = self
-                        .store
-                        .get_whiteboard_artifact(&mention.artifact_id)
-                        .await?
-                        .ok_or_else(|| {
-                            CoreError::rejected(
-                                RejectionCode::NotFound,
-                                format!("artifact `{}` not found", mention.artifact_id),
-                            )
-                        })?;
-                    if artifact.project_id != project {
-                        return Err(CoreError::rejected(
-                            RejectionCode::CrossProjectDenied,
-                            format!(
-                                "artifact `{}` belongs to another project",
-                                mention.artifact_id
-                            ),
-                        ));
-                    }
-                    attributed_context.push(acr_core::commands::AttributedContextBlock {
-                        source_kind: "artifact_mention".to_string(),
-                        source_label: artifact.title.clone(),
-                        content: serde_json::json!({
-                            "artifactId": artifact.artifact_id,
-                            "title": artifact.title,
-                            "relPath": artifact.source_rel_path,
-                            "mimeType": artifact.mime_type,
-                            "byteSize": artifact.byte_size,
-                            "readViaTool": "board_read_artifact",
-                        })
-                        .to_string(),
-                    });
-                }
+                let blocks = self
+                    .resolve_artifact_mentions_for_project(&project, &request.artifact_mentions)
+                    .await?;
+                attributed_context.extend(blocks);
             }
         }
         if let acr_core::commands::PromptInputEnvelope::LiteralPrompt {
@@ -1751,8 +1857,130 @@ impl DaemonHandle {
         Ok(suggestion)
     }
 
-    /// Starts an ephemeral read-only `/btw` side question on `seat_id` without touching SQLite
-    /// chat/operation state or blocking any active turn.
+    pub async fn list_quota_resets(
+        &self,
+        principal: &Principal,
+        refresh: bool,
+    ) -> CoreResult<Vec<acr_core::quota_resets::QuotaResets>> {
+        self.require_desktop(principal, None)?;
+        Ok(self.runtime.list_quota_resets(refresh).await)
+    }
+
+    pub async fn use_quota_reset(
+        &self,
+        principal: &Principal,
+        request: &acr_core::quota_resets::UseQuotaResetRequest,
+    ) -> CoreResult<acr_core::quota_resets::UseQuotaResetResult> {
+        self.require_desktop(principal, None)?;
+        let result = self.runtime.use_quota_reset(request).await?;
+        if result.outcome == acr_core::quota_resets::UseQuotaResetOutcome::Reset {
+            // Invalidate the active provider usage cache so the UI immediately sees the reset.
+            let cache = {
+                let mut cache = self.provider_usage_cache.lock().await;
+                cache.entry(request.harness).or_default().clone()
+            };
+            *cache.lock().await = None;
+        }
+        Ok(result)
+    }
+
+    async fn resolve_artifact_mentions_for_project(
+        &self,
+        project_id: &str,
+        artifact_mentions: &[acr_core::policy::ArtifactMention],
+    ) -> CoreResult<Vec<acr_core::commands::AttributedContextBlock>> {
+        if artifact_mentions.len() > acr_core::policy::MAX_ARTIFACT_MENTIONS {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!(
+                    "artifactMentions exceeds maximum of {} items",
+                    acr_core::policy::MAX_ARTIFACT_MENTIONS
+                ),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut blocks = Vec::with_capacity(artifact_mentions.len());
+        for mention in artifact_mentions {
+            acr_core::ids::validate_single_component_id("artifactId", &mention.artifact_id)?;
+            if !seen.insert(mention.artifact_id.clone()) {
+                continue;
+            }
+            let artifact = self
+                .store
+                .get_whiteboard_artifact(&mention.artifact_id)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::rejected(
+                        RejectionCode::NotFound,
+                        format!("artifact `{}` not found", mention.artifact_id),
+                    )
+                })?;
+            if artifact.project_id != project_id {
+                return Err(CoreError::rejected(
+                    RejectionCode::CrossProjectDenied,
+                    format!(
+                        "artifact `{}` belongs to another project",
+                        mention.artifact_id
+                    ),
+                ));
+            }
+            blocks.push(acr_core::commands::AttributedContextBlock {
+                source_kind: "artifact_mention".to_string(),
+                source_label: artifact.title.clone(),
+                content: serde_json::json!({
+                    "artifactId": artifact.artifact_id,
+                    "title": artifact.title,
+                    "relPath": artifact.source_rel_path,
+                    "mimeType": artifact.mime_type,
+                    "byteSize": artifact.byte_size,
+                    "readViaTool": "board_read_artifact",
+                })
+                .to_string(),
+            });
+        }
+        Ok(blocks)
+    }
+
+    /// Starts an ephemeral read-only `/btw` side chat or asks a follow-up in an existing one
+    /// (`request.btw_id`) without touching SQLite chat/operation state or blocking any active turn.
+    pub async fn start_btw(
+        &self,
+        principal: &Principal,
+        seat_id: &SeatId,
+        mut request: acr_core::btw::BtwStartRequest,
+    ) -> CoreResult<acr_core::btw::BtwStartResult> {
+        let seat = self
+            .conversation_tool_seat(principal, seat_id, request.expected_daemon_epoch)
+            .await?;
+        let trimmed = request.prompt.trim();
+        if trimmed.is_empty() && request.attachment_ids.is_empty() {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Side question prompt or attachments cannot both be empty",
+            ));
+        }
+        if !request.mentions.is_empty() {
+            self.validate_mentions(principal, &seat.project_id, Some(&seat.seat_id), &request.mentions)
+                .await?;
+        }
+        if !request.artifact_mentions.is_empty() {
+            let blocks = self
+                .resolve_artifact_mentions_for_project(&seat.project_id, &request.artifact_mentions)
+                .await?;
+            validate_attributed_context_caps(&blocks)?;
+            if !blocks.is_empty() {
+                let json = serde_json::to_string(&blocks)
+                    .map_err(|err| CoreError::Storage(err.to_string()))?;
+                request.prompt =
+                    acr_drivers::ndjson::compose_literal_prompt(trimmed, Some(&json));
+            }
+        }
+        self.runtime
+            .start_btw_question(principal, &seat, request)
+            .await
+    }
+
+    /// Convenience single-prompt wrapper over [`start_btw`].
     pub async fn start_btw_question(
         &self,
         principal: &Principal,
@@ -1760,25 +1988,60 @@ impl DaemonHandle {
         prompt: String,
         expected_daemon_epoch: Option<DaemonEpoch>,
     ) -> CoreResult<acr_core::btw::BtwStartResult> {
-        let seat = self
-            .conversation_tool_seat(principal, seat_id, expected_daemon_epoch)
-            .await?;
-        self.runtime.start_btw_question(&seat, prompt).await
+        self.start_btw(
+            principal,
+            seat_id,
+            acr_core::btw::BtwStartRequest {
+                prompt,
+                btw_id: None,
+                attachment_ids: Vec::new(),
+                mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
+                expected_daemon_epoch,
+            },
+        )
+        .await
     }
 
-    /// Cancels an active ephemeral `/btw` side question if authorized for `principal`.
+    /// Stops ONLY the active turn in an ephemeral `/btw` side chat; the fork stays open.
+    /// When `turn` is `Some(n)`, only cancels if the currently running turn matches `n`.
     pub async fn cancel_btw_question(
         &self,
         principal: &Principal,
         btw_id: &str,
+        turn: Option<u32>,
     ) -> CoreResult<acr_core::btw::BtwCancelResult> {
+        self.require_btw_write_principal(principal).await?;
+        self.runtime
+            .cancel_btw_question(principal, btw_id, turn)
+            .await
+    }
+
+    /// The newest question of an open `/btw` side chat as one `BtwUpdated` event, so a client can
+    /// catch up after its connection was down.
+    pub async fn read_btw(
+        &self,
+        principal: &Principal,
+        btw_id: &str,
+    ) -> CoreResult<crate::events::DaemonEvent> {
+        self.require_btw_write_principal(principal).await?;
+        self.runtime.read_btw(principal, btw_id).await
+    }
+
+    /// Permanently closes an open ephemeral `/btw` side chat and removes its fork.
+    pub async fn close_btw(&self, principal: &Principal, btw_id: &str) -> CoreResult<()> {
+        self.require_btw_write_principal(principal).await?;
+        self.runtime.close_btw(principal, btw_id).await
+    }
+
+    async fn require_btw_write_principal(&self, principal: &Principal) -> CoreResult<()> {
         if !matches!(
             principal,
             Principal::Desktop | Principal::RemoteDevice { .. }
         ) {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
-                "Cancelling side questions requires desktop or Companion authority",
+                "Side question control requires desktop or Companion authority",
             ));
         }
         self.verify_remote_principal_active(principal).await?;
@@ -1790,7 +2053,7 @@ impl DaemonHandle {
                 ));
             }
         }
-        self.runtime.cancel_btw_question(principal, btw_id).await
+        Ok(())
     }
 
     /// Desktop-only Companion passphrase setup (FE-P0-05).
@@ -1831,9 +2094,14 @@ impl DaemonHandle {
         } else {
             scopes
         };
+        let effective_ttl = ttl_secs.unwrap_or_else(|| {
+            self.remote_pairing_ttl_secs
+                .load(Ordering::Relaxed)
+                .clamp(30, 1800)
+        });
         let ch = self
             .companion_auth
-            .create_pairing_challenge_with_scopes(ttl_secs.unwrap_or(180), effective_scopes)?;
+            .create_pairing_challenge_with_scopes(effective_ttl, effective_scopes)?;
         let pairing_url = match ch.pairing_code.as_deref() {
             Some(code) => format!(
                 "{}/pair?challenge={}&code={}",
@@ -2102,18 +2370,29 @@ impl DaemonHandle {
             .await
     }
 
-    /// A pinned artifact's MIME type and bytes, read from its blob and checked against its digest.
+    /// An artifact's newest version MIME type and bytes, read from its blob and verified.
     pub async fn read_whiteboard_artifact(
         &self,
         project_id: &ProjectId,
         artifact_id: &str,
     ) -> CoreResult<(String, Vec<u8>)> {
+        self.read_whiteboard_artifact_version(project_id, artifact_id, None)
+            .await
+    }
+
+    /// Reads either the newest version (`version = None`) or a specific version (`version = Some(v)`)
+    /// of an artifact (pinned or unpinned), verifying its blob digest before returning bytes.
+    pub async fn read_whiteboard_artifact_version(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+        version: Option<u32>,
+    ) -> CoreResult<(String, Vec<u8>)> {
+        acr_core::ids::validate_single_component_id("artifact_id", artifact_id)?;
         let artifact = self
             .store
-            .list_whiteboard_artifacts(project_id)
+            .get_whiteboard_artifact_version(project_id, artifact_id, version)
             .await?
-            .into_iter()
-            .find(|artifact| artifact.artifact_id == artifact_id)
             .ok_or_else(|| {
                 acr_core::error::CoreError::rejected(
                     acr_core::error::RejectionCode::NotFound,
@@ -2130,7 +2409,7 @@ impl DaemonHandle {
                 &path,
                 &artifact.sha256,
                 size,
-                acr_core::artifact_fs::MAX_PINNED_ARTIFACT_BYTES,
+                MAX_CONFIGURABLE_ARTIFACT_BYTES,
             )
         })
         .await
@@ -2141,6 +2420,40 @@ impl DaemonHandle {
             &bytes,
         );
         Ok((mime, bytes))
+    }
+
+    /// Pins or unpins an artifact on the project Whiteboard (desktop authority required).
+    pub async fn set_artifact_pinned(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        artifact_id: &str,
+        pinned: bool,
+    ) -> CoreResult<WhiteboardArtifact> {
+        self.require_desktop(principal, None)?;
+        acr_core::ids::validate_single_component_id("artifact_id", artifact_id)?;
+        let art = self
+            .store
+            .set_whiteboard_artifact_pinned(principal, project_id, artifact_id, pinned)
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+            project_id: project_id.clone(),
+        });
+        Ok(art)
+    }
+
+    /// Lists all saved versions of a project's artifact, newest first (desktop authority required).
+    pub async fn list_artifact_versions(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> CoreResult<Vec<acr_core::whiteboard::ArtifactVersion>> {
+        self.require_desktop(principal, None)?;
+        acr_core::ids::validate_single_component_id("artifact_id", artifact_id)?;
+        self.store
+            .list_whiteboard_artifact_versions(project_id, artifact_id)
+            .await
     }
 
     /// Returns true iff the project exists and has a valid accepted workspace trust hash.
@@ -2277,6 +2590,12 @@ impl DaemonHandle {
         mode: WorkspacePathMode,
     ) -> CoreResult<()> {
         self.require_local_host(principal, None)?;
+        let launch_prefs = self
+            .store
+            .load_guild_settings()
+            .await
+            .map(|s| WorkspaceLaunchPreferences::from_settings(&s))
+            .unwrap_or_default();
         if is_workspace_root_rel_path(rel_path) {
             if mode == WorkspacePathMode::Editor {
                 return Err(CoreError::rejected(
@@ -2288,8 +2607,12 @@ impl DaemonHandle {
                 .resolve_validated_workspace_root(principal, project_id, seat_id)
                 .await?;
             return tokio::task::spawn_blocking(move || match mode {
-                WorkspacePathMode::WorkspaceEditor => open_workspace_root_in_editor(&root),
-                WorkspacePathMode::Terminal => open_workspace_root_in_terminal(&root),
+                WorkspacePathMode::WorkspaceEditor => {
+                    open_workspace_root_in_editor_with_prefs(&root, &launch_prefs)
+                }
+                WorkspacePathMode::Terminal => {
+                    open_workspace_root_in_terminal_with_prefs(&root, &launch_prefs)
+                }
                 WorkspacePathMode::Reveal => open_workspace_root_in_explorer(&root),
                 WorkspacePathMode::Editor => unreachable!(),
             })
@@ -2313,7 +2636,7 @@ impl DaemonHandle {
             }
             (WorkspacePathMode::Terminal, ContainedEntryKind::Directory) => {
                 tokio::task::spawn_blocking(move || {
-                    open_workspace_root_in_terminal(Path::new(&path))
+                    open_workspace_root_in_terminal_with_prefs(Path::new(&path), &launch_prefs)
                 })
                 .await
                 .map_err(|err| CoreError::Storage(err.to_string()))?
@@ -2509,14 +2832,23 @@ impl DaemonHandle {
             Vec::new()
         };
         let path_mime = resolve_artifact_mime_type(None, &target.rel_path, &[]);
+        let settings = self.store.load_guild_settings().await.ok();
+        let preview_cap = settings
+            .as_ref()
+            .map(|s| s.effective_u64("limits.previewKb", None).clamp(128, 4096) * 1024)
+            .unwrap_or(DEFAULT_WORKSPACE_FILE_BYTES);
+        let media_cap = settings
+            .as_ref()
+            .map(|s| s.effective_u64("limits.artifactMb", None).clamp(5, 100) * 1024 * 1024)
+            .unwrap_or(MAX_PINNED_ARTIFACT_BYTES);
         let default_cap = if is_previewable_media_mime(&path_mime) {
-            MAX_PINNED_ARTIFACT_BYTES
+            media_cap
         } else {
-            DEFAULT_WORKSPACE_FILE_BYTES
+            preview_cap
         };
         let cap = max_bytes
             .unwrap_or(default_cap)
-            .clamp(1, MAX_PINNED_ARTIFACT_BYTES);
+            .clamp(1, media_cap.max(preview_cap));
         let read_prefix = |cap: u64,
                            root: PathBuf,
                            rel_path: String,
@@ -2601,13 +2933,13 @@ impl DaemonHandle {
         };
         let mut mime = resolve_artifact_mime_type(None, &prefix.normalized_rel_path, sniff_bytes);
         if max_bytes.is_none()
-            && cap < MAX_PINNED_ARTIFACT_BYTES
+            && cap < media_cap
             && prefix.truncated
             && is_previewable_media_mime(&mime)
-            && u64::try_from(prefix.total_byte_size).unwrap_or(u64::MAX) <= MAX_PINNED_ARTIFACT_BYTES
+            && u64::try_from(prefix.total_byte_size).unwrap_or(u64::MAX) <= media_cap
         {
             prefix = read_prefix(
-                MAX_PINNED_ARTIFACT_BYTES,
+                media_cap,
                 target.root,
                 target.rel_path,
                 target.enforce_remote_host_blocklist,
@@ -2848,12 +3180,13 @@ impl DaemonHandle {
         title: Option<&str>,
     ) -> CoreResult<WhiteboardArtifact> {
         let clean_filename = sanitize_generated_artifact_filename(file_name)?;
+        let artifact_limit_bytes = self.configured_artifact_limit_bytes().await;
         let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if byte_len > MAX_UPLOADED_ARTIFACT_BYTES {
+        if byte_len > artifact_limit_bytes {
             return Err(CoreError::rejected(
                 RejectionCode::PolicyDenied,
                 format!(
-                    "uploaded artifact size ({byte_len} bytes) exceeds maximum allowed ceiling ({MAX_UPLOADED_ARTIFACT_BYTES} bytes)"
+                    "uploaded artifact size ({byte_len} bytes) exceeds maximum allowed ceiling ({artifact_limit_bytes} bytes)"
                 ),
             ));
         }
@@ -2890,7 +3223,7 @@ impl DaemonHandle {
                 &blobs_dir,
                 &bytes,
                 &sha_for_task,
-                MAX_UPLOADED_ARTIFACT_BYTES,
+                artifact_limit_bytes,
             )
         })
         .await
@@ -3530,6 +3863,218 @@ impl DaemonHandle {
         self.store.load_guild_settings().await
     }
 
+    /// Returns the shared active-settings registry so runtime/driver subsystems can register
+    /// specs once their behavior is wired.
+    pub fn active_settings_handle(
+        &self,
+    ) -> Arc<std::sync::RwLock<acr_core::setting_specs::ActiveSettingSpecs>> {
+        Arc::clone(&self.active_settings)
+    }
+
+    /// Marks one setting spec as implemented and active so `list_setting_specs` exposes it and
+    /// `patch_settings` accepts it.
+    pub fn enable_setting_spec(
+        &self,
+        key: &str,
+        harness: Option<acr_core::domain::HarnessKind>,
+    ) {
+        if let Ok(mut guard) = self.active_settings.write() {
+            guard.enable(key, harness);
+        }
+    }
+
+    /// Lists every setting spec currently wired and effective in this daemon.
+    pub fn list_setting_specs(&self) -> Vec<acr_core::setting_specs::SettingSpec> {
+        self.active_settings
+            .read()
+            .map(|guard| guard.list())
+            .unwrap_or_default()
+    }
+
+    /// Lists active setting specs safe to expose to a restricted remote device without desktop
+    /// authority (omitting host paths, CLI launch args/env, local commands, and `local_only` keys).
+    pub fn list_setting_specs_for_restricted_remote(
+        &self,
+    ) -> Vec<acr_core::setting_specs::SettingSpec> {
+        self.active_settings
+            .read()
+            .map(|guard| guard.list_for_restricted_remote())
+            .unwrap_or_default()
+    }
+
+    /// Atomically patches `GuildSettings.options` or `GuildSettings.cli_options`.
+    /// Requires `has_desktop_authority()` and rejects `localOnly` keys from remote callers.
+    pub async fn patch_settings(
+        &self,
+        principal: &Principal,
+        request: acr_core::setting_specs::PatchSettingsRequest,
+    ) -> CoreResult<GuildSettings> {
+        if !principal.has_desktop_authority() {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "changing settings requires desktop authority",
+            ));
+        }
+        let specs = self.list_setting_specs();
+        let saved = self
+            .store
+            .patch_guild_settings_checked(&request, &specs, principal.is_local_host())
+            .await?;
+        self.sync_runtime_settings_with_filter(&saved, |key| {
+            request.harness.is_none()
+                && (request.set.contains_key(key) || request.reset.iter().any(|k| k == key))
+        });
+        if !self.config.in_memory_db {
+            let port = saved.effective_u32("remote.port", None).clamp(1024, 65535) as u16;
+            if let Err(err) =
+                crate::companion_config::sync_preferred_port(&self.config.data_dir, port)
+            {
+                tracing::warn!(%err, "failed to sync Companion preferred port to listener config");
+            }
+        }
+        self.runtime.notify_dispatch();
+        self.retention_wake.notify_one();
+        let _ = self.events_tx.send(DaemonEvent::SettingsUpdated {
+            daemon_epoch: self.daemon_epoch(),
+        });
+        Ok(saved)
+    }
+
+    /// Returns the shared in-memory developer-mode log store.
+    pub fn dev_log(&self) -> Arc<crate::dev_log::DevLogStore> {
+        Arc::clone(&self.dev_log)
+    }
+
+    /// Reads buffered developer-mode logs. Strictly requires `has_desktop_authority()`.
+    pub async fn read_dev_log(
+        &self,
+        principal: &Principal,
+        query: acr_core::dev_log::DevLogQuery,
+    ) -> CoreResult<acr_core::dev_log::DevLogPage> {
+        self.require_desktop(principal, None)?;
+        Ok(self.dev_log.read(&query))
+    }
+
+    /// Clears buffered developer-mode logs. Strictly requires `has_desktop_authority()`.
+    pub async fn clear_dev_log(&self, principal: &Principal) -> CoreResult<()> {
+        self.require_desktop(principal, None)?;
+        self.dev_log.clear();
+        Ok(())
+    }
+
+    /// Records client-side log entries from any signed-in device or desktop window.
+    /// Silently ignored while developer mode (`dev.enabled`) is off.
+    pub async fn report_client_log(
+        &self,
+        principal: &Principal,
+        entries: Vec<acr_core::dev_log::ClientLogEntry>,
+    ) -> CoreResult<()> {
+        if matches!(principal, Principal::SeatMcp { .. }) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "agents cannot report client logs",
+            ));
+        }
+        if !self.dev_log.is_enabled() {
+            return Ok(());
+        }
+        let reporter_kind = if principal.is_local_host() {
+            "desktop"
+        } else {
+            "remote"
+        };
+        for entry in &entries {
+            let safe_target = acr_core::redaction::redact_sensitive_text(&entry.target);
+            let safe_msg = acr_core::redaction::redact_sensitive_text(&entry.message);
+            match entry.level {
+                acr_core::dev_log::DevLogLevel::Error => {
+                    tracing::error!(target: "acr_client", reporter = reporter_kind, area = %safe_target, "{safe_msg}");
+                }
+                acr_core::dev_log::DevLogLevel::Warn => {
+                    tracing::warn!(target: "acr_client", reporter = reporter_kind, area = %safe_target, "{safe_msg}");
+                }
+                acr_core::dev_log::DevLogLevel::Info => {
+                    tracing::info!(target: "acr_client", reporter = reporter_kind, area = %safe_target, "{safe_msg}");
+                }
+                acr_core::dev_log::DevLogLevel::Debug => {
+                    tracing::debug!(target: "acr_client", reporter = reporter_kind, area = %safe_target, "{safe_msg}");
+                }
+            }
+        }
+        self.dev_log.record_client(reporter_kind, entries)
+    }
+
+    /// Internal vault-backed CLI environment store for driver launches (values never leave Rust).
+    pub fn cli_env_store(&self) -> Arc<crate::cli_env::CliEnvStore> {
+        Arc::clone(&self.cli_env)
+    }
+
+    /// Loads decrypted CLI env overrides strictly for launching a child process.
+    pub fn load_cli_env_secrets(
+        &self,
+        harness: acr_core::domain::HarnessKind,
+    ) -> CoreResult<std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>> {
+        self.cli_env.load_secrets_for_launch(harness)
+    }
+
+    /// Lists stored CLI environment variable names (never values). Requires desktop authority.
+    pub fn list_cli_env(
+        &self,
+        principal: &Principal,
+        harness: acr_core::domain::HarnessKind,
+    ) -> CoreResult<Vec<acr_core::setting_specs::CliEnvVar>> {
+        if !principal.has_desktop_authority() {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "reading CLI environment variables requires desktop authority",
+            ));
+        }
+        self.cli_env.list_vars(harness)
+    }
+
+    /// Validates and persists a CLI environment variable in `SecretVault`, returning names only.
+    pub fn set_cli_env(
+        &self,
+        principal: &Principal,
+        harness: acr_core::domain::HarnessKind,
+        name: &str,
+        value: &str,
+    ) -> CoreResult<Vec<acr_core::setting_specs::CliEnvVar>> {
+        if !principal.has_desktop_authority() {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "modifying CLI environment variables requires desktop authority",
+            ));
+        }
+        let vars = self.cli_env.set_var(harness, name, value)?;
+        if let Ok(mut cache) = self.harness_health_cache.try_lock() {
+            cache.clear();
+        }
+        self.runtime.invalidate_quota_resets_cache(Some(harness));
+        Ok(vars)
+    }
+
+    /// Removes a stored CLI environment variable from `SecretVault`, returning remaining names.
+    pub fn remove_cli_env(
+        &self,
+        principal: &Principal,
+        harness: acr_core::domain::HarnessKind,
+        name: &str,
+    ) -> CoreResult<Vec<acr_core::setting_specs::CliEnvVar>> {
+        if !principal.has_desktop_authority() {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "modifying CLI environment variables requires desktop authority",
+            ));
+        }
+        let vars = self.cli_env.remove_var(harness, name)?;
+        if let Ok(mut cache) = self.harness_health_cache.try_lock() {
+            cache.clear();
+        }
+        self.runtime.invalidate_quota_resets_cache(Some(harness));
+        Ok(vars)
+    }
+
     pub async fn list_wake_prompts(
         &self,
         locale: Option<&str>,
@@ -4053,12 +4598,12 @@ pub(crate) fn baseline_command_catalog(seat: &acr_core::domain::SeatInstance) ->
             entries.push(acr_core::command_registry::native_plan_command(false));
             entries.push(acr_core::command_registry::native_btw_command());
         }
-        // ACP agents only gain `/plan` when their live handshake advertises a plan mode,
+        // ACP and Grok agents only gain `/plan` when their live handshake advertises a plan mode,
         // while `/btw` is always available via the daemon's read-only ephemeral fork.
-        acr_core::domain::HarnessKind::Acp => {
+        acr_core::domain::HarnessKind::Acp | acr_core::domain::HarnessKind::Grok => {
             entries.push(acr_core::command_registry::native_btw_command());
         }
-        acr_core::domain::HarnessKind::Grok | acr_core::domain::HarnessKind::Byok => {}
+        acr_core::domain::HarnessKind::Byok => {}
     }
     CommandCatalog {
         seat_id: seat.seat_id.clone(),

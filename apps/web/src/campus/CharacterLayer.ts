@@ -29,6 +29,7 @@ import {
 import { seatVisualFamily } from "../ui";
 import type { AssetPackLoader } from "./AssetPackLoader";
 import type { ScreenPoint } from "./CameraController";
+import { getDevicePref } from "../stores/devicePrefs";
 import { LEAD_WALK_SPEED_TILES, MAX_VISIBLE_SUBAGENTS, SUBAGENT_WALK_SPEED_TILES } from "./constants";
 import type { DragLanding } from "./dragLanding";
 import { crewSlotPoint, type SeatPlacement, type WorkStyle } from "./furnitureGeometry";
@@ -320,9 +321,22 @@ export function subagentMood(child: SubagentSummary): DerivedAnimationState {
   return "ready_hot";
 }
 
-/** Sleeping idle subagents stay off-stage in the 3D Guildhouse to save rendering resources. */
-export function isSubagentVisibleOnCampus(child: SubagentSummary): boolean {
-  return subagentMood(child) !== "idle_sleeping";
+/** How many subagents show per lead, and whether sleeping ones stay on stage. */
+export interface SubagentDisplay {
+  max: number;
+  showIdle: boolean;
+}
+
+export const DEFAULT_SUBAGENT_DISPLAY: SubagentDisplay = { max: MAX_VISIBLE_SUBAGENTS, showIdle: false };
+
+/** Sleeping idle subagents stay off-stage in the 3D Guildhouse to save rendering resources, unless asked to show. */
+export function isSubagentVisibleOnCampus(child: SubagentSummary, showIdle = false): boolean {
+  return showIdle || subagentMood(child) !== "idle_sleeping";
+}
+
+/** The subagents drawn beside one lead, in order, cut to the limit. */
+export function visibleSubagents(children: readonly SubagentSummary[], display: SubagentDisplay): SubagentSummary[] {
+  return children.filter((child) => isSubagentVisibleOnCampus(child, display.showIdle)).slice(0, display.max);
 }
 
 /** True only when a seat's home is a seated station chair (standing stations on adjacent floor tiles never exempt blocking decor). */
@@ -642,10 +656,13 @@ export class CharacterLayer {
       }
       alive.add(lead.key);
 
-      const children = (index.runtimesBySeat.get(seat.seatId)?.subagents ?? []).filter(isSubagentVisibleOnCampus);
+      const children = visibleSubagents(index.runtimesBySeat.get(seat.seatId)?.subagents ?? [], {
+        max: getDevicePref("campus.maxSubagents"),
+        showIdle: getDevicePref("campus.showIdleSubagents"),
+      });
       // Mini-chibis gather on the camera side of the station (in front of NW / NE desks too).
       const crewOrigin = home.placement?.crewOrigin ?? home.point;
-      children.slice(0, MAX_VISIBLE_SUBAGENTS).forEach((child, slot) => {
+      children.forEach((child, slot) => {
         const key = `${seat.seatId}/${child.childId}`;
         const existedMini = this.entities.has(key);
         const mini = this.ensureEntity(key, "subagent", seat.seatId, child.childId, family, crewSlotPoint(crewOrigin, slot));

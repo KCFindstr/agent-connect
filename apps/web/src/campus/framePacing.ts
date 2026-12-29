@@ -21,6 +21,18 @@ export interface FramePacingState {
   touchDevice?: boolean;
   /** Text is being typed on a touch device: a room frame must not hold up the next letter. */
   typing?: boolean;
+  /** Upper limit chosen in settings. Over 60 it also raises the rate while something moves. */
+  fpsCap?: number;
+  /** Settings: an unfocused window stops drawing instead of drawing slowly. */
+  stopInBackground?: boolean;
+}
+
+/** Above any screen's rate, so every animation frame is drawn. */
+const EVERY_SCREEN_FRAME = 1000;
+
+/** The "Frame rate at most" choice as a limit. */
+export function fpsCapOf(choice: "30" | "60" | "120" | "display"): number {
+  return choice === "display" ? EVERY_SCREEN_FRAME : Number(choice);
 }
 
 const TYPING_FPS = 8;
@@ -32,12 +44,13 @@ export const TYPING_PAUSE_MS = 600;
  * `0` means skip rendering completely (true zero-GPU sleep while hidden, occluded, or idle under Reduce Motion).
  */
 export function targetFpsFor(state: FramePacingState): number {
-  const fps = roomFpsFor(state);
+  const fps = Math.min(roomFpsFor(state), state.fpsCap ?? 60);
   return state.typing ? Math.min(fps, TYPING_FPS) : fps;
 }
 
 function roomFpsFor(state: FramePacingState): number {
   if (state.documentHidden || state.occluded) return 0;
+  if (!state.windowFocused && state.stopInBackground) return 0;
   if (state.reduceMotion) {
     if (!state.activeInteraction && !state.characterMotion) return 0;
     return state.quality === "eco" ? 24 : 30;
@@ -48,7 +61,7 @@ function roomFpsFor(state: FramePacingState): number {
     return 8;
   }
   if (state.activeInteraction || (state.characterMotion && !state.touchDevice)) {
-    return state.quality === "eco" ? 30 : 60;
+    return state.quality === "eco" ? 30 : Math.max(60, state.fpsCap ?? 60);
   }
   if (state.quality === "high") return 60;
   if (state.quality === "balanced") return 30;

@@ -136,10 +136,13 @@ pub fn world_tool_arg_spec(tool_name: &str) -> &'static [(&'static str, WorldToo
             ("content_base64", String),
             ("filename", String),
             ("mime_type", String),
+            ("pin", Bool),
+            ("artifact_id", String),
         ],
         "board_list_artifacts" => &[("limit", Integer)],
         "board_read_artifact" => &[
             ("artifact_id", String),
+            ("version", Integer),
             ("start_line", Integer),
             ("end_line", Integer),
             ("max_bytes", Integer),

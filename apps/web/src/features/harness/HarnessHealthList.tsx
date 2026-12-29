@@ -2,7 +2,7 @@
 import type { HarnessHealth, HarnessKind, HarnessSignInCommand } from "@acr/shared-types";
 import { ClipboardCopy, ExternalLink, FolderOpen, LogIn, RefreshCw, TriangleAlert, X } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
@@ -15,14 +15,16 @@ import {
   submitHarnessSignInInput,
   useGuildStore,
   useHarnessHealth,
+  useQuotaRead,
 } from "../../stores";
 import { captureScopeOrigin, getClient, isScopeOriginActive, settle } from "../../stores/guild/support";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, GuildTextField, cx, toneClass } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
+import { useQuotaWarnLevels } from "../shared/warnLevels";
 import { RepoPathInput } from "../shared/RepoPathInput";
 import { formatQuotaPercent, quotaLeft } from "../stats/quotaMath";
-import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, formatQuotaWindowLabel, harnessAdvisory, healthAdvice, isUsable, signInCommand } from "./harnessModel";
+import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, currentQuotaWindows, formatQuotaWindowLabel, harnessAdvisory, healthAdvice, isUsable, signInCommand } from "./harnessModel";
 
 function SignInCommand({ harness, executable }: { harness: HarnessKind; executable?: string }): ReactElement | null {
   const { t } = useI18n();
@@ -186,6 +188,10 @@ export function HarnessSignInControls({
 function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health: HarnessHealth | null; footer: ReactNode }): ReactElement {
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
+  const records = useGuildStore((state) => state.ledgers?.accountQuotas);
+  const quotas = useMemo(() => (health ? currentQuotaWindows(health, records ?? []) : []), [health, records]);
+  useQuotaRead(harness);
+  const levels = useQuotaWarnLevels();
   const family = HARNESS_FAMILY[harness];
   const name = t(`settings.harness.name.${harness}`);
   const advice = health ? healthAdvice(health) : null;
@@ -228,9 +234,9 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
         ) : null}
         {footer}
       </div>
-      {health && health.quota.length > 0 ? (
+      {quotas.length > 0 ? (
         <div className="flex min-w-0 flex-1 basis-48 flex-col gap-2">
-          {health.quota.map((quota) => {
+          {quotas.map((quota) => {
             const label = formatQuotaWindowLabel(t, quota);
             const left = quota.usedPercent === null ? null : quotaLeft(quota.usedPercent / 100);
             const leftText = left === null ? null : t("ledgers.quotaLeft", { value: formatQuotaPercent(left, locale) });
@@ -242,6 +248,7 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
                 label={label}
                 tone="mint"
                 lowIsBad
+                thresholds={levels}
                 value={left}
                 valueText={leftText === null ? undefined : quota.resetsAt ? `${leftText} · ${t("harness.quota.resets", { time: relative(quota.resetsAt) })}` : leftText}
               />
@@ -332,6 +339,25 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
     }
   }
 
+  // A CLI shown alone has the button among its own; a list has one for all of them.
+  const alone = harnesses.length === 1;
+  const recheck = supported ? (
+    <GuildButton
+      size={alone ? "xs" : "sm"}
+      variant={alone ? "ghost" : "sky"}
+      leadingIcon={<RefreshCw />}
+      loading={checking}
+      disabled={changing !== null}
+      onClick={() => {
+        setPathError(null);
+        void probeHarnesses(true);
+      }}
+    >
+      {t("harness.check")}
+    </GuildButton>
+  ) : null;
+  const status = !supported ? t("harness.unavailable") : checking ? t("harness.checking") : error ? t("harness.checkFailed", { message: error }) : null;
+
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
       {problems?.map((problem) => (
@@ -346,8 +372,9 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
           return (
             <HarnessRow key={harness} harness={harness} health={item} footer={(
               <>
-                {(canPickNative || canEditPath || canSignIn) && harness !== "byok" ? (
+                {(alone || canPickNative || canEditPath || canSignIn) && harness !== "byok" ? (
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {alone ? recheck : null}
                     {canSignIn && isUsable(item) ? (
                       <HarnessSignInControls harness={harness} prominent={false} labelKey="harness.signIn.again" />
                     ) : null}
@@ -392,7 +419,6 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
                   >
                     <RepoPathInput
                       mode="files"
-                      hideBrowse
                       value={editingPath.value}
                       onChange={(value) => setEditingPath({ harness, value })}
                       label={t("harness.executable.pathLabel")}
@@ -432,24 +458,10 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
           );
         })}
       </ul>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {supported ? (
-          <GuildButton
-            size="sm"
-            variant="sky"
-            leadingIcon={<RefreshCw />}
-            loading={checking}
-            disabled={changing !== null}
-            onClick={() => {
-              setPathError(null);
-              void probeHarnesses(true);
-            }}
-          >
-            {t("harness.check")}
-          </GuildButton>
-        ) : null}
-        <p role="status" className={cx("min-w-0 flex-1 text-[12.5px] leading-snug", error ? "font-bold text-rose-deep" : "text-ink-muted")}>
-          {!supported ? t("harness.unavailable") : checking ? t("harness.checking") : error ? t("harness.checkFailed", { message: error }) : null}
+      <div className={alone ? "contents" : "flex min-w-0 flex-wrap items-center gap-2"}>
+        {alone ? null : recheck}
+        <p role="status" className={cx("min-w-0 flex-1 text-[12.5px] leading-snug", alone && (checking || status === null) && "sr-only", error ? "font-bold text-rose-deep" : "text-ink-muted")}>
+          {status}
         </p>
       </div>
     </div>

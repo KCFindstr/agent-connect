@@ -991,17 +991,52 @@ impl AgentDriver for FakeDriver {
         ))
     }
 
-    async fn run_btw(
+    async fn open_btw_session(
         &self,
-        req: crate::btw::BtwDriverRequest,
+        req: crate::btw::BtwSessionOpenRequest,
+    ) -> DriverResult<std::sync::Arc<dyn crate::btw::BtwSession>> {
+        Ok(std::sync::Arc::new(FakeBtwSession {
+            forked_from_session: req.source_session_id.is_some(),
+            turn_lock: tokio::sync::Mutex::new(()),
+            history: tokio::sync::Mutex::new(Vec::new()),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+}
+
+struct FakeBtwSession {
+    forked_from_session: bool,
+    /// Held across `ask` AND acquired in `close` to match real drivers (Claude/Codex/ACP) so
+    /// tests detect any caller bug that invokes `close()` before dropping a hung `ask()` future.
+    turn_lock: tokio::sync::Mutex<()>,
+    history: tokio::sync::Mutex<Vec<String>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::btw::BtwSession for FakeBtwSession {
+    fn forked_from_session(&self) -> bool {
+        self.forked_from_session
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn ask(
+        &self,
+        turn: crate::btw::BtwTurnRequest,
         events: mpsc::Sender<crate::btw::BtwDriverEvent>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> DriverResult<()> {
         use crate::btw::BtwDriverEvent;
-        let forked_from_session = req.source_session_id.is_some();
+        let _turn_guard = self.turn_lock.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DriverError::Closed);
+        }
         let _ = events
             .send(BtwDriverEvent::Started {
-                forked_from_session,
+                forked_from_session: self.forked_from_session,
             })
             .await;
         if *cancel.borrow() {
@@ -1009,8 +1044,8 @@ impl AgentDriver for FakeDriver {
         }
         let _ = events
             .send(BtwDriverEvent::Chat(Box::new(DriverEvent::ToolStarted {
-                turn_id: req.btw_id.clone(),
-                tool_call_id: "read".into(),
+                turn_id: turn.turn_key.clone(),
+                tool_call_id: format!("read-{}", turn.turn_number),
                 child_id: None,
                 tool_name: "Read".into(),
                 input: serde_json::json!({"path":"src/lib.rs"}),
@@ -1018,7 +1053,22 @@ impl AgentDriver for FakeDriver {
                 parsed_command: None,
             })))
             .await;
-        if req.prompt.starts_with("slow:") {
+        if turn.prompt.starts_with("hang:") {
+            // Simulates a driver that ignores cancellation and never settles while holding its
+            // internal session lock.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            return Ok(());
+        }
+        if turn.prompt.starts_with("slow_settle:") {
+            tokio::select! {
+                _ = cancel.changed() => {
+                    // Simulate clean interrupt drain (e.g. Claude draining trailing `result`).
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+        } else if turn.prompt.starts_with("slow:") {
             tokio::select! {
                 _ = cancel.changed() => return Ok(()),
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
@@ -1027,11 +1077,40 @@ impl AgentDriver for FakeDriver {
         if *cancel.borrow() {
             return Ok(());
         }
-        let reply = format!("fake-btw: {}", req.prompt.trim());
+        let mut history = self.history.lock().await;
+        let prev_count = history.len();
+        let trimmed = turn.prompt.trim().to_owned();
+        history.push(trimmed.clone());
+        let mut extras = Vec::new();
+        if !turn.attachments.is_empty() {
+            let names: Vec<&str> = turn
+                .attachments
+                .iter()
+                .map(|a| a.file.name.as_str())
+                .collect();
+            extras.push(format!("files=[{}]", names.join(",")));
+        }
+        if !turn.mentions.is_empty() {
+            let paths: Vec<&str> = turn.mentions.iter().map(|m| m.path.as_str()).collect();
+            extras.push(format!("mentions=[{}]", paths.join(",")));
+        }
+        let suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extras.join("; "))
+        };
+        let reply = if turn.turn_number <= 1 && prev_count == 0 {
+            format!("fake-btw: {trimmed}{suffix}")
+        } else {
+            format!(
+                "fake-btw(t{}, prev={prev_count}): {trimmed}{suffix}",
+                turn.turn_number
+            )
+        };
         let _ = events
             .send(BtwDriverEvent::Chat(Box::new(DriverEvent::ToolCompleted {
-                turn_id: req.btw_id.clone(),
-                tool_call_id: "read".into(),
+                turn_id: turn.turn_key.clone(),
+                tool_call_id: format!("read-{}", turn.turn_number),
                 child_id: None,
                 succeeded: true,
                 output_summary: None,
@@ -1041,7 +1120,7 @@ impl AgentDriver for FakeDriver {
         let _ = events
             .send(BtwDriverEvent::Chat(Box::new(
                 DriverEvent::AssistantSnapshot {
-                    turn_id: req.btw_id,
+                    turn_id: turn.turn_key,
                     item_id: None,
                     text: reply,
                     truncated: false,
@@ -1050,6 +1129,12 @@ impl AgentDriver for FakeDriver {
             .await;
         let _ = events.send(BtwDriverEvent::Completed).await;
         Ok(())
+    }
+
+    async fn close(&self) {
+        let _turn_guard = self.turn_lock.lock().await;
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 

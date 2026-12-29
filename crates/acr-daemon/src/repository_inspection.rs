@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use acr_core::artifact_fs::PinnedContainmentRoot;
@@ -12,6 +13,19 @@ use tokio::io::AsyncReadExt;
 const MAX_METADATA: u64 = 16 * 1024 * 1024;
 const STATUS_OUTPUT: u64 = 1024 * 1024;
 const STATUS_PATH_LIMIT: usize = 5000;
+const DEFAULT_MAX_CHANGED_FILES: usize = 500;
+static MAX_CHANGED_FILES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_CHANGED_FILES);
+
+/// Updates the maximum number of changed files returned per working-tree listing
+/// (`git.maxChangedFiles`, 100..=5000).
+pub fn set_max_changed_files(limit: usize) {
+    MAX_CHANGED_FILES.store(limit.clamp(100, 5000), Ordering::Relaxed);
+}
+
+/// Returns the active working-tree changed-file listing cap.
+pub fn max_changed_files() -> usize {
+    MAX_CHANGED_FILES.load(Ordering::Relaxed)
+}
 /// Inside the 6 second limit of the whole inspection, so a slow status still leaves the rest.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(4);
 /// Worktree cleanup/status verification runs explicitly on demand and may scan larger Windows repos.
@@ -897,8 +911,9 @@ impl ReviewGit {
         } else {
             result.truncated = true;
         }
-        if result.files.len() > 500 {
-            result.files.truncate(500);
+        let max_files = max_changed_files();
+        if result.files.len() > max_files {
+            result.files.truncate(max_files);
             result.truncated = true;
         }
         let root = self.git.workspace.clone();
@@ -939,8 +954,12 @@ impl ReviewGit {
         path: &str,
         scope: acr_core::review::WorkingTreeDiffScope,
         ignore_whitespace: bool,
+        context_lines: Option<u32>,
     ) -> CoreResult<acr_core::review::FileDiff> {
-        use acr_core::review::{WorkingTreeDiffScope, WorkingTreeStatus, FILE_DIFF_LIMIT};
+        use acr_core::review::{
+            effective_diff_context_lines, WorkingTreeDiffScope, WorkingTreeStatus, FILE_DIFF_LIMIT,
+        };
+        let unified_arg = format!("--unified={}", effective_diff_context_lines(context_lines));
         let status = self.status().await?.ok_or_else(unavailable)?;
         let file = parse_review_status(&status)
             .into_iter()
@@ -952,7 +971,7 @@ impl ReviewGit {
                     return Err(crate::review::file_not_found());
                 };
                 let mut command = self.diff_command()?;
-                command.args(["--cached", "--unified=3", "--patch"]);
+                command.args(["--cached", unified_arg.as_str(), "--patch"]);
                 if ignore_whitespace {
                     command.arg("-w");
                 }
@@ -977,7 +996,7 @@ impl ReviewGit {
                     .map_err(|_| unavailable())?;
                 }
                 let mut command = self.diff_command()?;
-                command.args(["--unified=3", "--patch"]);
+                command.args([unified_arg.as_str(), "--patch"]);
                 if ignore_whitespace {
                     command.arg("-w");
                 }
@@ -1007,7 +1026,7 @@ impl ReviewGit {
                 if !self.git.has_head {
                     command.arg("--cached");
                 }
-                command.args(["--unified=3", "--patch"]);
+                command.args([unified_arg.as_str(), "--patch"]);
                 if ignore_whitespace {
                     command.arg("-w");
                 }
@@ -1391,7 +1410,8 @@ mod tests {
             .file_diff(
                 "untracked.txt",
                 acr_core::review::WorkingTreeDiffScope::Unstaged,
-                false
+                false,
+                None,
             )
             .await
             .unwrap()
@@ -1401,7 +1421,8 @@ mod tests {
             .file_diff(
                 "untracked.txt",
                 acr_core::review::WorkingTreeDiffScope::Staged,
-                false
+                false,
+                None,
             )
             .await
             .is_err());
@@ -1409,7 +1430,8 @@ mod tests {
             .file_diff(
                 "../outside",
                 acr_core::review::WorkingTreeDiffScope::Unstaged,
-                false
+                false,
+                None,
             )
             .await
             .is_err());
@@ -1656,14 +1678,14 @@ mod tests {
         assert_eq!((unstaged.additions, unstaged.deletions), (2, 0));
 
         let staged_diff = git
-            .file_diff("dual.txt", WorkingTreeDiffScope::Staged, false)
+            .file_diff("dual.txt", WorkingTreeDiffScope::Staged, false, None)
             .await
             .unwrap();
         assert!(staged_diff.diff.contains("+staged-line"));
         assert!(!staged_diff.diff.contains("+unstaged-1"));
 
         let unstaged_diff = git
-            .file_diff("dual.txt", WorkingTreeDiffScope::Unstaged, false)
+            .file_diff("dual.txt", WorkingTreeDiffScope::Unstaged, false, None)
             .await
             .unwrap();
         assert!(unstaged_diff.diff.contains("+unstaged-1"));
@@ -1757,12 +1779,12 @@ mod tests {
         let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
 
         let normal = git
-            .file_diff("ws.txt", WorkingTreeDiffScope::Unstaged, false)
+            .file_diff("ws.txt", WorkingTreeDiffScope::Unstaged, false, None)
             .await
             .unwrap();
         assert!(normal.diff.contains("-hello world"));
         let ignored = git
-            .file_diff("ws.txt", WorkingTreeDiffScope::Unstaged, true)
+            .file_diff("ws.txt", WorkingTreeDiffScope::Unstaged, true, None)
             .await
             .unwrap();
         assert!(!ignored.diff.contains("-hello world"));
@@ -1820,7 +1842,7 @@ mod tests {
 
         let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
         let combined_diff = git
-            .file_diff("staged.txt", WorkingTreeDiffScope::Combined, false)
+            .file_diff("staged.txt", WorkingTreeDiffScope::Combined, false, None)
             .await
             .unwrap();
         assert!(combined_diff.diff.contains("+indexed-v1"));
@@ -1845,5 +1867,85 @@ mod tests {
             Some("only-on-disk\n")
         );
         assert_eq!(untracked_contents.new_label, "Working Tree");
+    }
+
+    #[tokio::test]
+    async fn worktree_file_diff_honors_context_lines_and_clamps_range() {
+        use acr_core::review::WorkingTreeDiffScope;
+        let temp = Scratch::new().unwrap();
+        let workspace = temp.0.join("repo");
+        fs::create_dir(&workspace).unwrap();
+        let exe = git_binary().unwrap();
+        let run = |args: &[&str]| {
+            let mut command = git_command(&exe, &workspace);
+            command.args(args);
+            command
+        };
+        assert!(run_git(run(&["init"]), 4096).await.unwrap().0);
+        assert!(run_git(run(&["config", "user.email", "t@example.com"]), 4096)
+            .await
+            .unwrap()
+            .0);
+        assert!(run_git(run(&["config", "user.name", "Test"]), 4096)
+            .await
+            .unwrap()
+            .0);
+
+        let make_lines = |middle: &str| {
+            let mut out = String::new();
+            for i in 1..=50 {
+                if i == 25 {
+                    out.push_str(middle);
+                } else {
+                    out.push_str(&format!("line-{i:02}\n"));
+                }
+            }
+            out
+        };
+        fs::write(workspace.join("ctx.txt"), make_lines("line-25-old\n")).unwrap();
+        assert!(run_git(run(&["add", "ctx.txt"]), 4096).await.unwrap().0);
+        assert!(run_git(run(&["commit", "-m", "init"]), 4096)
+            .await
+            .unwrap()
+            .0);
+        fs::write(workspace.join("ctx.txt"), make_lines("line-25-new\n")).unwrap();
+
+        let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
+        let count_context = |diff: &str| -> usize {
+            diff.lines()
+                .skip_while(|line| !line.starts_with("@@"))
+                .skip(1)
+                .filter(|line| line.starts_with(' '))
+                .count()
+        };
+
+        for scope in [WorkingTreeDiffScope::Unstaged, WorkingTreeDiffScope::Combined] {
+            let d0 = git.file_diff("ctx.txt", scope, false, Some(0)).await.unwrap();
+            let d_default = git.file_diff("ctx.txt", scope, false, None).await.unwrap();
+            let d10 = git.file_diff("ctx.txt", scope, false, Some(10)).await.unwrap();
+            let d_clamped = git.file_diff("ctx.txt", scope, false, Some(99)).await.unwrap();
+            assert_eq!(count_context(&d0.diff), 0);
+            assert_eq!(count_context(&d_default.diff), 6); // 3 before + 3 after
+            assert_eq!(count_context(&d10.diff), 20); // 10 before + 10 after
+            assert_eq!(count_context(&d_clamped.diff), 40); // clamped to 20 before + 20 after
+        }
+
+        assert!(run_git(run(&["add", "ctx.txt"]), 4096).await.unwrap().0);
+        let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
+        let staged_0 = git
+            .file_diff("ctx.txt", WorkingTreeDiffScope::Staged, false, Some(0))
+            .await
+            .unwrap();
+        let staged_def = git
+            .file_diff("ctx.txt", WorkingTreeDiffScope::Staged, false, None)
+            .await
+            .unwrap();
+        let staged_10 = git
+            .file_diff("ctx.txt", WorkingTreeDiffScope::Staged, false, Some(10))
+            .await
+            .unwrap();
+        assert_eq!(count_context(&staged_0.diff), 0);
+        assert_eq!(count_context(&staged_def.diff), 6);
+        assert_eq!(count_context(&staged_10.diff), 20);
     }
 }

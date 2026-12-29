@@ -1058,6 +1058,117 @@ pub(crate) fn ensure_windows_aumid_registered(app: &AppHandle) {
     }
 }
 
+/// Applies the `desktop.autostart` setting to the current user's OS login-item configuration.
+/// No-ops cleanly if already in the requested state to avoid unnecessary writes.
+pub(crate) fn apply_autostart(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        const VALUE_NAME: &str = "AgentConnectReCode";
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if enabled {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let desired = format!("\"{}\"", normalize_windows_icon_path(&exe));
+            let existing: Option<String> = hkcu
+                .open_subkey_with_flags(RUN_KEY, KEY_READ)
+                .ok()
+                .and_then(|key| key.get_value(VALUE_NAME).ok());
+            if existing.as_deref() == Some(desired.as_str()) {
+                return;
+            }
+            match hkcu.create_subkey(RUN_KEY) {
+                Ok((key, _)) => {
+                    if let Err(err) = key.set_value(VALUE_NAME, &desired) {
+                        tracing::warn!(%err, "failed to register desktop.autostart Run entry");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to open Windows Run key for desktop.autostart");
+                }
+            }
+        } else if let Ok(key) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_SET_VALUE) {
+            if key.get_value::<String, _>(VALUE_NAME).is_ok() {
+                if let Err(err) = key.delete_value(VALUE_NAME) {
+                    tracing::warn!(%err, "failed to remove desktop.autostart Run entry");
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let plist = PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("com.rabimimi.acr.plist");
+        if enabled {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let exe_xml = exe
+                .to_string_lossy()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>com.rabimimi.acr</string>\n  <key>ProgramArguments</key><array><string>{exe_xml}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict></plist>\n"
+            );
+            if std::fs::read_to_string(&plist).ok().as_deref() == Some(body.as_str()) {
+                return;
+            }
+            if let Some(parent) = plist.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(&plist, body) {
+                tracing::warn!(%err, "failed to write macOS LaunchAgent plist for desktop.autostart");
+            }
+        } else if plist.exists() {
+            if let Err(err) = std::fs::remove_file(&plist) {
+                tracing::warn!(%err, "failed to remove macOS LaunchAgent plist for desktop.autostart");
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        let Some(config_dir) = config_dir else {
+            return;
+        };
+        let desktop_file = config_dir.join("autostart").join("com.rabimimi.acr.desktop");
+        if enabled {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let body = format!(
+                "[Desktop Entry]\nType=Application\nName=Agent Connect! Re: Code\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+                exe.to_string_lossy().replace('"', "\\\"")
+            );
+            if std::fs::read_to_string(&desktop_file).ok().as_deref() == Some(body.as_str()) {
+                return;
+            }
+            if let Some(parent) = desktop_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(&desktop_file, body) {
+                tracing::warn!(%err, "failed to write XDG autostart desktop entry");
+            }
+        } else if desktop_file.exists() {
+            if let Err(err) = std::fs::remove_file(&desktop_file) {
+                tracing::warn!(%err, "failed to remove XDG autostart desktop entry");
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn deliver_platform_notification(
     app: &AppHandle,

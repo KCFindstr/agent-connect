@@ -50,7 +50,16 @@ impl WorldToolHandler {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let (preview, truncated) = acr_core::sqlite::inbox::prepare_peer_message(text);
+                let msg_limit = self
+                    .store
+                    .load_guild_settings()
+                    .await
+                    .ok()
+                    .map(|s| s.effective_u32("collab.messageMaxChars", None) as usize)
+                    .unwrap_or(acr_core::sqlite::inbox::PEER_MESSAGE_LIMIT)
+                    .clamp(4_000, 128_000);
+                let (preview, truncated) =
+                    acr_core::sqlite::inbox::prepare_peer_message_with_limit(text, msg_limit);
                 if preview.is_empty() || target_id == seat.seat_id {
                     return Ok(McpToolOutcome::denied(
                         "invalid_arguments",
@@ -174,7 +183,7 @@ impl WorldToolHandler {
                     "crossProject": cross_project,
                     "mode": mode,
                     "truncated": truncated,
-                    "limit": acr_core::sqlite::inbox::PEER_MESSAGE_LIMIT
+                    "limit": msg_limit
                 });
                 for (key, value) in wait {
                     receipt[key] = value;

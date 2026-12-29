@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
 import { useSeat, useUiStore } from "../../stores";
+import { useDevicePref } from "../../stores/devicePrefs";
 import { getClient } from "../../stores/guild/support";
 import type { GuildMenuItem } from "../../ui";
 import { GuildBadge, GuildButton } from "../../ui";
@@ -158,15 +159,18 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const target = useMemo(() => diffTargetOf(tab), [tab]);
   const seat = useSeat(tab.seatId ?? null);
   const git = target !== null && diffSourceIsGit(target.source);
-  const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
+  const [whitespaceChoice, setIgnoreWhitespace] = useState<boolean | null>(null);
+  const ignoreWhitespaceByDefault = useDevicePref("diff.ignoreWhitespace");
+  const ignoreWhitespace = whitespaceChoice ?? ignoreWhitespaceByDefault;
+  const contextLines = useDevicePref("diff.contextLines");
   const [refreshNonce, setRefreshNonce] = useState(0);
   const ws = git && ignoreWhitespace;
   const baseKey = target ? `diff\u0001${target.projectId}\u0001${target.seatId ?? ""}\u0001${diffSourceKey(target.source)}\u0001${target.relPath}` : "";
-  const syncKey = `${baseKey}${ws ? "\u0001w" : ""}\u0001${refreshNonce}`;
+  const syncKey = `${baseKey}${ws ? "\u0001w" : ""}${git ? `\u0001${contextLines}` : ""}\u0001${refreshNonce}`;
   // Only commit objects are immutable. Turn changes may have arrived while hidden.
   const retainOnHide = target?.source.kind === "commit";
   const query = useClientQuery(syncKey, target !== null, (client) =>
-    target ? loadDiffTarget(client, target, { ignoreWhitespace: ws }) : Promise.reject(new Error("missing diff target")),
+    target ? loadDiffTarget(client, target, { ignoreWhitespace: ws, contextLines }) : Promise.reject(new Error("missing diff target")),
     { retainOnHide },
   );
   const { reload } = query;
@@ -215,7 +219,8 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const width = useElementWidth(rootRef);
   const [layoutChoice, setLayoutChoice] = useState<DiffLayout | null>(null);
-  const layout: DiffLayout = layoutChoice ?? (width >= DIFF_SPLIT_MIN_PX ? "split" : "unified");
+  const preferredLayout = useDevicePref("diff.layout");
+  const layout: DiffLayout = layoutChoice ?? (preferredLayout !== "auto" ? preferredLayout : width >= DIFF_SPLIT_MIN_PX ? "split" : "unified");
   const commandsRef = useRef<DiffCommands | null>(null);
 
   const openFile = (): void => {

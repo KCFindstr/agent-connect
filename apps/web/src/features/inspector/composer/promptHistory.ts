@@ -1,12 +1,12 @@
 /**
- * Per-thread sent prompt history (max 50 entries, consecutive duplicates collapsed) and
+ * Per-thread sent prompt history (50 entries by default, consecutive duplicates collapsed) and
  * per-thread draft stash (`Ctrl/Cmd+S`). Safe in SSR and Node unit tests with `sessionStorage`
  * guarded behind `typeof window !== "undefined"` and `try/catch` over an in-memory fallback.
  */
 
 import type { Draft } from "./drafts";
 
-const MAX_HISTORY_ENTRIES = 50;
+export const DEFAULT_HISTORY_ENTRIES = 50;
 const HISTORY_STORAGE_PREFIX = "acr:prompt-history:v1:";
 const STASH_STORAGE_PREFIX = "acr:prompt-stash:v1:";
 
@@ -37,7 +37,7 @@ function emitStashedDraftChanged(): void {
   for (const listener of stashListeners) listener();
 }
 
-function loadPersistedHistory(threadKey: string): readonly string[] | null {
+function loadPersistedHistory(threadKey: string, limit: number): readonly string[] | null {
   const storage = getSessionStorage();
   if (!storage) return null;
   try {
@@ -46,7 +46,7 @@ function loadPersistedHistory(threadKey: string): readonly string[] | null {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return null;
     const entries = parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-    return entries.slice(-MAX_HISTORY_ENTRIES);
+    return entries.slice(-limit);
   } catch {
     return null;
   }
@@ -85,25 +85,25 @@ function persistStash(threadKey: string, text: string | null): void {
   }
 }
 
-/** Returns sent prompts for `threadKey` in oldest-to-newest order (up to 50). */
-export function getPromptHistory(threadKey: string): readonly string[] {
+/** Returns sent prompts for `threadKey` in oldest-to-newest order (up to `limit`). */
+export function getPromptHistory(threadKey: string, limit = DEFAULT_HISTORY_ENTRIES): readonly string[] {
   const cached = historyByThread.get(threadKey);
-  if (cached !== undefined) return cached;
-  const loaded = loadPersistedHistory(threadKey);
+  if (cached !== undefined) return cached.length > limit ? cached.slice(-limit) : cached;
+  const loaded = loadPersistedHistory(threadKey, Math.max(limit, DEFAULT_HISTORY_ENTRIES));
   if (loaded !== null) {
     const frozen = Object.freeze([...loaded]);
     historyByThread.set(threadKey, frozen);
-    return frozen;
+    return frozen.length > limit ? frozen.slice(-limit) : frozen;
   }
   return Object.freeze([]);
 }
 
 /** Records a non-blank sent prompt for `threadKey`, collapsing consecutive identical sends. */
-export function recordPromptHistory(threadKey: string, text: string): void {
+export function recordPromptHistory(threadKey: string, text: string, limit = DEFAULT_HISTORY_ENTRIES): void {
   if (text.trim().length === 0) return;
-  const current = getPromptHistory(threadKey);
+  const current = getPromptHistory(threadKey, limit);
   if (current[current.length - 1] === text) return;
-  const next = Object.freeze([...current, text].slice(-MAX_HISTORY_ENTRIES));
+  const next = Object.freeze([...current, text].slice(-limit));
   historyByThread.set(threadKey, next);
   persistHistory(threadKey, next);
 }

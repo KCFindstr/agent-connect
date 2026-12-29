@@ -16,8 +16,10 @@ import type {
   DeviceGrant,
   DeviceId,
   DispatchTarget,
+  HostPathMode,
   ObjectId,
   OperationAdmissionAck,
+  PatchSettingsRequest,
   PendingRequestResolution,
   PinUploadedArtifactRequest,
   ProjectId,
@@ -245,7 +247,7 @@ export interface GuildSeatActions {
   /** Stores what the agent should wear. `false` when it was refused; the newest record is then loaded again. */
   setSeatPersona: (seatId: SeatId, expectedRevision: number, persona: SeatPersona, options?: { silentInitialConflict?: boolean }) => Promise<boolean>;
   /** The system's folder dialog; `null` when it was closed or is not available. */
-  pickDirectory: () => Promise<string | null>;
+  pickHostPath: (mode: HostPathMode) => Promise<string | null>;
   listSeatPresets: () => Promise<SeatPreset[] | null>;
   createSeatPreset: (draft: SeatPresetDraft) => Promise<SeatPreset | null>;
   updateSeatPreset: (presetId: string, draft: SeatPresetDraft) => Promise<SeatPreset | null>;
@@ -277,8 +279,6 @@ export interface GuildPodActions {
   grantProjectTrust: (inspection: ProjectTrustInspection, expectedRepoPath: string) => Promise<"granted" | "stale" | "failed">;
   revokeProjectTrust: (projectId: ProjectId) => Promise<ProjectPod | null>;
   acceptProjectSettings: (projectId: ProjectId, expectedHash: string) => Promise<void>;
-  /** Suggest local directory paths matching a typed prefix (empty when unsupported). */
-  completeLocalPath: (prefix: string) => Promise<string[]>;
   refreshWhiteboard: (projectId: ProjectId) => Promise<void>;
   loadWhiteboardPostsPage: (
     projectId: ProjectId,
@@ -297,6 +297,8 @@ export interface GuildPodActions {
     },
   ) => Promise<boolean>;
   deleteWhiteboardTask: (task: WhiteboardTask) => Promise<boolean>;
+  /** Shows at once, and goes back if the daemon refuses. */
+  setArtifactPinned: (artifact: WhiteboardArtifact, pinned: boolean) => Promise<boolean>;
   sendWhiteboardTasksToOwners: (projectId: ProjectId, taskIds: readonly string[]) => Promise<SendWhiteboardTasksResult | null>;
   transitionWhiteboardTask: (task: WhiteboardTask, status: WhiteboardTaskStatus, claimSeatId?: SeatId | null) => Promise<boolean>;
   pinUploadedArtifact: (input: PinUploadedArtifactRequest) => Promise<WhiteboardArtifact | null>;
@@ -385,6 +387,8 @@ export interface GuildBuildActions {
 export interface GuildAdminActions {
   refreshLedgers: () => Promise<void>;
   updateSettings: (patch: Partial<GuildSettings>) => Promise<void>;
+  /** Sets or resets settings described by a `SettingSpec`, one key at a time. */
+  patchSettings: (request: PatchSettingsRequest) => Promise<void>;
   revokeDevice: (deviceId: DeviceId) => Promise<void>;
   /** Desktop-only daemon passphrase (Argon2id in the daemon); resolves `true` once configured. */
   setCompanionPassphrase: (passphrase: string) => Promise<boolean>;

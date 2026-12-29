@@ -52,6 +52,8 @@ export interface GuildModalProps {
   size?: GuildModalSize;
   /** Hold a steady viewport-bounded height across tab switches (`h-[min(780px,86dvh)]`). */
   fixedHeight?: boolean;
+  /** The content fills a fixed-height body edge to edge and scrolls its own parts. */
+  flush?: boolean;
   /** Offer to fill the window (default: the large sizes that hold something to read). */
   maximizable?: boolean;
   closeOnBackdrop?: boolean;
@@ -80,6 +82,7 @@ export function GuildModal({
   children,
   size = "md",
   fixedHeight = false,
+  flush = false,
   maximizable = size === "xl" || (size === "lg" && fixedHeight),
   closeOnBackdrop = true,
   closeOnEscape = true,
@@ -218,7 +221,9 @@ export function GuildModal({
             <div className="absolute right-3 top-3 z-[3]">{closeButton}</div>
           ) : null)}
         {subHeader ? <div className="relative z-[1] flex-none px-5 pt-3">{subHeader}</div> : null}
-        {fixedHeight ? (
+        {fixedHeight && flush ? (
+          <div className={cx("pcr-panel-body pcr-modal-flush flex min-h-0 flex-1 overflow-hidden", !footer && BODY_EDGE, bodyClassName)}>{children}</div>
+        ) : fixedHeight ? (
           <div className={cx("pcr-modal-scroll-wrap relative flex min-h-0 flex-1 flex-col overflow-hidden", !footer && BODY_EDGE, bodyAtTop && "rounded-t-[inherit] pcr-modal-body--top")}>
             <div
               ref={bodyRef}

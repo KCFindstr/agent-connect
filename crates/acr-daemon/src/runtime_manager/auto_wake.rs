@@ -413,10 +413,12 @@ impl RuntimeManager {
                 continue;
             }
 
-            // Overdue by more than 60s (e.g. PC resumed from sleep): reschedule with per-seat
-            // stagger instead of firing every overdue agent in a burst. Missed cron occurrences
-            // are not replayed.
-            if now_ms.saturating_sub(next_ms) > OVERDUE_RESCHEDULE_THRESHOLD_MS {
+            // Overdue by more than 60s (e.g. PC resumed from sleep): when `autoWake.missed` is
+            // `"skip"` (default), reschedule with per-seat stagger instead of firing in a burst.
+            // When `"catch_up"`, fall through to run once and advance to the next future wake.
+            if !self.auto_wake_missed_catch_up.load(Ordering::Relaxed)
+                && now_ms.saturating_sub(next_ms) > OVERDUE_RESCHEDULE_THRESHOLD_MS
+            {
                 let rescheduled = reschedule_overdue_wake_ms(
                     &seat.seat_id,
                     &config,

@@ -200,6 +200,15 @@ pub(super) fn normalize(
         ));
     }
 
+    let fallback_window = claude_model_usage_context_window(
+        res.model_usage_since_last_result.as_ref(),
+        actual_model.as_deref(),
+    )
+    .or_else(|| claude_model_usage_context_window(res.model_usage.as_ref(), actual_model.as_deref()));
+    if state.context_window_limit.is_none() {
+        state.context_window_limit = fallback_window;
+    }
+
     if let Some(usage) = res.usage.as_ref().filter(|usage| usage.is_object()) {
         let input_tokens = usage
             .get("input_tokens")
@@ -264,6 +273,28 @@ pub(super) fn normalize(
                 },
             },
         ));
+        if let (Some(limit), Some(used)) = (
+            state.context_window_limit,
+            claude_result_context_tokens(usage),
+        ) {
+            if state.last_context_metrics != Some((used, limit)) {
+                if let Some(metrics) =
+                    build_claude_context_metrics(fence, &res.session_id, used, limit, now)
+                {
+                    state.last_context_metrics = Some((used, limit));
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::ContextMetricsUpdated { metrics },
+                        },
+                    ));
+                }
+            }
+        }
     }
 
     if matches!(outcome, TurnOutcome::Completed) && !state.lead_assistant_text_seen {
@@ -315,7 +346,6 @@ pub(super) fn normalize(
     }
     if !defer_terminal {
         state.prompt_suggestion = (state.prompt_suggestions
-            && is_live_human_result
             && matches!(outcome, TurnOutcome::Completed))
         .then(|| tokio::sync::watch::channel(None).0);
         state.last_settled_turn = Some((turn_id.clone(), outcome.clone()));

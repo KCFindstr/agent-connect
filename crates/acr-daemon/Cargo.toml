@@ -19,6 +19,7 @@ chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
 hmac.workspace = true
+http-body = "1"
 keyring.workspace = true
 rsa.workspace = true
 serde.workspace = true

@@ -4,7 +4,8 @@ use acr_core::commands::{
     CommandCatalog, CommandInvokeRequest, CommandInvokeResponse, CompletionCandidate,
 };
 use acr_core::domain::{
-    ApprovalMode, CollaborationMode, CreateProjectPodRequest, ProjectPod, UpdateProjectRequest,
+    ApprovalMode, CollaborationMode, CreateProjectPodRequest, HarnessKind, ProjectPod,
+    UpdateProjectRequest,
 };
 use acr_core::error::CoreRejection;
 use acr_core::history::*;
@@ -23,7 +24,8 @@ use acr_core::runtime::{ExpectedTurn, SeatRuntimeSnapshot, ThreadScope};
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, CampusLayoutExport, GuildSettings};
 use acr_core::store::CampusSnapshot;
 use acr_core::whiteboard::{
-    UpdateWhiteboardTaskRequest, WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus,
+    ArtifactVersion, UpdateWhiteboardTaskRequest, WhiteboardArtifact, WhiteboardPostResult,
+    WhiteboardTask, WhiteboardTaskStatus,
 };
 use acr_daemon::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
 use serde::Serialize;
@@ -232,8 +234,11 @@ pub async fn abandon_project_pod(
 }
 
 #[tauri::command]
-pub async fn complete_local_path(prefix: String) -> Result<Vec<String>, CoreRejection> {
-    tokio::task::spawn_blocking(move || crate::path_completion::complete(&prefix))
+pub async fn complete_host_path(
+    prefix: String,
+    mode: acr_daemon::path_completion::PathCompleteMode,
+) -> Result<acr_daemon::path_completion::HostPathCompletionResponse, CoreRejection> {
+    tokio::task::spawn_blocking(move || acr_daemon::path_completion::complete_rich(&prefix, mode))
         .await
         .map_err(|_| {
             acr_core::error::CoreError::Storage("path completion worker failed".into())
@@ -263,18 +268,44 @@ pub async fn get_whiteboard_snapshot(
         .map_err(|e| e.to_wire_rejection())
 }
 
-/// A pinned artifact's verified bytes, as a `mime_framed` binary reply.
+/// An artifact's verified bytes (newest version unless `version` is specified), as a `mime_framed` binary reply.
 #[tauri::command]
 pub async fn read_whiteboard_artifact(
     daemon: State<'_, DaemonHandle>,
     project_id: ProjectId,
     artifact_id: String,
+    version: Option<u32>,
 ) -> Result<tauri::ipc::Response, CoreRejection> {
     let (mime, bytes) = daemon
-        .read_whiteboard_artifact(&project_id, &artifact_id)
+        .read_whiteboard_artifact_version(&project_id, &artifact_id, version)
         .await
         .map_err(|e| e.to_wire_rejection())?;
     Ok(mime_framed(&mime, &bytes))
+}
+
+#[tauri::command]
+pub async fn set_artifact_pinned(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    artifact_id: String,
+    pinned: bool,
+) -> Result<WhiteboardArtifact, CoreRejection> {
+    daemon
+        .set_artifact_pinned(&Principal::Desktop, &project_id, &artifact_id, pinned)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_artifact_versions(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    artifact_id: String,
+) -> Result<Vec<ArtifactVersion>, CoreRejection> {
+    daemon
+        .list_artifact_versions(&Principal::Desktop, &project_id, &artifact_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())
 }
 
 /// The binary reply shared by file reads: the MIME type's length as two big-endian bytes, the MIME
@@ -531,6 +562,90 @@ pub async fn update_settings(
 }
 
 #[tauri::command]
+pub fn list_setting_specs(
+    daemon: State<'_, DaemonHandle>,
+) -> Vec<acr_core::setting_specs::SettingSpec> {
+    daemon.list_setting_specs()
+}
+
+#[tauri::command]
+pub async fn patch_settings(
+    app: tauri::AppHandle,
+    daemon: State<'_, DaemonHandle>,
+    request: acr_core::setting_specs::PatchSettingsRequest,
+) -> Result<GuildSettings, CoreRejection> {
+    let saved = daemon
+        .patch_settings(&Principal::Desktop, request)
+        .await
+        .map_err(|e| e.to_wire_rejection())?;
+    crate::apply_desktop_settings(&app, &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn read_dev_log(
+    daemon: State<'_, DaemonHandle>,
+    query: acr_core::dev_log::DevLogQuery,
+) -> Result<acr_core::dev_log::DevLogPage, CoreRejection> {
+    daemon
+        .read_dev_log(&Principal::Desktop, query)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn clear_dev_log(daemon: State<'_, DaemonHandle>) -> Result<(), CoreRejection> {
+    daemon
+        .clear_dev_log(&Principal::Desktop)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn report_client_log(
+    daemon: State<'_, DaemonHandle>,
+    entries: Vec<acr_core::dev_log::ClientLogEntry>,
+) -> Result<(), CoreRejection> {
+    daemon
+        .report_client_log(&Principal::Desktop, entries)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub fn list_cli_env(
+    daemon: State<'_, DaemonHandle>,
+    harness: HarnessKind,
+) -> Result<Vec<acr_core::setting_specs::CliEnvVar>, CoreRejection> {
+    daemon
+        .list_cli_env(&Principal::Desktop, harness)
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub fn set_cli_env(
+    daemon: State<'_, DaemonHandle>,
+    harness: HarnessKind,
+    name: String,
+    value: String,
+) -> Result<Vec<acr_core::setting_specs::CliEnvVar>, CoreRejection> {
+    daemon
+        .set_cli_env(&Principal::Desktop, harness, &name, &value)
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub fn remove_cli_env(
+    daemon: State<'_, DaemonHandle>,
+    harness: HarnessKind,
+    name: String,
+) -> Result<Vec<acr_core::setting_specs::CliEnvVar>, CoreRejection> {
+    daemon
+        .remove_cli_env(&Principal::Desktop, harness, &name)
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn list_wake_prompts(
     daemon: State<'_, DaemonHandle>,
     locale: Option<String>,
@@ -661,10 +776,25 @@ pub async fn start_btw_question(
     daemon: State<'_, DaemonHandle>,
     seat_id: SeatId,
     prompt: String,
+    btw_id: Option<String>,
+    attachment_ids: Option<Vec<String>>,
+    mentions: Option<Vec<acr_core::policy::FileMention>>,
+    artifact_mentions: Option<Vec<acr_core::policy::ArtifactMention>>,
     expected_daemon_epoch: Option<DaemonEpoch>,
 ) -> Result<acr_core::btw::BtwStartResult, CoreRejection> {
     daemon
-        .start_btw_question(&Principal::Desktop, &seat_id, prompt, expected_daemon_epoch)
+        .start_btw(
+            &Principal::Desktop,
+            &seat_id,
+            acr_core::btw::BtwStartRequest {
+                prompt,
+                btw_id,
+                attachment_ids: attachment_ids.unwrap_or_default(),
+                mentions: mentions.unwrap_or_default(),
+                artifact_mentions: artifact_mentions.unwrap_or_default(),
+                expected_daemon_epoch,
+            },
+        )
         .await
         .map_err(|e| e.to_wire_rejection())
 }
@@ -673,9 +803,32 @@ pub async fn start_btw_question(
 pub async fn cancel_btw_question(
     daemon: State<'_, DaemonHandle>,
     btw_id: String,
+    turn: Option<u32>,
 ) -> Result<acr_core::btw::BtwCancelResult, CoreRejection> {
     daemon
-        .cancel_btw_question(&Principal::Desktop, &btw_id)
+        .cancel_btw_question(&Principal::Desktop, &btw_id, turn)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn read_btw(
+    daemon: State<'_, DaemonHandle>,
+    btw_id: String,
+) -> Result<acr_daemon::DaemonEvent, CoreRejection> {
+    daemon
+        .read_btw(&Principal::Desktop, &btw_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn close_btw(
+    daemon: State<'_, DaemonHandle>,
+    btw_id: String,
+) -> Result<(), CoreRejection> {
+    daemon
+        .close_btw(&Principal::Desktop, &btw_id)
         .await
         .map_err(|e| e.to_wire_rejection())
 }
@@ -1414,6 +1567,28 @@ pub async fn read_provider_usage(
 }
 
 #[tauri::command]
+pub async fn list_quota_resets(
+    daemon: State<'_, DaemonHandle>,
+    refresh: bool,
+) -> Result<Vec<acr_core::quota_resets::QuotaResets>, CoreRejection> {
+    daemon
+        .list_quota_resets(&Principal::Desktop, refresh)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn use_quota_reset(
+    daemon: State<'_, DaemonHandle>,
+    request: acr_core::quota_resets::UseQuotaResetRequest,
+) -> Result<acr_core::quota_resets::UseQuotaResetResult, CoreRejection> {
+    daemon
+        .use_quota_reset(&Principal::Desktop, &request)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn get_approval_full_payload(
     daemon: State<'_, DaemonHandle>,
     approval_id: String,
@@ -1631,7 +1806,10 @@ pub async fn add_prompt_attachment(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err(attachment_rejection());
     };
-    if bytes.len() > acr_core::attachments::FILE_LIMIT {
+    let file_limit = daemon
+        .configured_attachment_file_limit(&Principal::Desktop)
+        .await;
+    if bytes.len() > file_limit {
         return Err(acr_core::attachments::too_large().to_wire_rejection());
     }
     let name = request
@@ -1872,8 +2050,12 @@ pub async fn pin_uploaded_artifact(
     bytes_base64: String,
     title: Option<String>,
 ) -> Result<acr_core::whiteboard::WhiteboardArtifact, CoreRejection> {
-    let bytes = acr_daemon::state::decode_uploaded_artifact_base64(&bytes_base64)
-        .map_err(|error| error.to_wire_rejection())?;
+    let artifact_limit = daemon.configured_artifact_limit_bytes().await;
+    let bytes = acr_daemon::state::decode_uploaded_artifact_base64_with_limit(
+        &bytes_base64,
+        artifact_limit,
+    )
+    .map_err(|error| error.to_wire_rejection())?;
     daemon
         .pin_uploaded_artifact(
             &Principal::Desktop,

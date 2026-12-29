@@ -11,6 +11,7 @@ import { ProjectSetupModal } from "../features/build-mode/ProjectSetupModal";
 import { ProjectStorageDrawer } from "../features/build-mode/ProjectStorageDrawer";
 import { goToPocketTab } from "../features/companion";
 import { SeatMoveConfirmModal } from "../features/drag-guard";
+import { BtwCloseDialog } from "../features/inspector/BtwCloseDialog";
 import type { CanvasActions } from "../features/palette";
 import { CommandPaletteModal } from "../features/palette";
 import type { ProjectShowcaseNavigator } from "../features/project-showcase";
@@ -135,6 +136,7 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
         </>
       ) : null}
       <TrustReviewModal />
+      <BtwCloseDialog />
       <RemoteLocaleSyncModal />
     </>
   );

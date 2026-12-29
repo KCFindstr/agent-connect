@@ -10,6 +10,7 @@ export type {
 } from "./guildStore";
 
 export {
+  CLI_SETTINGS_TABS,
   DEFAULT_HOVER_TIP_DELAY_MS,
   DEV_TOGGLES_ENABLED,
   INSPECTOR_DEFAULT_WIDTH_PX,
@@ -18,10 +19,12 @@ export {
   INSPECTOR_SPLIT_DEFAULT_WIDTH_PX,
   INTERFACE_SCALES,
   PROJECT_TALK_DRAWER_WIDTH_PX,
+  cliSettingsTab,
   motionPreferenceOf,
   useUiStore,
 } from "./uiStore";
 export type {
+  CliSettingsTab,
   InspectorTab,
   MobileTab,
   SeatMoveRequest,
@@ -37,6 +40,7 @@ export { selectLocale } from "./localeActions";
 export { SOUND_EVENTS, SOUND_OPTIONS, chimeFor, getSoundChoices, parseSoundChoices, playBuildSound, playSound, setSoundChoice } from "./soundChoices";
 export type { SoundChoice, SoundChoices, SoundEvent, SoundOption } from "./soundChoices";
 
+export { OPENED_QUOTA_READ_MS, readQuotaForView, useQuotaRead } from "./quotaReads";
 export { cancelHarnessSignIn, probeHarnesses, startHarnessSignIn, submitHarnessSignInInput } from "./harnessHealthActions";
 export { healthFor, launchRejectionText, useHarnessHealth } from "./harnessHealthStore";
 
@@ -116,10 +120,15 @@ export type {
   ParsedChatThreadKey,
 } from "./chatUnreadStore";
 
-export { askBtw, isBtwActive, reduceBtwEvent, useBtwStore } from "./btwStore";
-export type { BtwActions, BtwEntry, BtwEntryPhase, BtwState, BtwStore, BtwUpdatedEvent } from "./btwStore";
+export { askBtw, btwDraftKey, isBtwActive, reduceBtwEvent, useBtwStore } from "./btwStore";
+export type { BtwActions, BtwAskOptions, BtwEntry, BtwEntryPhase, BtwState, BtwStore, BtwUpdatedEvent } from "./btwStore";
 export { isPredictionEnabled, usePromptPredictionStore, withPredictionChoice } from "./promptPredictionStore";
 export type { PromptPrediction, PromptPredictionState } from "./promptPredictionStore";
+export { findSettingSpec, guildSwitch, storedSettingValue, useSettingSpecs } from "./settingSpecsStore";
+export type { SettingSpecsState } from "./settingSpecsStore";
+export { DEVICE_PREF_SPECS, getDevicePref, isDevicePrefKey, onDevicePrefChange, parseDevicePrefs, resetDevicePref, setDevicePref, useDevicePref, useDevicePrefs } from "./devicePrefs";
+export type { DevicePrefKey, DevicePrefValues } from "./devicePrefs";
+export { clampSettingNumber, normalizeSettingValue, sameSettingValue, stepSettingNumber } from "./settingValues";
 export { installBtwTabSync, openBtwWorkbenchTab } from "./btwTabSync";
 
 export * from "./selectors";

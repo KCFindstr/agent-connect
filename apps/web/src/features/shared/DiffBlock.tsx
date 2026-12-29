@@ -18,6 +18,7 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent a
 import { Fragment, memo, useCallback, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { useDevicePref } from "../../stores/devicePrefs";
 import { cx, useLatestRef } from "../../ui";
 import type { DraftLineComment, DiffSide } from "../inspector/composer/drafts";
 import type { LineCommentTarget } from "../review/useViewerLineComments";
@@ -772,8 +773,9 @@ function DiffSurface({
   onGutterPointerEnter,
 }: DiffSurfaceProps): ReactElement | null {
   const [wrapChoice, setWrapChoice] = useState<boolean | null>(null);
+  const wrapByDefault = useDevicePref("diff.wrap");
   // Split halves are narrow, so they wrap unless the reader says otherwise.
-  const wrap = wrapChoice ?? layout === "split";
+  const wrap = wrapChoice ?? (wrapByDefault || layout === "split");
   const [current, setCurrent] = useState(-1);
   const { model, lines, gaps, changeStarts, changeCount, expand } = view;
   const slotByIndex = useMemo(() => new Map(lines.map((line, pos) => [line.index, pos])), [lines]);
@@ -1086,8 +1088,9 @@ export function DiffBlock({
   contents = null,
   ...props
 }: DiffBlockProps): ReactElement | null {
-  const [ownLayout, setOwnLayout] = useState<DiffLayout>(defaultLayout);
-  const layout = controlledLayout ?? ownLayout;
+  const [ownLayout, setOwnLayout] = useState<DiffLayout | null>(null);
+  const preferredLayout = useDevicePref("diff.layout");
+  const layout = controlledLayout ?? ownLayout ?? (preferredLayout === "auto" ? defaultLayout : preferredLayout);
   const onLayout = useCallback(
     (next: DiffLayout) => {
       if (controlledLayout === undefined) setOwnLayout(next);

@@ -7,6 +7,7 @@
 //! - Exact-file matching for peer `sessionPath` (never parent dirs or sibling config/auth files)
 //! - Canonical containment + symlink/reparse rejection + `artifact_fs` credential/config blocklist.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -22,6 +23,7 @@ use acr_core::ids::SeatId;
 const MAX_SESSION_ID_LEN: usize = 128;
 const MAX_SCAN_DIRS: usize = 512;
 const MAX_SCAN_FILES: usize = 4096;
+const MAX_EXACT_FILES_PER_SEAT: usize = 256;
 
 /// Visible workspace and transcript file paths for one active peer seat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,14 +35,35 @@ pub struct PeerReadAccessEntry {
 }
 
 /// Live snapshot of peer read-only access state shared between the daemon and drivers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerReadAccessSnapshot {
     pub scope_agents_to_projects: bool,
+    pub allow_workspace_reads: bool,
+    pub allow_session_reads: bool,
+    pub extra_protected_files: Vec<String>,
     pub blocked_roots: Vec<PathBuf>,
     /// Validated workspace subroots under `data_dir` (e.g. `worktrees`, `workspaces`) that are
     /// exempted from the parent `data_dir` block while keeping sensitive daemon data blocked.
     pub allowed_data_subroots: Vec<PathBuf>,
     pub peers: Vec<PeerReadAccessEntry>,
+    /// Per-seat exact canonical file paths explicitly granted read-only access (e.g. binary
+    /// artifact copies materialized by `board_read_artifact`).
+    pub exact_files_by_seat: HashMap<SeatId, Vec<PathBuf>>,
+}
+
+impl Default for PeerReadAccessSnapshot {
+    fn default() -> Self {
+        Self {
+            scope_agents_to_projects: true,
+            allow_workspace_reads: true,
+            allow_session_reads: true,
+            extra_protected_files: Vec::new(),
+            blocked_roots: Vec::new(),
+            allowed_data_subroots: Vec::new(),
+            peers: Vec::new(),
+            exact_files_by_seat: HashMap::new(),
+        }
+    }
 }
 
 /// Thread-safe live registry consulted by Claude `CanUseTool` and ACP `evaluate_acp_permission`
@@ -62,11 +85,33 @@ impl PeerReadAccessRegistry {
         Self {
             inner: Arc::new(RwLock::new(PeerReadAccessSnapshot {
                 scope_agents_to_projects: true,
+                allow_workspace_reads: true,
+                allow_session_reads: true,
+                extra_protected_files: Vec::new(),
                 blocked_roots,
                 allowed_data_subroots,
                 peers: Vec::new(),
+                exact_files_by_seat: HashMap::new(),
             })),
         }
+    }
+
+    /// Updates global peer read policy toggles (`peer.readWorkspace`, `peer.readSession`,
+    /// append-only `peer.protectedFiles`) without weakening built-in credential protection.
+    pub fn update_policy(
+        &self,
+        allow_workspace_reads: bool,
+        allow_session_reads: bool,
+        extra_protected_files: Vec<String>,
+    ) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.allow_workspace_reads = allow_workspace_reads;
+        guard.allow_session_reads = allow_session_reads;
+        guard.extra_protected_files = extra_protected_files
+            .into_iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty() && !p.contains('\0'))
+            .collect();
     }
 
     /// Replaces the active peer set and project-scoping flag atomically.
@@ -82,12 +127,63 @@ impl PeerReadAccessRegistry {
         guard.scope_agents_to_projects = scope_agents_to_projects;
     }
 
+    /// Grants a single seat read-only access to one exact existing regular file (for example,
+    /// an image artifact copy materialized under `<data_dir>/prompt-attachments/artifacts/`).
+    ///
+    /// Returns `true` when the path passed symlink/reparse, regular-file, and sensitive-config
+    /// checks and was recorded; `is_peer_read_allowed` still enforces `blocked_roots`,
+    /// `allowed_data_subroots`, and symlink checks on every lookup.
+    pub fn allow_exact_file_for_seat(&self, seat_id: impl Into<SeatId>, path: &Path) -> bool {
+        if !path.is_absolute()
+            || path.components().any(|c| matches!(c, Component::ParentDir))
+            || reject_symlink_or_reparse_ancestors_existing(path).is_err()
+        {
+            return false;
+        }
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if !canon.is_file() || is_protected_peer_config_path(&canon) {
+            return false;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let list = guard
+            .exact_files_by_seat
+            .entry(seat_id.into())
+            .or_default();
+        if let Some(pos) = list.iter().position(|existing| existing == &canon) {
+            // Refresh recency for bounded FIFO eviction.
+            let existing = list.remove(pos);
+            list.push(existing);
+            return true;
+        }
+        if list.len() >= MAX_EXACT_FILES_PER_SEAT {
+            list.remove(0);
+        }
+        list.push(canon);
+        true
+    }
+
+    /// Removes all exact-file grants recorded for `seat_id`.
+    pub fn clear_exact_files_for_seat(&self, seat_id: &str) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.exact_files_by_seat.remove(seat_id);
+    }
+
     /// Returns a cloned snapshot (primarily for inspection and tests).
     pub fn snapshot(&self) -> PeerReadAccessSnapshot {
         self.inner
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Returns `true` iff `candidate_raw` is an existing, regular, non-symlink-escaped,
+    /// non-sensitive absolute file path explicitly registered for `caller_seat_id` via
+    /// [`allow_exact_file_for_seat`]. Safe to consult across all approval modes (including
+    /// `Manual` and plan mode) for direct single-file reads only.
+    pub fn is_exact_file_read_allowed(&self, caller_seat_id: &str, candidate_raw: &str) -> bool {
+        self.is_exact_file_read_allowed_inner(caller_seat_id, candidate_raw, None)
     }
 
     /// Returns `true` iff `candidate_raw` is an existing, regular, non-symlink-escaped,
@@ -107,27 +203,22 @@ impl PeerReadAccessRegistry {
         self.is_peer_read_allowed_inner(caller_seat_id, candidate_raw, Some(home_dirs))
     }
 
-    fn is_peer_read_allowed_inner(
-        &self,
-        caller_seat_id: &str,
+    fn validate_read_candidate(
+        guard: &PeerReadAccessSnapshot,
         candidate_raw: &str,
         override_home_dirs: Option<&[PathBuf]>,
-    ) -> bool {
+    ) -> Option<PathBuf> {
         if !is_clean_absolute_candidate(candidate_raw) {
-            return false;
+            return None;
         }
         let candidate_path = Path::new(candidate_raw);
         if reject_symlink_or_reparse_ancestors_existing(candidate_path).is_err() {
-            return false;
+            return None;
         }
-        let Ok(canon_candidate) = std::fs::canonicalize(candidate_path) else {
-            return false;
-        };
+        let canon_candidate = std::fs::canonicalize(candidate_path).ok()?;
         if !canon_candidate.is_file() {
-            return false;
+            return None;
         }
-
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let matched_allowed_subroot = guard.allowed_data_subroots.iter().find_map(|subroot| {
             if !subroot.is_dir() {
                 return None;
@@ -158,11 +249,55 @@ impl PeerReadAccessRegistry {
                 &allowed_subroots,
             ),
         };
-        if host_check.is_err() {
+        if host_check.is_err()
+            || is_protected_peer_config_path(&canon_candidate)
+            || matches_extra_protected_file(&canon_candidate, &guard.extra_protected_files)
+        {
+            return None;
+        }
+        Some(canon_candidate)
+    }
+
+    fn is_exact_file_read_allowed_inner(
+        &self,
+        caller_seat_id: &str,
+        candidate_raw: &str,
+        override_home_dirs: Option<&[PathBuf]>,
+    ) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(allowed) = guard.exact_files_by_seat.get(caller_seat_id) else {
+            return false;
+        };
+        if allowed.is_empty() {
             return false;
         }
-        if is_protected_peer_config_path(&canon_candidate) {
+        let Some(canon_candidate) =
+            Self::validate_read_candidate(&guard, candidate_raw, override_home_dirs)
+        else {
             return false;
+        };
+        allowed.iter().any(|p| p == &canon_candidate)
+    }
+
+    fn is_peer_read_allowed_inner(
+        &self,
+        caller_seat_id: &str,
+        candidate_raw: &str,
+        override_home_dirs: Option<&[PathBuf]>,
+    ) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(canon_candidate) =
+            Self::validate_read_candidate(&guard, candidate_raw, override_home_dirs)
+        else {
+            return false;
+        };
+
+        if guard
+            .exact_files_by_seat
+            .get(caller_seat_id)
+            .is_some_and(|allowed| allowed.iter().any(|p| p == &canon_candidate))
+        {
+            return true;
         }
 
         let Some(caller_project_id) = guard
@@ -181,21 +316,26 @@ impl PeerReadAccessRegistry {
             if guard.scope_agents_to_projects && entry.project_id != caller_project_id {
                 continue;
             }
-            if let Some(session_path) = entry.session_path.as_deref() {
-                if reject_symlink_or_reparse_ancestors_existing(session_path).is_ok()
-                    && std::fs::canonicalize(session_path).ok().as_ref() == Some(&canon_candidate)
-                {
-                    return true;
+            if guard.allow_session_reads {
+                if let Some(session_path) = entry.session_path.as_deref() {
+                    if reject_symlink_or_reparse_ancestors_existing(session_path).is_ok()
+                        && std::fs::canonicalize(session_path).ok().as_ref()
+                            == Some(&canon_candidate)
+                    {
+                        return true;
+                    }
                 }
             }
-            if let Some(workspace_path) = entry.workspace_path.as_deref() {
-                if is_validated_peer_workspace_root(workspace_path)
-                    && crate::acp::wire::is_path_contained_in_worktree(
-                        workspace_path,
-                        candidate_raw,
-                    )
-                {
-                    return true;
+            if guard.allow_workspace_reads {
+                if let Some(workspace_path) = entry.workspace_path.as_deref() {
+                    if is_validated_peer_workspace_root(workspace_path)
+                        && crate::acp::wire::is_path_contained_in_worktree(
+                            workspace_path,
+                            candidate_raw,
+                        )
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -238,10 +378,55 @@ pub fn resolve_seat_session_transcript_path(
     session_id: &str,
     canonical_cwd: Option<&Path>,
 ) -> Option<PathBuf> {
+    resolve_seat_session_transcript_path_with_settings(
+        harness,
+        session_id,
+        canonical_cwd,
+        &crate::runtime_settings::DriverRuntimeSettings::default(),
+    )
+}
+
+/// Resolves the validated local conversation transcript file path while honoring per-CLI
+/// `cli.configDir` overrides from `DriverRuntimeSettings`.
+pub fn resolve_seat_session_transcript_path_with_settings(
+    harness: HarnessKind,
+    session_id: &str,
+    canonical_cwd: Option<&Path>,
+    settings: &crate::runtime_settings::DriverRuntimeSettings,
+) -> Option<PathBuf> {
     let home = crate::home::os_home_dir();
-    let codex_home = codex_home_root(std::env::var_os("CODEX_HOME").as_deref(), home.as_deref());
-    let agy_brain = crate::acp::subagent_transcript::antigravity_brain_dir();
-    let claude_config_dir = crate::claude::resolve_claude_config_dir();
+    let codex_home = settings
+        .config_dir_for(HarnessKind::Codex)
+        .map(Path::to_path_buf)
+        .or_else(|| codex_home_root(std::env::var_os("CODEX_HOME").as_deref(), home.as_deref()));
+    let agy_brain = settings
+        .config_dir_for(HarnessKind::Acp)
+        .map(|dir| dir.join("brain"))
+        .or_else(crate::acp::subagent_transcript::antigravity_brain_dir);
+    let claude_config_dir = settings
+        .config_dir_for(HarnessKind::ClaudeCode)
+        .map(Path::to_path_buf)
+        .or_else(crate::claude::resolve_claude_config_dir);
+    if harness == HarnessKind::Grok {
+        let grok_root = settings
+            .config_dir_for(HarnessKind::Grok)
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                std::env::var_os("GROK_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            })
+            .or_else(|| home.as_deref().map(|h| h.join(".grok")))?;
+        let cwd = canonical_cwd?;
+        return resolve_grok_session_transcript_path_in_root(
+            &grok_root,
+            home.as_deref(),
+            session_id,
+            cwd,
+            &[],
+        );
+    }
     resolve_seat_session_transcript_path_with_roots(
         harness,
         session_id,
@@ -312,6 +497,22 @@ pub fn resolve_grok_session_transcript_path(
     canonical_cwd: &Path,
     blocked_roots: &[PathBuf],
 ) -> Option<PathBuf> {
+    resolve_grok_session_transcript_path_in_root(
+        &home_dir.join(".grok"),
+        Some(home_dir),
+        session_id,
+        canonical_cwd,
+        blocked_roots,
+    )
+}
+
+fn resolve_grok_session_transcript_path_in_root(
+    grok_home: &Path,
+    home_dir: Option<&Path>,
+    session_id: &str,
+    canonical_cwd: &Path,
+    blocked_roots: &[PathBuf],
+) -> Option<PathBuf> {
     let trimmed = session_id.trim();
     if !is_safe_session_token(trimmed) {
         return None;
@@ -320,7 +521,7 @@ pub fn resolve_grok_session_transcript_path(
     if encoded_cwd.is_empty() {
         return None;
     }
-    let sessions_root = home_dir.join(".grok").join("sessions");
+    let sessions_root = grok_home.join("sessions");
     let root = PinnedContainmentRoot::open(&sessions_root).ok()?;
     let rel = [
         encoded_cwd.clone(),
@@ -332,7 +533,7 @@ pub fn resolve_grok_session_transcript_path(
         .join(&encoded_cwd)
         .join(trimmed)
         .join("chat_history.jsonl");
-    validate_resolved_transcript_path(&path, Some(home_dir), blocked_roots)
+    validate_resolved_transcript_path(&path, home_dir, blocked_roots)
 }
 
 fn validate_resolved_transcript_path(
@@ -518,6 +719,32 @@ fn is_protected_peer_config_path(path: &Path) -> bool {
         return true;
     }
     false
+}
+
+fn matches_extra_protected_file(path: &Path, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    patterns.iter().any(|raw| {
+        let pat = raw.trim().replace('\\', "/").to_ascii_lowercase();
+        if pat.is_empty() {
+            return false;
+        }
+        if pat.contains('/') {
+            let trimmed = pat.trim_start_matches("./").trim_start_matches('/');
+            crate::process::env_name_matches_pattern(&normalized, &format!("*{trimmed}"))
+                || normalized.ends_with(&format!("/{trimmed}"))
+                || normalized == trimmed
+        } else {
+            crate::process::env_name_matches_pattern(&file_name, &pat)
+        }
+    })
 }
 
 fn percent_encode_cwd(cwd: &str) -> String {
@@ -898,5 +1125,100 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn allow_exact_file_for_seat_scopes_to_seat_and_exact_file_only() {
+        let root = temp_dir("acr-peer-exact-file");
+        let data_dir = root.join("data");
+        let artifacts_dir = data_dir.join("prompt-attachments").join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+
+        let allowed_img = artifacts_dir.join("shot-1.png");
+        let sibling_img = artifacts_dir.join("shot-2.png");
+        let db_file = data_dir.join("guild.sqlite");
+        std::fs::write(&allowed_img, b"\x89PNG").unwrap();
+        std::fs::write(&sibling_img, b"\x89PNG").unwrap();
+        std::fs::write(&db_file, b"sqlite").unwrap();
+
+        let registry = PeerReadAccessRegistry::new_with_allowed_data_subroots(
+            vec![data_dir.clone()],
+            vec![artifacts_dir.clone()],
+        );
+        assert!(registry.allow_exact_file_for_seat("seat-a", &allowed_img));
+        // Even if someone calls allow on a blocked daemon file, lookup still fails closed.
+        let _ = registry.allow_exact_file_for_seat("seat-a", &db_file);
+
+        assert!(registry.is_peer_read_allowed("seat-a", &allowed_img.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-a", &sibling_img.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-b", &allowed_img.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-a", &db_file.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-a", &artifacts_dir.to_string_lossy()));
+
+        registry.clear_exact_files_for_seat("seat-a");
+        assert!(!registry.is_peer_read_allowed("seat-a", &allowed_img.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_read_access_policy_toggles_workspace_session_and_extra_protected_files() {
+        let root = temp_dir("acr-peer-policy");
+        let peer_ws = root.join("peer-ws");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(peer_ws.join("src")).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let src_file = peer_ws.join("src").join("app.rs");
+        let custom_secret = peer_ws.join("prod.secret");
+        let builtin_env = peer_ws.join(".env");
+        let session_file = sessions.join("peer.jsonl");
+        std::fs::write(&src_file, "fn main() {}\n").unwrap();
+        std::fs::write(&custom_secret, "TOPSECRET").unwrap();
+        std::fs::write(&builtin_env, "KEY=1").unwrap();
+        std::fs::write(&session_file, "{}\n").unwrap();
+
+        let registry = PeerReadAccessRegistry::new(vec![]);
+        registry.update(
+            true,
+            vec![
+                PeerReadAccessEntry {
+                    seat_id: "seat-caller".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: None,
+                    session_path: None,
+                },
+                PeerReadAccessEntry {
+                    seat_id: "seat-peer".into(),
+                    project_id: "proj-1".into(),
+                    workspace_path: Some(peer_ws.clone()),
+                    session_path: Some(session_file.clone()),
+                },
+            ],
+        );
+
+        // Baseline allows both workspace source and custom file, while blocking .env.
+        assert!(registry.is_peer_read_allowed("seat-caller", &src_file.to_string_lossy()));
+        assert!(registry.is_peer_read_allowed("seat-caller", &custom_secret.to_string_lossy()));
+        assert!(registry.is_peer_read_allowed("seat-caller", &session_file.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &builtin_env.to_string_lossy()));
+
+        // Append-only protected pattern blocks `*.secret` without weakening built-in `.env` block.
+        registry.update_policy(true, true, vec!["*.secret".into()]);
+        assert!(registry.is_peer_read_allowed("seat-caller", &src_file.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &custom_secret.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &builtin_env.to_string_lossy()));
+
+        // Disabling workspace reads keeps session reads working.
+        registry.update_policy(false, true, vec!["*.secret".into()]);
+        assert!(!registry.is_peer_read_allowed("seat-caller", &src_file.to_string_lossy()));
+        assert!(registry.is_peer_read_allowed("seat-caller", &session_file.to_string_lossy()));
+
+        // Disabling session reads blocks session transcripts while restoring workspace reads.
+        registry.update_policy(true, false, vec!["*.secret".into()]);
+        assert!(registry.is_peer_read_allowed("seat-caller", &src_file.to_string_lossy()));
+        assert!(!registry.is_peer_read_allowed("seat-caller", &session_file.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

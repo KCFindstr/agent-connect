@@ -1,5 +1,48 @@
 /* Tactile controls: glossy buttons, badges, mode chips, tabs, toggles, selects, tooltips. */
 @layer components {
+  /* ── Quiet actions ────────────────────────────────────────────
+   * Small buttons that stay out of the way until their row, message or tab is in use. With a mouse,
+   * `.pcr-quiet` shows while the nearest `.pcr-quiet-host` is hovered or holds focus, while a menu of its
+   * own is open, or while it has `data-shown`. Without one it is always shown, at the same size, except
+   * in a host with `data-active`: there it waits for a tap, which sets `data-active="true"`.
+   */
+  .pcr-quiet {
+    opacity: var(--pcr-quiet-opacity, 1);
+    pointer-events: var(--pcr-quiet-events, auto);
+    transition: opacity 150ms ease;
+  }
+  .pcr-quiet-host {
+    --pcr-quiet-opacity: 1;
+    --pcr-quiet-events: auto;
+  }
+  @media (hover: hover) {
+    .pcr-quiet-host {
+      --pcr-quiet-opacity: 0;
+      --pcr-quiet-events: none;
+    }
+  }
+  .pcr-quiet-host[data-active] {
+    --pcr-quiet-opacity: 0;
+    --pcr-quiet-events: none;
+  }
+  .pcr-quiet-host:focus-within,
+  .pcr-quiet:is([data-shown], :has([aria-expanded="true"])) {
+    --pcr-quiet-opacity: 1;
+    --pcr-quiet-events: auto;
+  }
+  @media (any-hover: hover) {
+    .pcr-quiet-host:hover {
+      --pcr-quiet-opacity: 1;
+      --pcr-quiet-events: auto;
+    }
+  }
+  @media (hover: none) {
+    .pcr-quiet-host[data-active="true"] {
+      --pcr-quiet-opacity: 1;
+      --pcr-quiet-events: auto;
+    }
+  }
+
   /* ── GuildButton ────────────────────────────────────────────── */
   .pcr-btn {
     --btn-h: 40px;
@@ -983,6 +1026,40 @@
   }
   .pcr-tabs--ribbon.pcr-tabs--dense .pcr-tab {
     border-radius: 10px 10px 0 0;
+  }
+
+  /* A vertical list of pages: the tab look, one per line and aligned to the start. */
+  .pcr-tabs.pcr-tabs--rail {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 0;
+    overflow: visible;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+  .pcr-tabs--rail .pcr-tab {
+    justify-content: flex-start;
+    width: 100%;
+    min-height: 32px;
+    padding: 5px 10px;
+    border-radius: 10px;
+    text-align: start;
+  }
+  .pcr-tabs--rail .pcr-tab:hover:not([aria-selected="true"]):not(:disabled) {
+    transform: none;
+  }
+  .pcr-tabs--rail .pcr-tab > svg {
+    flex: none;
+    width: 15px;
+    height: 15px;
+  }
+  .pcr-tabs--rail.pcr-tabs--large .pcr-tab {
+    min-height: 46px;
+    padding: 8px 10px;
+    font-size: 14.5px;
   }
 
   /* ── GuildToggle ────────────────────────────────────────────── */

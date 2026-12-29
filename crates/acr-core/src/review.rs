@@ -149,6 +149,18 @@ pub enum WorkingTreeDiffScope {
     Unstaged,
 }
 
+/// Default unified diff context lines when `context_lines` is omitted.
+pub const DIFF_DEFAULT_CONTEXT_LINES: u32 = 3;
+/// Maximum unified diff context lines accepted by Git diff endpoints.
+pub const DIFF_MAX_CONTEXT_LINES: u32 = 20;
+
+/// Resolves an optional diff context line count, defaulting to 3 and clamping to `0..=20`.
+pub fn effective_diff_context_lines(context_lines: Option<u32>) -> u32 {
+    context_lines
+        .unwrap_or(DIFF_DEFAULT_CONTEXT_LINES)
+        .min(DIFF_MAX_CONTEXT_LINES)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkingTreeFileQuery {
@@ -159,6 +171,8 @@ pub struct WorkingTreeFileQuery {
     pub scope: WorkingTreeDiffScope,
     #[serde(default)]
     pub ignore_whitespace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_lines: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -307,6 +321,8 @@ pub struct GitCommitFileQuery {
     pub path: String,
     #[serde(default)]
     pub ignore_whitespace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_lines: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

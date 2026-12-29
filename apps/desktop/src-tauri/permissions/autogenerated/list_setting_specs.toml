@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-setting-specs"
+description = "Enables the list_setting_specs command without any pre-configured scope."
+commands.allow = ["list_setting_specs"]
+
+[[permission]]
+identifier = "deny-list-setting-specs"
+description = "Denies the list_setting_specs command without any pre-configured scope."
+commands.deny = ["list_setting_specs"]

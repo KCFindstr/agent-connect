@@ -637,6 +637,7 @@ pub(crate) async fn git_commit_file_diff(
     sha: &str,
     path: &str,
     ignore_whitespace: bool,
+    context_lines: Option<u32>,
 ) -> CoreResult<FileDiff> {
     if !valid_commit_sha(sha) {
         return Err(invalid_input(
@@ -654,9 +655,13 @@ pub(crate) async fn git_commit_file_diff(
         .into_iter()
         .find(|file| file.path == path)
         .ok_or_else(|| not_found("No change for that file in this commit"))?;
+    let unified_arg = format!(
+        "--unified={}",
+        acr_core::review::effective_diff_context_lines(context_lines)
+    );
     let mut extra = vec![
         "--patch",
-        "--unified=3",
+        unified_arg.as_str(),
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ];
@@ -874,7 +879,7 @@ mod tests {
     }
 
     async fn git(repo: &Path, args: &[&str]) -> String {
-        let (code, stdout, stderr) = exec_git_with_code(repo, args, DEFAULT_GIT_TIMEOUT)
+        let (code, stdout, stderr) = exec_git_with_code(repo, args, git_timeout())
             .await
             .unwrap();
         assert_eq!(code, Some(0), "{args:?}: {stderr}");
@@ -1063,13 +1068,13 @@ mod tests {
         assert_eq!(root.files[0].status, WorkingTreeStatus::Added);
         assert_eq!((root.files[0].additions, root.files[0].deletions), (1, 0));
 
-        let diff = git_commit_file_diff(repo.clone(), &second, "a.txt", false)
+        let diff = git_commit_file_diff(repo.clone(), &second, "a.txt", false, None)
             .await
             .unwrap();
         assert!(diff.diff.contains("diff --git a/a.txt b/a.txt"));
         assert!(diff.diff.contains("+two"));
         assert!(!diff.diff.contains("b.txt"));
-        let root_diff = git_commit_file_diff(repo.clone(), &first, "a.txt", false)
+        let root_diff = git_commit_file_diff(repo.clone(), &first, "a.txt", false, None)
             .await
             .unwrap();
         assert!(root_diff.diff.contains("+one"));
@@ -1128,13 +1133,13 @@ mod tests {
         );
         assert_eq!(
             code(
-                git_commit_file_diff(repo.clone(), &second, "c.bin", false)
+                git_commit_file_diff(repo.clone(), &second, "c.bin", false, None)
                     .await
                     .unwrap_err()
             ),
             RejectionCode::NotFound
         );
-        assert!(git_commit_file_diff(repo.clone(), &second, "../a.txt", false)
+        assert!(git_commit_file_diff(repo.clone(), &second, "../a.txt", false, None)
             .await
             .is_err());
 
@@ -1180,11 +1185,11 @@ mod tests {
         commit_file(&repo, "ws.txt", "hello world\n", "base").await;
         let ws_sha = commit_file(&repo, "ws.txt", "hello    world   \n", "ws only").await;
 
-        let normal = git_commit_file_diff(repo.clone(), &ws_sha, "ws.txt", false)
+        let normal = git_commit_file_diff(repo.clone(), &ws_sha, "ws.txt", false, None)
             .await
             .unwrap();
         assert!(normal.diff.contains("-hello world"));
-        let ignored = git_commit_file_diff(repo.clone(), &ws_sha, "ws.txt", true)
+        let ignored = git_commit_file_diff(repo.clone(), &ws_sha, "ws.txt", true, None)
             .await
             .unwrap();
         assert!(!ignored.diff.contains("-hello world"));
@@ -1199,5 +1204,52 @@ mod tests {
         assert!(huge_contents.new_truncated);
         assert_eq!(huge_contents.old_text, None);
         assert_eq!(huge_contents.new_text, None);
+    }
+
+    #[tokio::test]
+    async fn commit_file_diff_honors_context_lines_and_clamps_range() {
+        let scratch = Scratch::new().unwrap();
+        let repo = init_repo(&scratch, "repo").await;
+        let make_lines = |middle: &str| {
+            let mut out = String::new();
+            for i in 1..=50 {
+                if i == 25 {
+                    out.push_str(middle);
+                } else {
+                    out.push_str(&format!("line-{i:02}\n"));
+                }
+            }
+            out
+        };
+        commit_file(&repo, "ctx.txt", &make_lines("line-25-old\n"), "base").await;
+        let changed_sha =
+            commit_file(&repo, "ctx.txt", &make_lines("line-25-new\n"), "edit").await;
+
+        let count_context = |diff: &str| -> usize {
+            diff.lines()
+                .skip_while(|line| !line.starts_with("@@"))
+                .skip(1)
+                .filter(|line| line.starts_with(' '))
+                .count()
+        };
+
+        let d0 = git_commit_file_diff(repo.clone(), &changed_sha, "ctx.txt", false, Some(0))
+            .await
+            .unwrap();
+        let d_default = git_commit_file_diff(repo.clone(), &changed_sha, "ctx.txt", false, None)
+            .await
+            .unwrap();
+        let d10 = git_commit_file_diff(repo.clone(), &changed_sha, "ctx.txt", false, Some(10))
+            .await
+            .unwrap();
+        let d_clamped =
+            git_commit_file_diff(repo.clone(), &changed_sha, "ctx.txt", false, Some(99))
+                .await
+                .unwrap();
+
+        assert_eq!(count_context(&d0.diff), 0);
+        assert_eq!(count_context(&d_default.diff), 6);
+        assert_eq!(count_context(&d10.diff), 20);
+        assert_eq!(count_context(&d_clamped.diff), 40);
     }
 }

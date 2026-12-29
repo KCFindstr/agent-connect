@@ -90,7 +90,6 @@ fn read_user_codex_config() -> Option<toml::Table> {
     toml::from_str(&content).ok()
 }
 
-const DAILY: Duration = Duration::from_secs(24 * 60 * 60);
 const CONTINUE_AFTER: Duration = Duration::from_secs(5);
 const MAX_BATCHES_PER_PASS: usize = 20;
 
@@ -115,10 +114,20 @@ pub(crate) async fn retention_worker(
     attachment_store: Arc<crate::prompt_attachments::AttachmentStore>,
 ) {
     loop {
-        let delay = if pending { CONTINUE_AFTER } else { DAILY };
+        let sweep_delay = if pending {
+            CONTINUE_AFTER
+        } else {
+            let hours = store
+                .load_guild_settings()
+                .await
+                .ok()
+                .map(|s| s.effective_u64("retention.sweepHours", None).clamp(1, 168))
+                .unwrap_or(24);
+            Duration::from_secs(hours.saturating_mul(3600))
+        };
         tokio::select! {
             _ = shutdown.recv() => return,
-            _ = tokio::time::sleep(delay) => {}
+            _ = tokio::time::sleep(sweep_delay) => {}
             _ = wake.notified() => {}
         }
         if let Err(error) = attachment_store.retain(&store).await {

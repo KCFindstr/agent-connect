@@ -39,12 +39,14 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::discovery::{
-    discover_acp_vendor_binary, validate_executable, verify_vendor_artifact_identity,
-    ResolvedBinary, SemVer, VersionPolicy,
+    discover_acp_vendor_binary_with_options, validate_executable, verify_vendor_artifact_identity,
+    DiscoveryOptions, ResolvedBinary, SemVer, VersionPolicy,
 };
 use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::compose_literal_prompt;
-use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, SupervisedChild};
+use crate::process::{
+    spawn_supervised_stdio_with_policy, ProcessTreeGuard, StderrRing, SupervisedChild,
+};
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
@@ -64,9 +66,9 @@ use self::sdk_transport::{
 use self::subagent_transcript::AgySubagentTailerManager;
 use self::wire::{
     acp_config_effort, acp_prompt_context_metrics, acp_prompt_usage, acp_reported_model,
-    evaluate_acp_btw_permission, normalize_acp_frame, resolve_acp_permission_option,
-    AcpInboundFrame, AcpInitializeResult, AcpNormalizerState, AcpRequestId,
-    AcpRequestPermissionParams,
+    evaluate_acp_btw_permission_with_attachments, normalize_acp_frame,
+    resolve_acp_permission_option, AcpInboundFrame, AcpInitializeResult, AcpNormalizerState,
+    AcpRequestId, AcpRequestPermissionParams,
 };
 
 pub const AGY_PINNED_VERSION: &str = "1.5.30";
@@ -130,23 +132,105 @@ impl AcpVendor {
     /// Mode-aware CLI arguments (`P0.6`): enables Antigravity's native `--sandbox` restriction
     /// whenever launching in a restricted mode (`Manual` / `AutoWorkspace`).
     pub fn base_args_for_mode(self, mode: ApprovalMode) -> Vec<String> {
+        self.base_args_for_settings(
+            mode,
+            &crate::runtime_settings::DriverRuntimeSettings::default(),
+        )
+    }
+
+    pub(crate) fn base_args_for_settings(
+        self,
+        mode: ApprovalMode,
+        settings: &crate::runtime_settings::DriverRuntimeSettings,
+    ) -> Vec<String> {
+        let extra = &settings.common_for(self.harness_kind()).extra_args;
+        let valid_extra = !extra.is_empty()
+            && acr_core::setting_specs::validate_cli_extra_args_for(
+                Some(self.harness_kind()),
+                extra,
+            )
+            .is_ok();
         match self {
             Self::Antigravity => {
                 let mut args = vec!["acp".to_string(), "--stdio".to_string()];
-                if mode != ApprovalMode::FullControl {
+                if mode != ApprovalMode::FullControl || settings.agy.sandbox_in_full_access {
                     args.push("--sandbox".to_string());
+                }
+                if !settings.agy.telemetry {
+                    args.push("--disable-telemetry".to_string());
+                }
+                if !settings.agy.default_plugins {
+                    args.push("--include-default-customizations=false".to_string());
+                }
+                if let Some(dir) = settings.config_dir_for(HarnessKind::Acp) {
+                    args.extend([
+                        "--app-data-dir".to_string(),
+                        dir.to_string_lossy().into_owned(),
+                    ]);
+                }
+                if valid_extra {
+                    args.extend(extra.iter().cloned());
                 }
                 args
             }
-            Self::GeminiCli => vec!["--acp".to_string()],
-            Self::OpenCode => vec!["acp".to_string()],
-            Self::Grok => vec![
-                "agent".to_string(),
-                "--no-leader".to_string(),
-                "stdio".to_string(),
-            ],
+            Self::GeminiCli => {
+                let mut args = vec!["--acp".to_string()];
+                if valid_extra {
+                    args.extend(extra.iter().cloned());
+                }
+                args
+            }
+            Self::OpenCode => {
+                let mut args = vec!["acp".to_string()];
+                if valid_extra {
+                    args.extend(extra.iter().cloned());
+                }
+                args
+            }
+            Self::Grok => {
+                let mut args = vec![
+                    "agent".to_string(),
+                    if settings.grok.shared_process {
+                        "--leader".to_string()
+                    } else {
+                        "--no-leader".to_string()
+                    },
+                ];
+                if valid_extra {
+                    args.extend(extra.iter().cloned());
+                }
+                args.push("stdio".to_string());
+                args
+            }
         }
     }
+}
+
+pub(super) fn acp_harness_env(
+    vendor: AcpVendor,
+    settings: &crate::runtime_settings::DriverRuntimeSettings,
+) -> BTreeMap<String, acr_core::ids::RedactedSecret> {
+    let mut env = BTreeMap::new();
+    match vendor {
+        AcpVendor::Antigravity => {
+            if let Some(dir) = settings.config_dir_for(HarnessKind::Acp) {
+                env.insert(
+                    "ANTIGRAVITY_CLI_DATA_DIR".to_string(),
+                    acr_core::ids::RedactedSecret::new(dir.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        AcpVendor::Grok => {
+            if let Some(dir) = settings.config_dir_for(HarnessKind::Grok) {
+                env.insert(
+                    "GROK_HOME".to_string(),
+                    acr_core::ids::RedactedSecret::new(dir.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        AcpVendor::GeminiCli | AcpVendor::OpenCode => {}
+    }
+    env
 }
 
 /// Universal ACP v1 driver implementing `AgentDriver`.
@@ -158,6 +242,7 @@ pub struct GenericAcpDriver {
     predictions: Arc<prediction::Predictions>,
     executable_override: Option<PathBuf>,
     peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
+    runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
 }
 
 impl Default for GenericAcpDriver {
@@ -239,6 +324,7 @@ impl GenericAcpDriver {
             live_probe: Default::default(),
             predictions: Arc::default(),
             peer_read_access: None,
+            runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle::default(),
         }
     }
 
@@ -255,11 +341,27 @@ impl GenericAcpDriver {
         self
     }
 
+    pub fn with_runtime_settings(
+        mut self,
+        settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
+    ) -> Self {
+        self.runtime_settings = settings;
+        self
+    }
+
     fn resolve_executable(&self) -> DriverResult<ResolvedBinary> {
+        let snap = self.runtime_settings.snapshot();
+        let common = snap.common_for(self.vendor.harness_kind());
         let resolved = if let Some(overridden) = &self.executable_override {
             validate_executable(overridden)?
         } else {
-            discover_acp_vendor_binary(self.vendor.binary_name())?
+            discover_acp_vendor_binary_with_options(
+                self.vendor.binary_name(),
+                &DiscoveryOptions {
+                    order: common.discovery_order,
+                    search_dirs: common.search_dirs,
+                },
+            )?
         };
         verify_vendor_artifact_identity(
             self.vendor.harness_kind(),
@@ -277,10 +379,16 @@ impl GenericAcpDriver {
     }
 
     fn probe(&self) -> crate::health::HarnessProbe<'_> {
+        let probe_timeout = self
+            .runtime_settings
+            .snapshot()
+            .common_for(self.vendor.harness_kind())
+            .probe_timeout;
         crate::health::HarnessProbe {
             manifest: &self.manifest,
             policy: &self.version_policy,
             cache: &self.live_probe,
+            probe_timeout,
         }
     }
 
@@ -292,6 +400,19 @@ impl GenericAcpDriver {
     ) -> DriverResult<(AcpInitializeResult, String, crate::health::ProbeDetails)> {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
+        let snap = self.runtime_settings.snapshot();
+        let harness = self.vendor.harness_kind();
+        let request_timeout = snap.common_for(harness).request_timeout;
+        let cli_env = if isolated {
+            BTreeMap::new()
+        } else {
+            self.runtime_settings.load_cli_env(harness)
+        };
+        let harness_env = if isolated {
+            BTreeMap::new()
+        } else {
+            acp_harness_env(self.vendor, &snap)
+        };
         let mut args = self.vendor.base_args();
         if self.vendor == AcpVendor::Antigravity {
             args.extend([
@@ -300,6 +421,8 @@ impl GenericAcpDriver {
             ]);
             if isolated {
                 args.extend(["--app-data-dir".into(), cwd.to_string_lossy().into_owned()]);
+            } else if let Some(dir) = snap.config_dir_for(HarnessKind::Acp) {
+                args.extend(["--app-data-dir".into(), dir.to_string_lossy().into_owned()]);
             }
         }
         let mut proc = if isolated {
@@ -311,13 +434,15 @@ impl GenericAcpDriver {
                 4992,
             )?
         } else {
-            spawn_supervised_stdio(
+            spawn_supervised_stdio_with_policy(
                 "acp-probe".into(),
                 &resolved.canonical_path,
                 &args,
                 cwd,
                 4992,
-                &BTreeMap::new(),
+                &cli_env,
+                &harness_env,
+                &snap.process,
             )?
         };
 
@@ -353,7 +478,7 @@ impl GenericAcpDriver {
 
         let result = async {
             let init_val = sdk
-                .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+                .call_rpc("initialize", build_initialize_params(), request_timeout)
                 .await?;
             let init: AcpInitializeResult = serde_json::from_value(init_val).map_err(|err| {
                 DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
@@ -424,11 +549,14 @@ impl GenericAcpDriver {
         let (usage, model_efforts) = tokio::join!(
             async {
                 if fetch_usage {
-                    crate::health::read_probe_json_timeout(
+                    crate::health::read_probe_json_with_env_and_policy(
                         resolved,
                         cwd,
                         &["usage", "--json"],
                         ACP_USAGE_PROBE_TIMEOUT,
+                        &cli_env,
+                        &harness_env,
+                        &snap.process,
                     )
                     .await
                 } else {
@@ -437,7 +565,14 @@ impl GenericAcpDriver {
             },
             async {
                 if fetch_models {
-                    antigravity::read_agy_model_efforts(resolved, cwd).await
+                    antigravity::read_agy_model_efforts_with_env(
+                        resolved,
+                        cwd,
+                        &cli_env,
+                        &harness_env,
+                        &snap.process,
+                    )
+                    .await
                 } else {
                     None
                 }
@@ -467,14 +602,19 @@ impl GenericAcpDriver {
     async fn probe_grok_billing(&self, resolved: &ResolvedBinary) -> DriverResult<Value> {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
+        let snap = self.runtime_settings.snapshot();
+        let cli_env = self.runtime_settings.load_cli_env(HarnessKind::Grok);
+        let harness_env = acp_harness_env(AcpVendor::Grok, &snap);
         let args = self.vendor.base_args();
-        let mut proc = spawn_supervised_stdio(
+        let mut proc = spawn_supervised_stdio_with_policy(
             "acp-grok-billing".into(),
             &resolved.canonical_path,
             &args,
             cwd,
             4992,
-            &BTreeMap::new(),
+            &cli_env,
+            &harness_env,
+            &snap.process,
         )?;
 
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -507,9 +647,10 @@ impl GenericAcpDriver {
             }
         };
 
+        let request_timeout = snap.common_for(HarnessKind::Grok).request_timeout;
         let result = async {
             let init_val = sdk
-                .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+                .call_rpc("initialize", build_initialize_params(), request_timeout)
                 .await?;
             let init: AcpInitializeResult = serde_json::from_value(init_val).map_err(|err| {
                 DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
@@ -660,7 +801,16 @@ impl GenericAcpDriver {
             }
         }));
 
-        let subagent_tailers = Arc::new(AgySubagentTailerManager::new());
+        let snap = self.runtime_settings.snapshot();
+        let request_timeout = snap.common_for(self.vendor.harness_kind()).request_timeout;
+        let agy_brain_dir = snap
+            .config_dir_for(HarnessKind::Acp)
+            .map(|d| d.join("brain"))
+            .or_else(subagent_transcript::antigravity_brain_dir);
+        let subagent_tailers = Arc::new(AgySubagentTailerManager::with_options(
+            agy_brain_dir,
+            snap.agy.subagent_log_interval,
+        ));
 
         let fault_bind_gate = Arc::clone(&bind_gate);
         let fault_pub_queue = pub_queue.clone();
@@ -1053,7 +1203,7 @@ impl GenericAcpDriver {
 
         // 1. Handshake `initialize` + strict protocolVersion & capability validation (`P1.9`).
         let init_val = match sdk
-            .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+            .call_rpc("initialize", build_initialize_params(), request_timeout)
             .await
         {
             Ok(v) => v,
@@ -1085,7 +1235,11 @@ impl GenericAcpDriver {
             ));
         }
 
-        let steers_with_prompt = init.supports_agy_prompt_steering();
+        let mid_turn_pref = match self.vendor {
+            AcpVendor::Grok => snap.grok.mid_turn_messages,
+            _ => snap.agy.mid_turn_messages,
+        };
+        let steers_with_prompt = mid_turn_pref.resolve(init.supports_agy_prompt_steering());
         let supports_close = init.supports_close();
         let mcp_servers = match load_mcp_servers_for_acp(request.mcp_config_path.as_deref()) {
             Ok(v) => v,
@@ -1630,7 +1784,8 @@ impl GenericAcpDriver {
         }
 
         let launched_with_sandbox = self.vendor != AcpVendor::Antigravity
-            || request.approval_mode != ApprovalMode::FullControl;
+            || request.approval_mode != ApprovalMode::FullControl
+            || snap.agy.sandbox_in_full_access;
         if self.vendor == AcpVendor::Antigravity {
             subagent_tailers
                 .seed_existing_parent_launches(&session_id)
@@ -1653,6 +1808,7 @@ impl GenericAcpDriver {
             reported_effort,
             vendor: self.vendor,
             launched_with_sandbox,
+            request_timeout,
             fork_fell_back,
             fence: bound_fence,
             session_id,
@@ -1845,9 +2001,18 @@ impl AgentDriver for GenericAcpDriver {
     }
 
     async fn read_provider_usage(&self) -> acr_core::history::ProviderUsage {
+        self.read_provider_usage_with_quota().await.0
+    }
+
+    async fn read_provider_usage_with_quota(
+        &self,
+    ) -> (
+        acr_core::history::ProviderUsage,
+        Vec<acr_core::harness_health::HarnessQuotaWindow>,
+    ) {
         use acr_core::history::ProviderUsage;
         let harness = self.vendor.harness_kind();
-        let unavailable = |note: &str| ProviderUsage::empty(harness, Some(note.into()));
+        let unavailable = |note: &str| (ProviderUsage::empty(harness, Some(note.into())), Vec::new());
         match self.vendor {
             AcpVendor::Antigravity => {
                 let Ok(binary) = self.resolve_executable() else {
@@ -1868,7 +2033,7 @@ impl AgentDriver for GenericAcpDriver {
                 if quota.is_empty() {
                     return unavailable("ACCOUNT_NOT_VERIFIED");
                 }
-                provider_usage_from_quota(harness, &quota)
+                (provider_usage_from_quota(harness, &quota), quota)
             }
             AcpVendor::Grok => {
                 let Ok(binary) = self.resolve_executable() else {
@@ -1883,7 +2048,7 @@ impl AgentDriver for GenericAcpDriver {
                 if quota.is_empty() {
                     return unavailable("ACCOUNT_NOT_VERIFIED");
                 }
-                provider_usage_from_quota(harness, &quota)
+                (provider_usage_from_quota(harness, &quota), quota)
             }
             AcpVendor::GeminiCli | AcpVendor::OpenCode => unavailable("PROVIDER_USAGE_UNAVAILABLE"),
         }
@@ -1897,8 +2062,27 @@ impl AgentDriver for GenericAcpDriver {
             .resolve_executable()
             .ok()
             .map(|path| path.canonical_path.to_string_lossy().into_owned());
-        let args = self.vendor.base_args_for_mode(request.approval_mode);
-        acp_launch_details(self.vendor, request, executable.as_deref(), &args, None)
+        let snap = self.runtime_settings.snapshot();
+        let args = self
+            .vendor
+            .base_args_for_settings(request.approval_mode, &snap);
+        let merged_env = self
+            .runtime_settings
+            .merged_env_overrides(self.vendor.harness_kind(), &request.env_allowlist);
+        let harness_env = acp_harness_env(self.vendor, &snap);
+        let environment = crate::process::sanitized_env_names_with_harness_extras_and_policy(
+            request.port_base,
+            &merged_env,
+            &harness_env,
+            &snap.process,
+        );
+        acp_launch_details(
+            self.vendor,
+            request,
+            executable.as_deref(),
+            &args,
+            Some(environment),
+        )
     }
 
     async fn prepare_launch(
@@ -1931,18 +2115,27 @@ impl AgentDriver for GenericAcpDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let args = self.vendor.base_args_for_mode(plan.request.approval_mode);
+        let snap = self.runtime_settings.snapshot();
+        let args = self
+            .vendor
+            .base_args_for_settings(plan.request.approval_mode, &snap);
+        let merged_env = self
+            .runtime_settings
+            .merged_env_overrides(self.vendor.harness_kind(), &plan.request.env_allowlist);
+        let harness_env = acp_harness_env(self.vendor, &snap);
         let exe_path = plan
             .canonical_executable_path()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(plan.executable_path()));
-        let proc = spawn_supervised_stdio(
+        let proc = spawn_supervised_stdio_with_policy(
             plan.request.connection_id.clone(),
             &exe_path,
             &args,
             &cwd,
             plan.request.port_base,
-            &plan.request.env_allowlist,
+            &merged_env,
+            &harness_env,
+            &snap.process,
         )?;
 
         let mut launch_details = acp_launch_details(
@@ -2003,40 +2196,90 @@ impl AgentDriver for GenericAcpDriver {
         self.predictions.forget(seat_id).await;
     }
 
-    async fn run_btw(
+    async fn open_btw_session(
         &self,
-        req: crate::btw::BtwDriverRequest,
-        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
-        mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> DriverResult<()> {
-        if self.vendor == AcpVendor::Grok {
-            return Err(DriverError::Unsupported(
-                "Grok ACP does not yet support read-only ephemeral /btw forks".into(),
-            ));
-        }
-        use crate::btw::{format_btw_prompt, BtwDriverEvent};
+        req: crate::btw::BtwSessionOpenRequest,
+    ) -> DriverResult<Arc<dyn crate::btw::BtwSession>> {
         let resolved = self.resolve_executable()?;
         let cwd = PathBuf::from(&req.canonical_cwd);
-        let args = self.vendor.base_args_for_mode(ApprovalMode::Manual);
-        let mut proc = spawn_supervised_stdio(
+        let snap = self.runtime_settings.snapshot();
+        let harness = self.vendor.harness_kind();
+        let cli_env = self.runtime_settings.load_cli_env(harness);
+        let harness_env = acp_harness_env(self.vendor, &snap);
+        let mut args = if self.vendor == AcpVendor::Grok {
+            build_grok_btw_args()
+        } else {
+            self.vendor.base_args_for_mode(ApprovalMode::Manual)
+        };
+        if self.vendor == AcpVendor::Antigravity {
+            if let Some(dir) = snap.config_dir_for(HarnessKind::Acp) {
+                args.extend(["--app-data-dir".into(), dir.to_string_lossy().into_owned()]);
+            }
+        }
+        let proc = spawn_supervised_stdio_with_policy(
             format!("btw-acp-{}", req.btw_id),
             &resolved.canonical_path,
             &args,
             &cwd,
             req.port_base,
-            &BTreeMap::new(),
+            &cli_env,
+            &harness_env,
+            &snap.process,
         )?;
+        self.open_btw_session_over_io(
+            req,
+            Some(resolved),
+            proc.stdout,
+            proc.stdin,
+            Some(AcpBtwProcessHandle {
+                child: proc.child,
+                tree_guard: proc.tree_guard,
+                stderr_task: proc.stderr_task,
+            }),
+        )
+        .await
+    }
+}
 
+impl GenericAcpDriver {
+    /// Opens an offline `/btw` session over an explicit duplex transport (for deterministic tests
+    /// without discovering or spawning a host CLI binary).
+    pub async fn open_btw_session_with_duplex<R, W>(
+        &self,
+        req: crate::btw::BtwSessionOpenRequest,
+        stdout: R,
+        stdin: W,
+    ) -> DriverResult<Arc<dyn crate::btw::BtwSession>>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        self.open_btw_session_over_io(req, None, stdout, stdin, None)
+            .await
+    }
+
+    async fn open_btw_session_over_io<R, W>(
+        &self,
+        req: crate::btw::BtwSessionOpenRequest,
+        binary: Option<ResolvedBinary>,
+        stdout: R,
+        stdin: W,
+        mut proc_handle: Option<AcpBtwProcessHandle>,
+    ) -> DriverResult<Arc<dyn crate::btw::BtwSession>>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let cwd = PathBuf::from(&req.canonical_cwd);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let events_for_reader = events.clone();
         let cwd_for_reader = cwd.clone();
         let bound_session = Arc::new(std::sync::OnceLock::<AcpBtwSession>::new());
         let bound_session_req = Arc::clone(&bound_session);
         let bound_session_notif = Arc::clone(&bound_session);
 
         let sdk = AcpSdkClient::connect(
-            proc.stdout,
-            proc.stdin,
+            stdout,
+            stdin,
             cancel_rx,
             None,
             |_| {},
@@ -2045,18 +2288,29 @@ impl AgentDriver for GenericAcpDriver {
                 let bound_session = Arc::clone(&bound_session_req);
                 Box::pin(async move {
                     if req.method == "session/request_permission" {
-                        let outcome = serde_json::from_value::<AcpRequestPermissionParams>(req.params)
-                            .ok()
-                            .filter(|perm| {
-                                bound_session.get().is_some_and(|session| {
-                                    session.accepts(Some(&perm.session_id))
+                        let outcome =
+                            serde_json::from_value::<AcpRequestPermissionParams>(req.params)
+                                .ok()
+                                .and_then(|perm| {
+                                    let session = bound_session.get()?;
+                                    if !session.accepts(Some(&perm.session_id)) {
+                                        return None;
+                                    }
+                                    let allowed_attachments = session
+                                        .allowed_attachment_paths
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    evaluate_acp_btw_permission_with_attachments(
+                                        &cwd,
+                                        &allowed_attachments,
+                                        &perm,
+                                    )
                                 })
-                            })
-                            .and_then(|perm| evaluate_acp_btw_permission(&cwd, &perm))
-                            .map(|opt_id| {
-                                json!({ "outcome": { "outcome": "selected", "optionId": opt_id } })
-                            })
-                            .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
+                                .map(|opt_id| {
+                                    json!({ "outcome": { "outcome": "selected", "optionId": opt_id } })
+                                })
+                                .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
                         let _ = responder.respond(outcome);
                     } else {
                         let _ = responder
@@ -2066,7 +2320,6 @@ impl AgentDriver for GenericAcpDriver {
                 })
             }),
             Arc::new(move |notif, _bytes| {
-                let events = events_for_reader.clone();
                 let bound_session = Arc::clone(&bound_session_notif);
                 Box::pin(async move {
                     if notif.method != "session/update" {
@@ -2092,10 +2345,18 @@ impl AgentDriver for GenericAcpDriver {
                         &mut session.normalizer.lock().unwrap_or_else(|e| e.into_inner()),
                         &frame,
                     );
-                    for (_, envelope) in normalized.events {
-                        if envelope.origin == EventOrigin::LiveTurn {
-                            if let Some(chat) = BtwDriverEvent::from_display(envelope) {
-                                let _ = events.send(chat).await;
+                    let tx = session
+                        .turn_events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(events) = tx {
+                        for (_, envelope) in normalized.events {
+                            if envelope.origin == EventOrigin::LiveTurn {
+                                if let Some(chat) = crate::btw::BtwDriverEvent::from_display(envelope)
+                                {
+                                    let _ = events.send(chat).await;
+                                }
                             }
                         }
                     }
@@ -2108,34 +2369,107 @@ impl AgentDriver for GenericAcpDriver {
         let sdk = match sdk {
             Ok(sdk) => sdk,
             Err(err) => {
-                proc.stderr_task.abort();
-                let _ = proc
-                    .tree_guard
-                    .terminate_and_verify(&mut proc.child, None)
-                    .await;
+                if let Some(proc) = proc_handle.take() {
+                    proc.terminate().await;
+                }
                 return Err(err);
             }
         };
 
-        let result: DriverResult<()> = async {
+        let request_timeout = self
+            .runtime_settings
+            .snapshot()
+            .common_for(self.vendor.harness_kind())
+            .request_timeout;
+        let setup: DriverResult<(
+            AcpInitializeResult,
+            String,
+            bool,
+            acr_core::attachments::AcpAttachmentCapabilities,
+            bool,
+        )> = async {
             let init_val = sdk
-                .call_rpc("initialize", build_initialize_params(), ACP_RPC_TIMEOUT)
+                .call_rpc("initialize", build_initialize_params(), request_timeout)
                 .await?;
             let init: AcpInitializeResult = serde_json::from_value(init_val).map_err(|err| {
                 DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
             })?;
             init.validate()?;
+            let attachment_caps = acp_attachment_capabilities(&init);
+            let resource_links = init.prompt_capability("resourceLink");
 
             let mut forked_from_session = false;
             let mut session_resp: Option<Value> = None;
 
-            if init.supports_fork() {
-                if let Some(source_sid) = req
-                    .source_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+            if let Some(source_sid) = req
+                .source_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if self.vendor == AcpVendor::Grok {
+                    match sdk
+                        .call_rpc(
+                            "_x.ai/session/fork",
+                            json!({
+                                "sourceSessionId": source_sid,
+                                "sourceCwd": req.canonical_cwd,
+                                "newCwd": req.canonical_cwd,
+                            }),
+                            ACP_RPC_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(fork_val) => {
+                            if let Some(new_sid) = fork_val
+                                .get("newSessionId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty() && *s != source_sid)
+                            {
+                                match sdk
+                                    .call_rpc(
+                                        "session/resume",
+                                        json!({
+                                            "sessionId": new_sid,
+                                            "cwd": req.canonical_cwd,
+                                            "mcpServers": [],
+                                        }),
+                                        ACP_RPC_TIMEOUT,
+                                    )
+                                    .await
+                                {
+                                    Ok(mut resumed) => {
+                                        if let Some(obj) = resumed.as_object_mut() {
+                                            obj.entry("sessionId")
+                                                .or_insert_with(|| json!(new_sid));
+                                        }
+                                        forked_from_session = true;
+                                        session_resp = Some(resumed);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "Grok /btw session/resume on fork failed; cleaning fork and falling back to session/new"
+                                        );
+                                        let _ = sdk
+                                            .call_rpc(
+                                                "_x.ai/session/delete",
+                                                json!({ "sessionId": new_sid }),
+                                                Duration::from_secs(3),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Grok /btw _x.ai/session/fork failed; falling back to session/new"
+                            );
+                        }
+                    }
+                } else if init.supports_fork() {
                     match sdk
                         .call_rpc(
                             "session/fork",
@@ -2158,7 +2492,9 @@ impl AgentDriver for GenericAcpDriver {
                             session_resp = Some(resp);
                         }
                         Ok(_) => {
-                            tracing::warn!("ACP /btw session/fork missing sessionId; falling back to session/new");
+                            tracing::warn!(
+                                "ACP /btw session/fork missing sessionId; falling back to session/new"
+                            );
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -2191,8 +2527,11 @@ impl AgentDriver for GenericAcpDriver {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| DriverError::Protocol("ACP /btw missing sessionId".into()))?
                 .to_string();
-            let session = bound_session.get_or_init(|| AcpBtwSession {
+
+            let _ = bound_session.set(AcpBtwSession {
                 prompt_active: Default::default(),
+                turn_events: std::sync::Mutex::new(None),
+                allowed_attachment_paths: std::sync::Mutex::new(Vec::new()),
                 fence: req.display_fence(Some(session_id.clone())),
                 normalizer: std::sync::Mutex::new(AcpNormalizerState {
                     active_turn_id: Some(req.btw_id.clone()),
@@ -2215,63 +2554,328 @@ impl AgentDriver for GenericAcpDriver {
             )
             .await?;
 
-            let _ = events
-                .send(BtwDriverEvent::Started {
-                    forked_from_session,
-                })
-                .await;
+            Ok((init, session_id, forked_from_session, attachment_caps, resource_links))
+        }
+        .await;
 
-            if *cancel.borrow() {
-                return Ok(());
-            }
-
-            session.prompt_active.store(true, Ordering::Release);
-            let prompt_fut = sdk.call_rpc(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": format_btw_prompt(&req.prompt) }],
-                }),
-                Duration::from_secs(115),
-            );
-
-            tokio::select! {
-                _ = cancel.changed() => {
-                    session.prompt_active.store(false, Ordering::Release);
-                    let _ = sdk.send_notification(
-                        "session/cancel",
-                        json!({ "sessionId": session_id }),
-                    );
+        let (init, session_id, forked_from_session, attachment_caps, resource_links) = match setup {
+            Ok(ok) => ok,
+            Err(err) => {
+                sdk.close_and_join().await;
+                if let Some(proc) = proc_handle.take() {
+                    proc.terminate().await;
                 }
-                res = prompt_fut => {
-                    session.prompt_active.store(false, Ordering::Release);
-                    let val = res?;
-                    if let Some(message) = acp_stop_reason_outcome(&val).failure_message() {
-                        return Err(DriverError::Protocol(message.to_owned()));
-                    }
-                    // ACP's prompt result carries a stop reason, not a final text snapshot.
-                    let _ = events.send(BtwDriverEvent::Completed).await;
-                }
+                return Err(err);
             }
+        };
 
-            if init.supports_close() {
-                let _ = sdk
+        Ok(Arc::new(AcpBtwSessionHandle {
+            vendor: self.vendor,
+            binary,
+            source_session_id: req.source_session_id.clone(),
+            canonical_cwd: req.canonical_cwd.clone(),
+            turn_timeout: req.turn_timeout,
+            forked_from_session,
+            closed: std::sync::atomic::AtomicBool::new(false),
+            attachment_caps,
+            resource_links,
+            bound_session,
+            live: tokio::sync::Mutex::new(Some(AcpBtwLive {
+                sdk,
+                init,
+                session_id,
+                proc: proc_handle,
+                _cancel_tx,
+                dirty: false,
+            })),
+        }))
+    }
+}
+
+/// Hard-enforced read-only launch flags for Grok 1.0.116+ `/btw` forks:
+/// - `--permission-mode plan` blocks workspace file writes/edits
+/// - `--deny bash` blocks `run_terminal_command`
+/// - `--deny mcp__*` blocks inherited MCP servers (including `~/.claude.json`)
+/// - `--disable-web-search --no-subagents --no-memory` keeps the side chat isolated.
+pub fn build_grok_btw_args() -> Vec<String> {
+    vec![
+        "--permission-mode".into(),
+        "plan".into(),
+        "--deny".into(),
+        "bash".into(),
+        "--deny".into(),
+        "mcp__*".into(),
+        "--disable-web-search".into(),
+        "--no-subagents".into(),
+        "--no-memory".into(),
+        "agent".into(),
+        "--no-leader".into(),
+        "stdio".into(),
+    ]
+}
+
+struct AcpBtwProcessHandle {
+    child: SupervisedChild,
+    tree_guard: ProcessTreeGuard,
+    stderr_task: JoinHandle<bool>,
+}
+
+impl Drop for AcpBtwProcessHandle {
+    fn drop(&mut self) {
+        self.stderr_task.abort();
+    }
+}
+
+impl AcpBtwProcessHandle {
+    async fn terminate(mut self) {
+        self.stderr_task.abort();
+        let _ = self
+            .tree_guard
+            .terminate_and_verify(&mut self.child, None)
+            .await;
+    }
+}
+
+struct AcpBtwLive {
+    sdk: Arc<AcpSdkClient>,
+    init: AcpInitializeResult,
+    session_id: String,
+    proc: Option<AcpBtwProcessHandle>,
+    _cancel_tx: watch::Sender<bool>,
+    dirty: bool,
+}
+
+struct AcpBtwTurnGuard<'a>(&'a AcpBtwSession);
+
+impl Drop for AcpBtwTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.prompt_active.store(false, Ordering::Release);
+        *self
+            .0
+            .turn_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.0
+            .allowed_attachment_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+struct AcpBtwSessionHandle {
+    vendor: AcpVendor,
+    binary: Option<ResolvedBinary>,
+    source_session_id: Option<String>,
+    canonical_cwd: String,
+    turn_timeout: Duration,
+    forked_from_session: bool,
+    closed: std::sync::atomic::AtomicBool,
+    attachment_caps: acr_core::attachments::AcpAttachmentCapabilities,
+    resource_links: bool,
+    bound_session: Arc<std::sync::OnceLock<AcpBtwSession>>,
+    live: tokio::sync::Mutex<Option<AcpBtwLive>>,
+}
+
+impl AcpBtwSessionHandle {
+    async fn teardown(&self, mut live: AcpBtwLive) {
+        self.closed.store(true, Ordering::Release);
+        let should_delete = !live.session_id.is_empty()
+            && self
+                .source_session_id
+                .as_deref()
+                .is_none_or(|src| src != live.session_id);
+        if !live.dirty {
+            if live.init.supports_close() || self.vendor == AcpVendor::Grok {
+                let _ = live
+                    .sdk
                     .call_rpc_even_if_draining(
                         "session/close",
-                        json!({ "sessionId": session_id }),
+                        json!({ "sessionId": live.session_id }),
                         Duration::from_secs(3),
                     )
                     .await;
             }
-
-            Ok(())
+            if self.vendor == AcpVendor::Grok && should_delete {
+                let _ = live
+                    .sdk
+                    .call_rpc_even_if_draining(
+                        "_x.ai/session/delete",
+                        json!({ "sessionId": live.session_id }),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+            }
         }
-        .await;
+        live.sdk.close_and_join().await;
+        if let Some(proc) = live.proc.take() {
+            proc.terminate().await;
+        }
+        if self.vendor == AcpVendor::Antigravity && should_delete {
+            if let Some(binary) = &self.binary {
+                prediction::clean_agy_conversation(binary.clone(), live.session_id).await;
+            }
+        }
+    }
+}
 
-        sdk.close_and_join().await;
-        proc.stderr_task.abort();
-        let _ = proc.tree_guard.terminate_and_verify(&mut proc.child, None).await;
+#[async_trait::async_trait]
+impl crate::btw::BtwSession for AcpBtwSessionHandle {
+    fn forked_from_session(&self) -> bool {
+        self.forked_from_session
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    async fn ask(
+        &self,
+        turn: crate::btw::BtwTurnRequest,
+        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> DriverResult<()> {
+        use crate::btw::{format_btw_turn_prompt, BtwDriverEvent};
+        let mut guard = self.live.lock().await;
+        if guard.as_ref().is_some_and(|live| live.dirty) {
+            if let Some(dead) = guard.take() {
+                self.teardown(dead).await;
+            }
+            return Err(DriverError::Closed);
+        }
+        let Some(live) = guard.as_mut() else {
+            self.closed.store(true, Ordering::Release);
+            return Err(DriverError::Closed);
+        };
+        let Some(session) = self.bound_session.get() else {
+            self.closed.store(true, Ordering::Release);
+            return Err(DriverError::Closed);
+        };
+
+        let _ = events
+            .send(BtwDriverEvent::Started {
+                forked_from_session: self.forked_from_session,
+            })
+            .await;
+        if *cancel.borrow() {
+            return Ok(());
+        }
+
+        let mut text = format_btw_turn_prompt(turn.turn_number, &turn.prompt);
+        if !self.resource_links {
+            crate::trait_def::append_file_mentions(&mut text, &turn.mentions);
+        }
+        let native_attachments =
+            acp_attachment_blocks(&mut text, &turn.attachments, self.attachment_caps)?;
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        if self.resource_links {
+            blocks.extend(turn.mentions.iter().map(|mention| {
+                let path = Path::new(&self.canonical_cwd).join(&mention.path);
+                json!({
+                    "type": "resource_link",
+                    "uri": attachment_uri(&path),
+                    "name": mention.path,
+                })
+            }));
+        }
+        blocks.extend(native_attachments);
+
+        let exact_attachment_paths: Vec<PathBuf> = turn
+            .attachments
+            .iter()
+            .filter_map(|f| std::fs::canonicalize(&f.path).ok())
+            .collect();
+        {
+            *session
+                .allowed_attachment_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = exact_attachment_paths;
+            *session
+                .turn_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(events.clone());
+            let mut norm = session.normalizer.lock().unwrap_or_else(|e| e.into_inner());
+            norm.active_turn_id = Some(turn.turn_key.clone());
+        }
+        session.prompt_active.store(true, Ordering::Release);
+        let _turn_guard = AcpBtwTurnGuard(session);
+        live.dirty = true;
+
+        // Keep RPC timeout strictly larger than the daemon's outer `turn_timeout` so the outer
+        // timeout always drives clean `session/cancel` + drain rather than timing out silently.
+        let prompt_timeout = self.turn_timeout.saturating_add(Duration::from_secs(30));
+        let mut keep_alive = true;
+        let result: DriverResult<()> = {
+            let prompt_fut = live.sdk.call_rpc(
+                "session/prompt",
+                json!({
+                    "sessionId": live.session_id,
+                    "prompt": blocks,
+                }),
+                prompt_timeout,
+            );
+            tokio::pin!(prompt_fut);
+
+            tokio::select! {
+                _ = cancel.changed() => {
+                    let _ = live.sdk.send_notification(
+                        "session/cancel",
+                        json!({ "sessionId": live.session_id }),
+                    );
+                    // Wait briefly for `session/prompt` to settle so the fork stays clean for follow-ups.
+                    match tokio::time::timeout(Duration::from_secs(5), &mut prompt_fut).await {
+                        Ok(Ok(_)) => {
+                            live.dirty = false;
+                            Ok(())
+                        }
+                        _ => {
+                            keep_alive = false;
+                            Err(DriverError::Closed)
+                        }
+                    }
+                }
+                res = &mut prompt_fut => {
+                    match res {
+                        Ok(val) => {
+                            live.dirty = false;
+                            if let Some(message) = acp_stop_reason_outcome(&val).failure_message() {
+                                Err(DriverError::Protocol(message.to_owned()))
+                            } else {
+                                let _ = events.send(BtwDriverEvent::Completed).await;
+                                Ok(())
+                            }
+                        }
+                        Err(err) => {
+                            if matches!(
+                                err,
+                                DriverError::Closed | DriverError::Transport(_) | DriverError::Timeout(_)
+                            ) {
+                                keep_alive = false;
+                            } else {
+                                live.dirty = false;
+                            }
+                            Err(err)
+                        }
+                    }
+                }
+            }
+        };
+
+        drop(_turn_guard);
+
+        if !keep_alive {
+            if let Some(dead) = guard.take() {
+                self.teardown(dead).await;
+            }
+        }
         result
+    }
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(live) = self.live.lock().await.take() {
+            self.teardown(live).await;
+        }
     }
 }
 
@@ -2418,6 +3022,28 @@ async fn configure_read_only_session(
             ))
         })?;
     }
+    if vendor == AcpVendor::Grok {
+        // Grok's `default` mode allows file writes without permission prompts; ONLY `plan` mode
+        // (paired with `--deny bash --deny mcp__*`) guarantees read-only isolation. Fail closed
+        // if `plan` mode cannot be confirmed.
+        let current = mode_state
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if current != "plan" {
+            sdk.call_rpc(
+                "session/set_mode",
+                json!({ "sessionId": session_id, "modeId": "plan" }),
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|err| {
+                DriverError::Protocol(format!(
+                    "Grok /btw failed to confirm `plan` read-only mode: {err}"
+                ))
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -2425,6 +3051,8 @@ async fn configure_read_only_session(
 /// handler continues to enforce the read-only policy for the bound side session.
 struct AcpBtwSession {
     prompt_active: std::sync::atomic::AtomicBool,
+    turn_events: std::sync::Mutex<Option<mpsc::Sender<crate::btw::BtwDriverEvent>>>,
+    allowed_attachment_paths: std::sync::Mutex<Vec<PathBuf>>,
     fence: SessionFence,
     normalizer: std::sync::Mutex<AcpNormalizerState>,
 }
@@ -2856,6 +3484,7 @@ struct AcpSession {
     vendor: AcpVendor,
     /// True if launched with native sandbox enforcement (`--sandbox` for Antigravity, `P0.6`).
     launched_with_sandbox: bool,
+    request_timeout: Duration,
     fork_fell_back: bool,
     fence: SessionFence,
     session_id: String,
@@ -4041,7 +4670,13 @@ impl DriverSession for AcpSession {
     }
 
     fn can_downgrade_live(&self, previous: acr_core::domain::ApprovalMode) -> bool {
-        !matches!(previous, ApprovalMode::FullControl | ApprovalMode::Smart)
+        match previous {
+            ApprovalMode::FullControl => {
+                self.vendor == AcpVendor::Antigravity && self.launched_with_sandbox
+            }
+            ApprovalMode::Smart => false,
+            _ => true,
+        }
     }
 
     async fn reported_model(&self) -> Option<String> {
@@ -4264,7 +4899,7 @@ impl DriverSession for AcpSession {
                                 "configId": "model",
                                 "value": args.trim(),
                             }),
-                            ACP_RPC_TIMEOUT,
+                            self.request_timeout,
                         )
                         .await?;
                     let mut norm = self.normalizer.lock().await;
@@ -5615,7 +6250,8 @@ fn acp_attachment_blocks(
         };
         if let Some(kind) = native_type {
             let bytes = acr_core::artifact_fs::read_no_follow_bounded(&attachment.path, FILE_LIMIT)
-                .map_err(|_| {
+                .map_err(|error| {
+                    tracing::warn!(%error, "staged attachment could not be read");
                     DriverError::VerificationFailed("staged attachment could not be read".into())
                 })?;
             if bytes.len() as u64 != file.size_bytes {
@@ -7298,6 +7934,8 @@ mod acp_fork_tests {
     fn acp_btw_frame_binding_blocks_pre_prompt_and_foreign_sessions() {
         let session = AcpBtwSession {
             prompt_active: Default::default(),
+            turn_events: std::sync::Mutex::new(None),
+            allowed_attachment_paths: std::sync::Mutex::new(Vec::new()),
             fence: SessionFence {
                 connection_id: "btw".into(),
                 seat_id: "seat".into(),
@@ -7313,6 +7951,18 @@ mod acp_fork_tests {
         assert!(session.accepts(Some("s1")));
         assert!(!session.accepts(Some("s2")));
         assert!(!session.accepts(None));
+    }
+
+    #[test]
+    fn grok_btw_args_enforce_read_only_plan_and_deny_bash_and_mcp() {
+        let args = build_grok_btw_args();
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(args.windows(2).any(|w| w == ["--deny", "bash"]));
+        assert!(args.windows(2).any(|w| w == ["--deny", "mcp__*"]));
+        assert!(args.iter().any(|a| a == "--disable-web-search"));
+        assert!(args.iter().any(|a| a == "--no-subagents"));
+        assert!(args.iter().any(|a| a == "--no-memory"));
+        assert!(args.iter().any(|a| a == "--no-leader"));
     }
 
     #[test]
@@ -7898,5 +8548,69 @@ mod acp_fork_tests {
             false,
         );
         assert_eq!(newer_settled, TurnOutcome::Completed);
+    }
+
+    #[test]
+    fn acp_and_grok_runtime_settings_preserve_defaults_and_apply_overrides() {
+        use crate::runtime_settings::{AcpMidTurnMessages, DriverRuntimeSettings};
+
+        let defaults = DriverRuntimeSettings::default();
+        assert_eq!(
+            AcpVendor::Antigravity.base_args_for_settings(ApprovalMode::FullControl, &defaults),
+            vec!["acp", "--stdio"]
+        );
+        assert_eq!(
+            AcpVendor::Antigravity.base_args_for_settings(ApprovalMode::AutoWorkspace, &defaults),
+            vec!["acp", "--stdio", "--sandbox"]
+        );
+        assert_eq!(
+            AcpVendor::Grok.base_args_for_settings(ApprovalMode::AutoWorkspace, &defaults),
+            vec!["agent", "--no-leader", "stdio"]
+        );
+
+        let mut custom = DriverRuntimeSettings::default();
+        custom.agy.telemetry = false;
+        custom.agy.default_plugins = false;
+        custom.agy.sandbox_in_full_access = true;
+        custom.grok.shared_process = true;
+        let agy_dir = std::env::temp_dir().join("acr-agy-data-test");
+        custom
+            .common
+            .entry(HarnessKind::Acp)
+            .or_insert_with(|| {
+                crate::runtime_settings::CommonCliSettings::default_for(HarnessKind::Acp)
+            })
+            .config_dir = Some(agy_dir.clone());
+        custom
+            .common
+            .get_mut(&HarnessKind::Acp)
+            .unwrap()
+            .extra_args = vec!["--verbose".into()];
+        custom
+            .common
+            .entry(HarnessKind::Grok)
+            .or_insert_with(|| {
+                crate::runtime_settings::CommonCliSettings::default_for(HarnessKind::Grok)
+            })
+            .extra_args = vec!["--no-memory".into()];
+
+        let agy_args =
+            AcpVendor::Antigravity.base_args_for_settings(ApprovalMode::FullControl, &custom);
+        assert!(agy_args.contains(&"--sandbox".to_string()));
+        assert!(agy_args.contains(&"--disable-telemetry".to_string()));
+        assert!(agy_args.contains(&"--include-default-customizations=false".to_string()));
+        assert!(agy_args
+            .windows(2)
+            .any(|w| w[0] == "--app-data-dir" && w[1] == agy_dir.to_string_lossy()));
+        assert!(agy_args.contains(&"--verbose".to_string()));
+
+        let grok_args = AcpVendor::Grok.base_args_for_settings(ApprovalMode::AutoWorkspace, &custom);
+        assert_eq!(grok_args, vec!["agent", "--leader", "--no-memory", "stdio"]);
+
+        // `AcpMidTurnMessages::resolve`
+        assert!(AcpMidTurnMessages::Auto.resolve(true));
+        assert!(!AcpMidTurnMessages::Auto.resolve(false));
+        assert!(AcpMidTurnMessages::On.resolve(false));
+        assert!(!AcpMidTurnMessages::Off.resolve(true));
     }
 }

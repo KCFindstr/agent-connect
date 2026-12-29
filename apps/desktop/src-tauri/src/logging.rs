@@ -10,17 +10,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use acr_core::error::CoreRejection;
+use acr_core::settings::GuildSettings;
 use tauri::WebviewWindow;
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{reload, EnvFilter};
 
 const LOG_DIR_NAME: &str = "logs";
 const LOG_FILE_NAME: &str = "acr-desktop.log";
 const PREV_LOG_FILE_NAME: &str = "acr-desktop.prev.log";
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_BACKUP_FILES: usize = 1;
+const MAX_BACKUP_FILES: usize = 10;
 const MAX_FRONTEND_TEXT: usize = 1024;
 
 static INIT_ONCE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static ROTATING_STATE: OnceLock<Arc<Mutex<RotatingState>>> = OnceLock::new();
+static FILTER_RELOAD: OnceLock<reload::Handle<EnvFilter, tracing_subscriber::Registry>> =
+    OnceLock::new();
+static HAS_ENV_RUST_LOG: OnceLock<bool> = OnceLock::new();
 
 pub(crate) fn log_dir() -> PathBuf {
     acr_daemon::DaemonConfig::default().data_dir.join(LOG_DIR_NAME)
@@ -67,36 +76,75 @@ fn open_log_file(path: &Path, truncate: bool) -> io::Result<File> {
 }
 
 struct RotatingState {
+    dir: PathBuf,
     active_path: PathBuf,
-    prev_path: PathBuf,
     max_bytes: u64,
+    max_backup_files: usize,
     written: u64,
     file: Option<File>,
 }
 
 impl RotatingState {
+    fn backup_path(dir: &Path, index: usize) -> PathBuf {
+        if index <= 1 {
+            dir.join(PREV_LOG_FILE_NAME)
+        } else {
+            dir.join(format!("acr-desktop.prev.{index}.log"))
+        }
+    }
+
     fn open(dir: &Path, max_bytes: u64) -> io::Result<Self> {
+        Self::open_with_backups(dir, max_bytes, DEFAULT_BACKUP_FILES)
+    }
+
+    fn open_with_backups(dir: &Path, max_bytes: u64, max_backup_files: usize) -> io::Result<Self> {
         ensure_owner_dir(dir)?;
         let active_path = dir.join(LOG_FILE_NAME);
-        let prev_path = dir.join(PREV_LOG_FILE_NAME);
-        if active_path.exists() {
-            let _ = std::fs::remove_file(&prev_path);
-            let _ = std::fs::rename(&active_path, &prev_path);
-        }
-        let file = open_log_file(&active_path, true)?;
-        Ok(Self {
+        let max_backup_files = max_backup_files.clamp(1, MAX_BACKUP_FILES);
+        let mut state = Self {
+            dir: dir.to_path_buf(),
             active_path,
-            prev_path,
-            max_bytes,
+            max_bytes: max_bytes.max(1),
+            max_backup_files,
             written: 0,
-            file: Some(file),
-        })
+            file: None,
+        };
+        if state.active_path.exists() {
+            state.shift_backups();
+        }
+        state.file = Some(open_log_file(&state.active_path, true)?);
+        Ok(state)
+    }
+
+    fn shift_backups(&self) {
+        let oldest = Self::backup_path(&self.dir, self.max_backup_files);
+        let _ = std::fs::remove_file(&oldest);
+        for index in (1..self.max_backup_files).rev() {
+            let from = Self::backup_path(&self.dir, index);
+            let to = Self::backup_path(&self.dir, index + 1);
+            if from.exists() {
+                let _ = std::fs::rename(&from, &to);
+            }
+        }
+        let first = Self::backup_path(&self.dir, 1);
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::rename(&self.active_path, &first);
+    }
+
+    fn set_limits(&mut self, max_bytes: u64, max_backup_files: usize) {
+        self.max_bytes = max_bytes.max(1);
+        let next_backups = max_backup_files.clamp(1, MAX_BACKUP_FILES);
+        if next_backups < self.max_backup_files {
+            for index in (next_backups + 1)..=MAX_BACKUP_FILES {
+                let _ = std::fs::remove_file(Self::backup_path(&self.dir, index));
+            }
+        }
+        self.max_backup_files = next_backups;
     }
 
     fn rotate(&mut self) {
         self.file = None;
-        let _ = std::fs::remove_file(&self.prev_path);
-        let _ = std::fs::rename(&self.active_path, &self.prev_path);
+        self.shift_backups();
         self.file = open_log_file(&self.active_path, true).ok();
         self.written = 0;
     }
@@ -189,36 +237,92 @@ fn install_panic_hook() {
     }));
 }
 
+fn default_env_filter() -> EnvFilter {
+    EnvFilter::new("warn,acr_desktop_lib=info,acr_daemon=info,acr_drivers=info,acr_core=info")
+}
+
+fn filter_for_settings(settings: &GuildSettings) -> EnvFilter {
+    if !settings.effective_bool("dev.enabled", None) {
+        return default_env_filter();
+    }
+    let level = match settings
+        .effective_str("dev.logLevel", None)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "error" => "error",
+        "info" => "info",
+        "debug" => "debug",
+        _ => "warn",
+    };
+    EnvFilter::new(format!(
+        "warn,acr_desktop_lib={level},acr_daemon={level},acr_drivers={level},acr_core={level},acr_client={level}"
+    ))
+}
+
+/// Applies `dev.enabled`, `dev.logLevel`, `dev.logFileMb`, and `dev.logFiles` live.
+pub(crate) fn apply_settings(settings: &GuildSettings) {
+    let file_mb = settings
+        .effective_f64("dev.logFileMb", None)
+        .round()
+        .clamp(1.0, 50.0) as u64;
+    let backup_files = settings
+        .effective_f64("dev.logFiles", None)
+        .round()
+        .clamp(1.0, MAX_BACKUP_FILES as f64) as usize;
+    if let Some(state) = ROTATING_STATE.get() {
+        if let Ok(mut guard) = state.lock() {
+            guard.set_limits(file_mb.saturating_mul(1024 * 1024), backup_files);
+        }
+    }
+    if !HAS_ENV_RUST_LOG.get().copied().unwrap_or(false) {
+        if let Some(handle) = FILTER_RELOAD.get() {
+            let _ = handle.reload(filter_for_settings(settings));
+        }
+    }
+}
+
 /// Initializes rotating temp-file tracing and panic capture once per desktop process.
 pub(crate) fn init() -> Option<PathBuf> {
     INIT_ONCE
         .get_or_init(|| {
             let dir = log_dir();
-            let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                EnvFilter::new(
-                    "warn,acr_desktop_lib=info,acr_daemon=info,acr_drivers=info,acr_core=info",
-                )
-            });
+            let (has_env_filter, filter) = match EnvFilter::try_from_default_env() {
+                Ok(env_filter) => (true, env_filter),
+                Err(_) => (false, default_env_filter()),
+            };
+            let _ = HAS_ENV_RUST_LOG.set(has_env_filter);
+            let (reload_filter, reload_handle) = reload::Layer::new(filter);
+            let _ = FILTER_RELOAD.set(reload_handle);
+
             let state = match RotatingState::open(&dir, MAX_LOG_BYTES) {
                 Ok(state) => state,
                 Err(_) => {
-                    let _ = tracing_subscriber::fmt()
-                        .with_env_filter(filter)
-                        .with_ansi(false)
+                    let _ = tracing_subscriber::registry()
+                        .with(reload_filter)
+                        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+                        .with(acr_daemon::dev_log::DevLogTracingLayer)
                         .try_init();
                     return None;
                 }
             };
             let active_path = state.active_path.clone();
+            let shared_state = Arc::new(Mutex::new(state));
+            let _ = ROTATING_STATE.set(Arc::clone(&shared_state));
             let writer = RotatingMakeWriter {
-                state: Arc::new(Mutex::new(state)),
+                state: shared_state,
                 tee_stderr: cfg!(debug_assertions),
             };
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_ansi(false)
-                .with_target(true)
-                .with_writer(writer)
+            let _ = tracing_subscriber::registry()
+                .with(reload_filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_target(true)
+                        .with_writer(writer),
+                )
+                .with(acr_daemon::dev_log::DevLogTracingLayer)
                 .try_init();
             install_panic_hook();
             tracing::info!(
@@ -281,6 +385,30 @@ mod tests {
             let curr = std::fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap();
             assert_eq!(prev, "first-entry-0123456789\n");
             assert_eq!(curr, "second-entry-triggers-rotate\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_log_supports_multiple_backup_files() {
+        let dir = std::env::temp_dir().join(format!("acr-log-multi-{}", uuid::Uuid::new_v4()));
+        {
+            let mut state = RotatingState::open_with_backups(&dir, 16, 3).unwrap();
+            state.write_bytes(b"first-012345678\n").unwrap();
+            state.write_bytes(b"second-01234567\n").unwrap();
+            state.write_bytes(b"third-012345678\n").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap(),
+                "third-012345678\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join(PREV_LOG_FILE_NAME)).unwrap(),
+                "second-01234567\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("acr-desktop.prev.2.log")).unwrap(),
+                "first-012345678\n"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

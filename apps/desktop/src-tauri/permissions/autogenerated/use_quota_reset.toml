@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-use-quota-reset"
+description = "Enables the use_quota_reset command without any pre-configured scope."
+commands.allow = ["use_quota_reset"]
+
+[[permission]]
+identifier = "deny-use-quota-reset"
+description = "Denies the use_quota_reset command without any pre-configured scope."
+commands.deny = ["use_quota_reset"]

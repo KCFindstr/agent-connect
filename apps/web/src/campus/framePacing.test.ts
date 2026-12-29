@@ -13,7 +13,7 @@ import { applyGraphicsQuality, DEFAULT_GRAPHICS_QUALITY, isGraphicsQuality } fro
 import { Texture } from "three";
 
 import { CameraController } from "./CameraController";
-import { advanceFrameDeadline, maxPixelRatioFor, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
+import { advanceFrameDeadline, fpsCapOf, maxPixelRatioFor, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { IDLE_MAX_WAIT_S, IdleLifePlanner, type IdleSeatInput, type IdleWorldContext } from "./idleLife";
 import { InputRouter } from "./InputRouter";
 import { resolveCampusPalette } from "./palette";
@@ -636,6 +636,28 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
       fx.destroy();
       tex.dispose();
     }
+    passed += 1;
+  }
+
+  // Settings: a frame-rate limit over 60 only counts while something moves, and the background choice can stop drawing.
+  {
+    const base = { quality: "high", documentHidden: false, windowFocused: true, reduceMotion: false, activeInteraction: true } as const;
+    assert(targetFpsFor({ ...base, fpsCap: fpsCapOf("60") }) === 60, "a 60 limit keeps today's rate");
+    assert(targetFpsFor({ ...base, fpsCap: fpsCapOf("30") }) === 30, "a 30 limit lowers the rate");
+    assert(targetFpsFor({ ...base, activeInteraction: false, fpsCap: fpsCapOf("120") }) === 60, "a higher limit leaves a still room alone");
+    assert(targetFpsFor({ ...base, fpsCap: fpsCapOf("120") }) === 120, "a higher limit raises the rate while the camera moves");
+    assert(targetFpsFor({ ...base, quality: "eco", fpsCap: fpsCapOf("120") }) === 30, "the eco tier keeps its own rate");
+    const every = targetFpsFor({ ...base, fpsCap: fpsCapOf("display") });
+    let deadline: number | null = null;
+    for (let frame = 0; frame < 20; frame += 1) {
+      const at = frame * (1000 / 240);
+      assert(shouldRenderFrame(at, deadline, every, false), "following the screen draws every frame at 240 Hz");
+      deadline = advanceFrameDeadline(at, deadline, every);
+    }
+    assert(targetFpsFor({ ...base, windowFocused: false, fpsCap: 10 }) === 10, "the limit applies to the slowed background rate too");
+    assert(targetFpsFor({ ...base, windowFocused: false }) === 20, "unfocused still slows down by default");
+    assert(targetFpsFor({ ...base, windowFocused: false, stopInBackground: true }) === 0, "unfocused stops when asked");
+    assert(targetFpsFor({ ...base, stopInBackground: true }) === 60, "a focused window is not stopped");
     passed += 1;
   }
 

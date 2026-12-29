@@ -21,10 +21,14 @@ pub struct RetentionSettings {
 
 impl From<&GuildSettings> for RetentionSettings {
     fn from(settings: &GuildSettings) -> Self {
+        let quota_retention_days = settings
+            .effective_opt_u32("retention.quotaDays", None)
+            .map(|days| days.clamp(7, 3650))
+            .unwrap_or(0);
         Self {
             activity_retention: settings.activity_retention,
             usage_retention_days: settings.usage_retention_days,
-            quota_retention_days: QUOTA_RETENTION_DAYS,
+            quota_retention_days,
         }
     }
 }
@@ -89,21 +93,25 @@ impl SqliteStore {
         } else {
             (0, 0)
         };
-        let quota = sqlx::query(
-            "DELETE FROM quota_history WHERE history_id IN (
-                SELECT history_id FROM quota_history WHERE observed_at_ms < ?
-                ORDER BY observed_at_ms, history_id LIMIT ?
-            )",
-        )
-        .bind(
-            now.timestamp_millis()
-                .saturating_sub(i64::from(QUOTA_RETENTION_DAYS) * MS_PER_DAY),
-        )
-        .bind(RETENTION_BATCH)
-        .execute(&self.pool)
-        .await
-        .map_err(storage)?
-        .rows_affected();
+        let quota = if settings.quota_retention_days != 0 {
+            sqlx::query(
+                "DELETE FROM quota_history WHERE history_id IN (
+                    SELECT history_id FROM quota_history WHERE observed_at_ms < ?
+                    ORDER BY observed_at_ms, history_id LIMIT ?
+                )",
+            )
+            .bind(
+                now.timestamp_millis()
+                    .saturating_sub(i64::from(settings.quota_retention_days) * MS_PER_DAY),
+            )
+            .bind(RETENTION_BATCH)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?
+            .rows_affected()
+        } else {
+            0
+        };
         Ok([activity, usage, coins, quota].contains(&(RETENTION_BATCH as u64)))
     }
 

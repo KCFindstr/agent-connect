@@ -6,9 +6,9 @@ import { findPod, findSeat, liveSeats, seatsInPod, useGuildStore, useUiStore } f
 import type { OpenWorkbenchTabInput, OpenWorkbenchTabOptions } from "./workbenchReducer";
 import { activeWorkbenchTab } from "./workbenchSelectors";
 
-export type WorkbenchView = "chat" | "project_talk" | "whiteboard" | "artifacts" | "changes" | "activity" | "roster" | "profile" | "subagents" | "seat_changes" | "treats";
+export type WorkbenchView = "chat" | "project_talk" | "whiteboard" | "artifacts" | "changes" | "activity" | "roster" | "dev_log" | "profile" | "subagents" | "seat_changes" | "treats";
 
-export const WORKBENCH_VIEWS: readonly WorkbenchView[] = ["chat", "project_talk", "whiteboard", "artifacts", "changes", "activity", "roster"];
+export const WORKBENCH_VIEWS: readonly WorkbenchView[] = ["chat", "project_talk", "whiteboard", "artifacts", "changes", "activity", "roster", "dev_log"];
 
 export interface WorkbenchContext {
   seatId: SeatId | null;
@@ -73,5 +73,7 @@ export function openWorkbenchView(view: WorkbenchView, options: OpenWorkbenchTab
       return openInWorkbench({ kind: "activity", title: translateCurrent("workbench.rail.activity") }, options);
     case "roster":
       return openInWorkbench({ kind: "roster", title: translateCurrent("workbench.rail.roster") }, options);
+    case "dev_log":
+      return openInWorkbench({ kind: "dev_log", title: translateCurrent("workbench.rail.devLog") }, options);
   }
 }

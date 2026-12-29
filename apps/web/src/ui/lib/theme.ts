@@ -96,10 +96,11 @@ export type LightingMood = "morning" | "afternoon" | "lantern-evening";
 
 export const LIGHTING_MOODS: readonly LightingMood[] = ["morning", "afternoon", "lantern-evening"];
 
-/** The mood for the time of day: morning from 6, afternoon from 12, lantern evening from 18. */
-export function moodForTime(date: Date = new Date()): LightingMood {
+/** The mood for the time of day: by default morning from 6, afternoon from 12, lantern evening from 18. */
+export function moodForTime(date: Date = new Date(), starts: readonly number[] = [6, 12, 18]): LightingMood {
   const hour = date.getHours();
-  return hour >= 6 && hour < 12 ? "morning" : hour >= 12 && hour < 18 ? "afternoon" : "lantern-evening";
+  const [morning = 6, afternoon = 12, evening = 18] = [...starts].sort((a, b) => a - b);
+  return hour >= morning && hour < afternoon ? "morning" : hour >= afternoon && hour < evening ? "afternoon" : "lantern-evening";
 }
 
 /** Let the interface ease into the next mood over a few seconds (an automatic change, not a click). */

@@ -53,8 +53,8 @@ export type { PanelErrorBoundaryProps } from "./PanelErrorBoundary";
 export { PanelResizeHandle } from "./PanelResizeHandle";
 export type { PanelResizeHandleProps, PanelResizeVariant } from "./PanelResizeHandle";
 
-export { DEFAULT_GAUGE_THRESHOLDS, GuildGaugeBar, LEFT_GAUGE_THRESHOLDS } from "./GuildGaugeBar";
-export type { GaugeThresholds, GuildGaugeBarProps } from "./GuildGaugeBar";
+export { DEFAULT_GAUGE_THRESHOLDS, GuildGaugeBar, LEFT_GAUGE_THRESHOLDS, gaugeLevel } from "./GuildGaugeBar";
+export type { GaugeLevel, GaugeThresholds, GuildGaugeBarProps } from "./GuildGaugeBar";
 
 export { GuildMeter } from "./GuildMeter";
 export type { GuildMeterProps } from "./GuildMeter";
@@ -74,6 +74,9 @@ export type { GuildRibbonHeaderProps } from "./GuildRibbonHeader";
 
 export { GuildIconTabs } from "./GuildIconTabs";
 export type { GuildIconTabItem, GuildIconTabsProps } from "./GuildIconTabs";
+
+export { GuildSegments } from "./GuildSegments";
+export type { GuildSegment, GuildSegmentsProps } from "./GuildSegments";
 
 export { GuildSelect } from "./GuildSelect";
 export type { GuildSelectOption, GuildSelectProps } from "./GuildSelect";
@@ -98,6 +101,9 @@ export type { GuildToolbarProps } from "./GuildToolbar";
 
 export { GuildTooltip } from "./GuildTooltip";
 export type { GuildTooltipProps, TooltipSide } from "./GuildTooltip";
+
+export { GuildZones } from "./GuildZones";
+export type { GuildZone, GuildZonesProps } from "./GuildZones";
 
 export { ScrollStrip } from "./ScrollStrip";
 export type { ScrollStripProps } from "./ScrollStrip";

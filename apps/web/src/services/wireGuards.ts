@@ -6,7 +6,8 @@ import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
 import type {
   AccountQuotaRecord, ActionRun, ActivityWireEntry, ActivityWireKind, ApprovalChoice, ApprovalDecisionState,
   ApprovalFullPayloadView, ApprovalMode, ApprovalModeOutcome, ApprovalRiskClass, ArtifactMention,
-  AttributedContextBlock, CancelQueuedPromptResult,
+  ArtifactVersion, AttributedContextBlock, CancelQueuedPromptResult, CliEnvVar, DevLogEntry, DevLogPage, QuotaResetCredit, QuotaResets,
+  SettingSpec, SettingValue, SettingValues, UseQuotaResetResult,
   CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
@@ -15,7 +16,7 @@ import type {
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
   WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
 } from "@acr/shared-types";
-import type { AgentOuting, CoinState, CollectMintResult, MintState, TreatKind, TreatRecord } from "@acr/shared-types";
+import type { AgentOuting, BtwUpdatedEvent, CoinState, CollectMintResult, MintState, TreatKind, TreatRecord } from "@acr/shared-types";
 import { TREAT_KINDS } from "@acr/shared-types";
 
 import { isRejectionCode } from "./errors";
@@ -271,7 +272,16 @@ export const isWhiteboardArtifact: Guard<WhiteboardArtifact> = (v): v is Whitebo
     )
   )) &&
   isOptStr(v.sourceBranch) && isOptStr(v.sourceCommitSha) && isStr(v.sourceRelPath) &&
-  isOptStr(v.pinnedBySeatId) && isStr(v.createdAt);
+  isOptStr(v.pinnedBySeatId) && isStr(v.createdAt) &&
+  (v.pinned === undefined || isBool(v.pinned)) &&
+  (v.version === undefined || isPos(v.version)) &&
+  (v.updatedAt === undefined || isStr(v.updatedAt));
+
+export const isArtifactVersionList: Guard<ArtifactVersion[]> = arrayOf(
+  (v): v is ArtifactVersion =>
+    isRecord(v) && isPos(v.version) && isNeStr(v.sha256) && isCount(v.byteSize) && isNeStr(v.mimeType) &&
+    isOptStr(v.savedBySeatId) && isStr(v.createdAt),
+);
 
 export const isWorkspaceFileView: Guard<WorkspaceFileView> = (v): v is WorkspaceFileView =>
   isRecord(v) && isNeStr(v.relPath) && isNeStr(v.mimeType) && isCount(v.byteSize) &&
@@ -346,6 +356,10 @@ export function isAgentOuting(v: unknown): v is AgentOuting {
     isCount(v.cost) && isNum(v.endsAtMs) && (v.match === null || isRecord(v.match)) && Array.isArray(v.spectators);
 }
 
+const isSettingValue = (v: unknown): v is SettingValue =>
+  v === null || isBool(v) || isNum(v) || isStr(v) || (Array.isArray(v) && (v.every(isStr) || v.every(isNum)));
+const isSettingValues = (v: unknown): v is SettingValues => isRecord(v) && Object.values(v).every(isSettingValue);
+
 const isModelDefaults = (v: unknown): boolean =>
   isRecord(v) && Object.values(v).every((entry) => isRecord(entry) && isStr(entry.modelId) && isOptStr(entry.effort));
 
@@ -356,7 +370,48 @@ export const isGuildSettings: Guard<GuildSettings> = (v): v is GuildSettings =>
   (v.promptPredictions === undefined || (isRecord(v.promptPredictions) && Object.values(v.promptPredictions).every(isBool))) &&
   (v.preferredUserName === undefined || isStr(v.preferredUserName)) &&
   (v.stayAwakeMinutes === undefined || v.stayAwakeMinutes === null || (isCount(v.stayAwakeMinutes) && v.stayAwakeMinutes <= 1440)) &&
+  (v.options === undefined || isSettingValues(v.options)) &&
+  (v.cliOptions === undefined || (isRecord(v.cliOptions) && Object.values(v.cliOptions).every(isSettingValues))) &&
   (v.revision === undefined || isCount(v.revision));
+
+const isSettingKind = oneOf<SettingSpec["kind"]>([
+  "switch", "number", "numbers", "choice", "text", "long_text", "list", "folder", "model", "effort",
+]);
+const isSettingApplies = oneOf<SettingSpec["applies"]>(["now", "next_session", "app_restart"]);
+const isOptNum = (v: unknown): boolean => v === undefined || isNum(v);
+
+export const isSettingSpecList: Guard<SettingSpec[]> = arrayOf(
+  (v): v is SettingSpec =>
+    isRecord(v) && isNeStr(v.key) && (v.harness === null || isNeStr(v.harness)) && isSettingKind(v.kind) &&
+    isSettingValue(v.default) && (v.inherits === undefined || isNeStr(v.inherits)) &&
+    isOptNum(v.min) && isOptNum(v.max) && isOptNum(v.step) &&
+    (v.nullable === undefined || isBool(v.nullable)) &&
+    (v.choices === undefined || arrayOf(isStr)(v.choices)) &&
+    isSettingApplies(v.applies) && (v.localOnly === undefined || isBool(v.localOnly)),
+);
+
+export const isCliEnvList: Guard<CliEnvVar[]> = arrayOf((v): v is CliEnvVar => isRecord(v) && isNeStr(v.name));
+
+const isQuotaResetCredit = (v: unknown): v is QuotaResetCredit =>
+  isRecord(v) && isNeStr(v.creditId) && isOptStr(v.title) && isOptStr(v.description) && isOptStr(v.resetType) &&
+  isOptStr(v.grantedAt) && isOptStr(v.expiresAt);
+const isQuotaResets = (v: unknown): v is QuotaResets =>
+  isRecord(v) && isNeStr(v.harness) && isCount(v.availableCount) && arrayOf(isQuotaResetCredit)(v.credits) &&
+  isBool(v.usable) && isStr(v.observedAt);
+export const isQuotaResetsList: Guard<QuotaResets[]> = arrayOf(isQuotaResets);
+export const isUseQuotaResetResult: Guard<UseQuotaResetResult> = (v): v is UseQuotaResetResult =>
+  isRecord(v) && oneOf(["reset", "nothing_to_reset", "no_credit", "already_redeemed", "unknown"])(v.outcome) &&
+  (v.resets === null || isQuotaResets(v.resets));
+
+const isLogLevel = oneOf<DevLogEntry["level"]>(["error", "warn", "info", "debug"]);
+const isLogFields = (v: unknown): boolean =>
+  v === undefined || (isRecord(v) && Object.values(v).every((field) => field === null || isStr(field) || isNum(field) || isBool(field)));
+export const isDevLogPage: Guard<DevLogPage> = (v): v is DevLogPage =>
+  isRecord(v) && isBool(v.hasMore) && arrayOf(
+    (entry): entry is DevLogEntry =>
+      isRecord(entry) && isCount(entry.seq) && isStr(entry.at) && isLogLevel(entry.level) &&
+      oneOf(["daemon", "request", "client"])(entry.source) && isStr(entry.target) && isStr(entry.message) && isLogFields(entry.fields),
+  )(v.entries);
 
 export const isDeviceGrantList: Guard<DeviceGrant[]> = arrayOf(
   (v): v is DeviceGrant =>
@@ -496,6 +551,8 @@ export const isChatHistoryAround: Guard<ChatHistoryAroundWireResult> = (v): v is
 
 // ── Live push events (Remote Companion WS) ──────────────────────────────────
 
+export const isBtwUpdatedEvent: Guard<BtwUpdatedEvent> = (v): v is BtwUpdatedEvent => isDaemonEvent(v) && v.kind === "btw_updated";
+
 export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
   if (!isRecord(v) || !isStr(v.kind)) return false;
   switch (v.kind) {
@@ -510,6 +567,7 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
         isBool(v.forkedFromSession) &&
         (v.entries === undefined || arrayOf(isChatEntry)(v.entries)) &&
         (v.deltaText === undefined || isStr(v.deltaText)) &&
+        (v.turn === undefined || isPos(v.turn)) &&
         (v.finalText === undefined || isStr(v.finalText)) &&
         (v.toolActivity === undefined || isStr(v.toolActivity)) &&
         (v.error === undefined || isStr(v.error))
@@ -646,12 +704,13 @@ const isBtwPhase = oneOf<import("@acr/shared-types").BtwPhase>([
   "completed",
   "cancelled",
   "failed",
+  "ended",
 ]);
 
 export const isBtwStartResult: Guard<import("@acr/shared-types").BtwStartResult> = (
   v,
 ): v is import("@acr/shared-types").BtwStartResult =>
-  isRecord(v) && isNeStr(v.btwId) && isNeStr(v.seatId) && isBool(v.forkedFromSession);
+  isRecord(v) && isNeStr(v.btwId) && isNeStr(v.seatId) && isBool(v.forkedFromSession) && (v.turn === undefined || isPos(v.turn));
 
 export const isBtwCancelResult: Guard<import("@acr/shared-types").BtwCancelResult> = (
   v,

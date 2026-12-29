@@ -128,13 +128,26 @@ function commandSourcePriority(source: CommandEntry["source"]): number {
   }
 }
 
-export function filterCommands(entries: readonly CommandEntry[], query: string): CommandEntry[] {
+export type CommandOrder = "cli" | "skills" | "recent";
+
+/** Lower sorts first. `cli` keeps the native commands first; `recent` follows the names in `recent`, newest first. */
+function commandOrderKey(entry: CommandEntry, order: CommandOrder, recent: readonly string[]): number {
+  if (order === "skills") return entry.source === "skill" ? 0 : 1;
+  if (order === "recent") {
+    const at = recent.indexOf(entry.nativeSpelling);
+    return at === -1 ? recent.length : at;
+  }
+  return 0;
+}
+
+export function filterCommands(entries: readonly CommandEntry[], query: string, order: CommandOrder = "cli", recent: readonly string[] = []): CommandEntry[] {
   return entries
     .map((entry) => ({ entry, rank: query ? commandRank(entry, query) : 1 }))
     .filter((item) => item.rank >= 0)
     .sort(
       (a, b) =>
         a.rank - b.rank ||
+        commandOrderKey(a.entry, order, recent) - commandOrderKey(b.entry, order, recent) ||
         (query ? 0 : commandSourcePriority(a.entry.source) - commandSourcePriority(b.entry.source)) ||
         a.entry.nativeSpelling.localeCompare(b.entry.nativeSpelling),
     )
@@ -579,9 +592,15 @@ export function replaceRange(value: string, start: number, end: number, insert: 
 
 const BTW_DRAFT = /^\/btw(?:\s+([\s\S]*))?$/i;
 
+/** A question typed in the side chat itself: a leading `/btw` adds nothing there. */
+export function btwQuestionText(draft: string): string {
+  const found = BTW_DRAFT.exec(draft.trim());
+  return found ? (found[1] ?? "").trim() : draft.trim();
+}
+
 /** True when a seat's harness supports read-only `/btw` side questions (matching daemon `btw.rs`). */
 export function seatSupportsBtw(harness: HarnessKind | null | undefined): boolean {
-  return harness === "codex" || harness === "claude_code" || harness === "acp";
+  return harness === "codex" || harness === "claude_code" || harness === "acp" || harness === "grok";
 }
 
 /**

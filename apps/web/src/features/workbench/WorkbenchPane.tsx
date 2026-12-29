@@ -21,7 +21,8 @@ import { TreatTab } from "../inspector/TreatTab";
 import { SubagentsTab } from "../inspector/SubagentsTab";
 import { RosterPane } from "../palette/RosterPane";
 import { ProjectTalkPane } from "../project-talk/ProjectTalkPane";
-import { ArtifactList } from "../shared/ArtifactCard";
+import { DevLogPane } from "../dev-log/DevLogPane";
+import { ArtifactBrowser } from "../shared/ArtifactBrowser";
 import { WhiteboardView } from "../whiteboard/WhiteboardView";
 import { ArtifactViewerPane } from "./ArtifactViewerPane";
 import { BtwTabPane } from "./BtwTabPane";
@@ -189,7 +190,7 @@ function ArtifactPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   }
   return (
     <WorkbenchPaneLayout>
-      <ArtifactList artifacts={artifacts} ariaLabel={t("artifacts.pinned")} emptyMessage={t("artifacts.empty")} />
+      <ArtifactBrowser artifacts={artifacts} />
     </WorkbenchPaneLayout>
   );
 }
@@ -242,6 +243,8 @@ export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }:
       return <ActivityPane />;
     case "roster":
       return <RosterPaneHost />;
+    case "dev_log":
+      return <DevLogPane />;
     case "btw":
       return <BtwTabPane key={tab.seatId ?? tab.id} groupId={groupId} tab={tab} />;
   }

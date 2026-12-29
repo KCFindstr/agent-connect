@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::state::SeatCommandCatalog;
@@ -169,11 +169,27 @@ pub struct RuntimeManager {
     /// Serializes full scheduled-wake passes (sweep, recompute all) so two passes never settle
     /// the gate from the same generation.
     scheduled_wake_pass: Mutex<()>,
-    /// Active ephemeral read-only `/btw` side questions keyed by `btw_id`.
-    active_btws: Arc<Mutex<HashMap<String, btw::ActiveBtw>>>,
+    /// Active ephemeral read-only `/btw` side chats keyed by `btw_id`.
+    active_btws: Arc<Mutex<HashMap<String, Arc<btw::ActiveBtw>>>>,
+    btw_idle_timeout: std::sync::Mutex<std::time::Duration>,
+    btw_timeout_settle_grace: std::sync::Mutex<std::time::Duration>,
+    #[cfg(test)]
+    btw_turn_timeout_override: std::sync::Mutex<Option<std::time::Duration>>,
     predictions: Mutex<HashMap<SeatId, Arc<prediction::Prediction>>>,
+    quota_resets_cache: std::sync::Mutex<HashMap<HarnessKind, quota::CachedQuotaResets>>,
+    quota_reset_locks: Mutex<HashMap<HarnessKind, Arc<Mutex<()>>>>,
     /// Shared live peer read-only access registry consulted by Claude/ACP drivers (Issue #3).
     peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry,
+    /// Shared live driver & child-process settings synchronized from `GuildSettings` + `CliEnvStore`.
+    driver_settings: acr_drivers::DriverRuntimeSettingsHandle,
+    /// Runtime settings atomics synced from `GuildSettings`.
+    idle_grace_secs: AtomicU64,
+    steer_ack_secs: AtomicU64,
+    port_base_start: AtomicU16,
+    ports_per_agent: AtomicU16,
+    auto_wake_max_backoff_secs: AtomicI64,
+    post_turn_quota_cooldown_secs: AtomicI64,
+    auto_wake_missed_catch_up: AtomicBool,
     /// Serializes peer snapshot resolution & publication so stale refreshes cannot revert
     /// restrictive `scope_agents_to_projects` updates.
     peer_refresh_lock: Mutex<()>,
@@ -191,9 +207,9 @@ struct PollQuotaRefreshState {
 
 const POLL_QUOTA_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn poll_quota_cooldown(consecutive_failures: u32) -> std::time::Duration {
+fn poll_quota_cooldown(consecutive_failures: u32, base_secs: u64) -> std::time::Duration {
     if consecutive_failures == 0 {
-        return POLL_QUOTA_REFRESH_COOLDOWN;
+        return std::time::Duration::from_secs(base_secs.clamp(60, 3600));
     }
     let shift = consecutive_failures.saturating_sub(1).min(3);
     let secs = 120u64.saturating_mul(1u64 << shift).min(900);
@@ -264,8 +280,24 @@ impl RuntimeManager {
             scheduled_wake_gate: RwLock::new(auto_wake::ScheduledWakeGate::dirty()),
             scheduled_wake_pass: Mutex::new(()),
             active_btws: Arc::new(Mutex::new(HashMap::new())),
+            btw_idle_timeout: std::sync::Mutex::new(std::time::Duration::from_secs(30 * 60)),
+            btw_timeout_settle_grace: std::sync::Mutex::new(std::time::Duration::from_secs(8)),
+            #[cfg(test)]
+            btw_turn_timeout_override: std::sync::Mutex::new(None),
             predictions: Mutex::default(),
+            quota_resets_cache: std::sync::Mutex::new(HashMap::new()),
+            quota_reset_locks: Mutex::new(HashMap::new()),
             peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry::default(),
+            driver_settings: acr_drivers::DriverRuntimeSettingsHandle::default(),
+            idle_grace_secs: AtomicU64::new(2),
+            steer_ack_secs: AtomicU64::new(QUEUED_STEER_CONFIRM_TIMEOUT.as_secs()),
+            port_base_start: AtomicU16::new(43000),
+            ports_per_agent: AtomicU16::new(16),
+            auto_wake_max_backoff_secs: AtomicI64::new(240),
+            post_turn_quota_cooldown_secs: AtomicI64::new(
+                POLL_QUOTA_REFRESH_COOLDOWN.as_secs() as i64,
+            ),
+            auto_wake_missed_catch_up: AtomicBool::new(false),
             peer_refresh_lock: Mutex::new(()),
             coin_signals_tx: std::sync::OnceLock::new(),
         }
@@ -373,6 +405,83 @@ impl RuntimeManager {
         self
     }
 
+    pub(crate) fn driver_settings(&self) -> &acr_drivers::DriverRuntimeSettingsHandle {
+        &self.driver_settings
+    }
+
+    /// Connects the vault-backed `CliEnvStore` so every built-in driver receives configured
+    /// per-CLI environment variables across launches, probes, `/btw`, and predictions.
+    pub(crate) fn set_cli_env_store(&self, cli_env: Arc<crate::cli_env::CliEnvStore>) {
+        self.driver_settings.set_cli_env_loader(Arc::new(move |harness| {
+            cli_env.load_secrets_for_launch(harness).unwrap_or_default()
+        }));
+    }
+
+    /// Synchronizes all driver, peer-access, auto-wake, quota-polling, and runtime timing
+    /// controls from `GuildSettings`.
+    pub(crate) fn sync_runtime_settings(&self, settings: &acr_core::settings::GuildSettings) {
+        let prev_gens: Vec<(HarnessKind, u64)> = crate::harness_health::HARNESSES
+            .iter()
+            .map(|&h| (h, self.driver_settings.account_generation(h)))
+            .collect();
+        self.driver_settings.update_from_guild_settings(settings);
+        for (h, prev) in prev_gens {
+            if self.driver_settings.account_generation(h) != prev {
+                self.invalidate_quota_resets_cache(Some(h));
+            }
+        }
+        self.peer_read_access.update_policy(
+            settings.effective_bool("peer.readWorkspace", None),
+            settings.effective_bool("peer.readSession", None),
+            settings.effective_string_list("peer.protectedFiles", None),
+        );
+        self.idle_grace_secs.store(
+            settings.effective_u64("runtime.idleSeconds", None).clamp(0, 900),
+            Ordering::Relaxed,
+        );
+        self.steer_ack_secs.store(
+            settings
+                .effective_u64("runtime.steerAckSeconds", None)
+                .clamp(15, 300),
+            Ordering::Relaxed,
+        );
+        self.port_base_start.store(
+            settings
+                .effective_u32("runtime.portStart", None)
+                .clamp(1024, 60000) as u16,
+            Ordering::Relaxed,
+        );
+        self.ports_per_agent.store(
+            settings
+                .effective_u32("runtime.portsPerAgent", None)
+                .clamp(4, 64) as u16,
+            Ordering::Relaxed,
+        );
+        let max_backoff_mins = settings
+            .effective_u64("autoWake.maxBackoffMinutes", None)
+            .clamp(1, 30) as i64;
+        self.auto_wake_max_backoff_secs
+            .store(max_backoff_mins * 60, Ordering::Relaxed);
+        let post_turn_secs = match settings.effective_opt_u64("quota.postTurnReadMinutes", None) {
+            Some(mins) => (mins.clamp(1, 60) * 60) as i64,
+            None => 0,
+        };
+        self.post_turn_quota_cooldown_secs
+            .store(post_turn_secs, Ordering::Relaxed);
+        self.auto_wake_missed_catch_up.store(
+            settings.effective_str("autoWake.missed", None) == "catch_up",
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn idle_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.idle_grace_secs.load(Ordering::Relaxed).clamp(0, 900))
+    }
+
+    pub(super) fn steer_ack_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.steer_ack_secs.load(Ordering::Relaxed).clamp(15, 300))
+    }
+
     #[cfg(test)]
     pub(crate) fn peer_read_access(&self) -> &acr_drivers::peer_access::PeerReadAccessRegistry {
         &self.peer_read_access
@@ -433,15 +542,28 @@ impl RuntimeManager {
                 ))
             })
             .collect();
-        let resolved = crate::workspaces::resolve_active_peer_paths(
+        let driver_settings = self.driver_settings.snapshot();
+        let peer_policy = self.peer_read_access.snapshot();
+        let mut resolved = crate::workspaces::resolve_active_peer_paths_with_settings(
             &self.store,
             Some(&self.worktrees),
             seats,
             projects,
             &live_sessions,
             &invalidated,
+            &driver_settings,
         )
         .await?;
+        if !peer_policy.allow_workspace_reads || !peer_policy.allow_session_reads {
+            for paths in resolved.values_mut() {
+                if !peer_policy.allow_workspace_reads {
+                    paths.workspace_path = None;
+                }
+                if !peer_policy.allow_session_reads {
+                    paths.session_path = None;
+                }
+            }
+        }
         let entries = seats
             .iter()
             .map(|seat| {
@@ -1305,25 +1427,38 @@ impl RuntimeManager {
         Ok(seat)
     }
 
-    /// Allocates a distinct non-colliding `port_base` range (stride 16) per seat using a CAS
-    /// `fetch_update` loop so exhausted allocations NEVER advance or wrap the counter (P0-01).
+    /// Allocates a distinct non-colliding `port_base` range per seat using a CAS `fetch_update`
+    /// loop so exhausted allocations NEVER advance or wrap the counter (P0-01).
+    /// Honors `runtime.portStart` (default 43000) and `runtime.portsPerAgent` (default 16).
     pub async fn allocate_seat_port_base(&self, seat_id: &SeatId) -> CoreResult<u16> {
-        const PORT_BASE_START: u16 = 43000;
-        const PORT_STRIDE: u16 = 16;
         const MAX_PORT_BASE: u16 = 65500;
-        const MAX_PORT_SLOT: u16 = (MAX_PORT_BASE - PORT_BASE_START) / PORT_STRIDE;
+        let port_start = self
+            .port_base_start
+            .load(Ordering::Relaxed)
+            .clamp(1024, 60000);
+        let port_stride = self.ports_per_agent.load(Ordering::Relaxed).clamp(4, 64);
+        let max_port_slot = MAX_PORT_BASE.saturating_sub(port_start) / port_stride;
 
+        let port_matches_policy = |port: u16| {
+            port >= port_start
+                && port <= MAX_PORT_BASE
+                && (port - port_start) % port_stride == 0
+        };
         if let Some(&port) = self.seat_port_bases.read().await.get(seat_id) {
-            return Ok(port);
+            if port_matches_policy(port) {
+                return Ok(port);
+            }
         }
         let mut guard = self.seat_port_bases.write().await;
         if let Some(&port) = guard.get(seat_id) {
-            return Ok(port);
+            if port_matches_policy(port) {
+                return Ok(port);
+            }
         }
         let slot = self
             .next_port_slot
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                if cur <= MAX_PORT_SLOT {
+                if cur <= max_port_slot {
                     cur.checked_add(1)
                 } else {
                     None
@@ -1335,7 +1470,7 @@ impl RuntimeManager {
                     "per-seat port_base allocator exhausted",
                 )
             })?;
-        let port = PORT_BASE_START + slot * PORT_STRIDE;
+        let port = port_start + slot * port_stride;
         guard.insert(seat_id.clone(), port);
         Ok(port)
     }
@@ -1858,7 +1993,7 @@ impl RuntimeManager {
                     child_handle: None,
                 };
                 let (settled_outcome, rejection, result) = match tokio::time::timeout(
-                    QUEUED_STEER_CONFIRM_TIMEOUT,
+                    self.steer_ack_timeout(),
                     session.send_queued_steer_with_files(&fence, request, &intent.mentions, &files),
                 )
                 .await
@@ -2135,6 +2270,7 @@ impl RuntimeManager {
                             }
                         }
                         manager.shutdown_all_pinned_sessions().await;
+                        manager.close_all_btws().await;
                         return;
                     }
                     let quota_held = manager.quota_held_seats().await;
@@ -2203,6 +2339,7 @@ impl RuntimeManager {
                             }
                         }
                         manager.shutdown_all_pinned_sessions().await;
+                        manager.close_all_btws().await;
                         break;
                     }
                     _ = manager.dispatch_notify.notified() => {}
@@ -3167,29 +3304,41 @@ impl RuntimeManager {
 
     /// Registers a concrete `AgentDriver` adapter (Codex, Claude Code, ACP, BYOK, or FakeDriver).
     pub async fn register_driver(&self, driver: Arc<dyn AgentDriver>) -> CoreResult<()> {
-        self.drivers
+        let harness = driver.manifest().harness;
+        let res = self
+            .drivers
             .write()
             .await
             .register(driver)
-            .map_err(|e| CoreError::rejected(RejectionCode::Conflict, e.to_string()))
+            .map_err(|e| CoreError::rejected(RejectionCode::Conflict, e.to_string()));
+        if res.is_ok() {
+            self.invalidate_quota_resets_cache(Some(harness));
+        }
+        res
     }
 
     /// Registers all 4 built-in production harness drivers (`CodexDriver`, `ClaudeCodeDriver`,
     /// `GenericAcpDriver`, `ByokApiDriver`) from `acr-drivers`.
     pub async fn register_builtin_drivers(&self) -> CoreResult<()> {
         let peer_access = Some(self.peer_read_access.clone());
+        let driver_settings = Some(self.driver_settings.clone());
         let mut overrides = Vec::new();
         for harness in crate::harness_health::HARNESSES {
             if let Some(path) = self.store.harness_executable(harness).await? {
-                overrides.push(acr_drivers::builtin_driver_with_peer_access(
+                overrides.push(acr_drivers::builtin_driver_with_options(
                     harness,
                     Some(path.into()),
                     peer_access.clone(),
+                    driver_settings.clone(),
                 ));
             }
         }
         let mut reg = self.drivers.write().await;
-        acr_drivers::register_builtin_drivers_with_peer_access(&mut reg, peer_access)?;
+        acr_drivers::register_builtin_drivers_with_options(
+            &mut reg,
+            peer_access,
+            driver_settings,
+        )?;
         for driver in overrides {
             reg.replace(driver);
         }
@@ -3198,12 +3347,14 @@ impl RuntimeManager {
 
     pub(crate) async fn replace_harness_driver(&self, harness: HarnessKind, path: Option<String>) {
         self.drivers.write().await.replace(
-            acr_drivers::builtin_driver_with_peer_access(
+            acr_drivers::builtin_driver_with_options(
                 harness,
                 path.map(Into::into),
                 Some(self.peer_read_access.clone()),
+                Some(self.driver_settings.clone()),
             ),
         );
+        self.invalidate_quota_resets_cache(Some(harness));
     }
 
     /// Registers deterministic `FakeDriver` adapters for headless M0/chaos testing.
@@ -3403,16 +3554,22 @@ impl RuntimeManager {
         driver.read_native_transcript(session_id, turn_id).await
     }
 
-    pub(crate) async fn read_native_provider_usage(
+    pub(crate) async fn read_native_provider_usage_with_quota(
         &self,
         harness: HarnessKind,
-    ) -> acr_core::history::ProviderUsage {
+    ) -> (
+        acr_core::history::ProviderUsage,
+        Vec<acr_core::harness_health::HarnessQuotaWindow>,
+    ) {
         use acr_core::harness_health::HarnessAuth;
         let driver = self.drivers.read().await.get(harness);
         let Some(driver) = driver else {
-            return acr_core::history::ProviderUsage::empty(
-                harness,
-                Some("DRIVER_UNAVAILABLE".into()),
+            return (
+                acr_core::history::ProviderUsage::empty(
+                    harness,
+                    Some("DRIVER_UNAVAILABLE".into()),
+                ),
+                Vec::new(),
             );
         };
         if matches!(harness, HarnessKind::Acp | HarnessKind::Grok) {
@@ -3425,9 +3582,12 @@ impl RuntimeManager {
                 .map(|health| health.auth);
             match cached_auth {
                 Some(HarnessAuth::SignedOut) => {
-                    return acr_core::history::ProviderUsage::empty(
-                        harness,
-                        Some("HARNESS_SIGNED_OUT".into()),
+                    return (
+                        acr_core::history::ProviderUsage::empty(
+                            harness,
+                            Some("HARNESS_SIGNED_OUT".into()),
+                        ),
+                        Vec::new(),
                     );
                 }
                 None | Some(HarnessAuth::Unknown) => {
@@ -3435,15 +3595,21 @@ impl RuntimeManager {
                     let probed = driver.probe_health().await;
                     self.apply_probe(&probed).await;
                     if probed.auth == HarnessAuth::SignedOut {
-                        return acr_core::history::ProviderUsage::empty(
-                            harness,
-                            Some("HARNESS_SIGNED_OUT".into()),
+                        return (
+                            acr_core::history::ProviderUsage::empty(
+                                harness,
+                                Some("HARNESS_SIGNED_OUT".into()),
+                            ),
+                            Vec::new(),
                         );
                     }
                     if probed.quota.is_empty() {
-                        return acr_core::history::ProviderUsage::empty(
-                            harness,
-                            Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                        return (
+                            acr_core::history::ProviderUsage::empty(
+                                harness,
+                                Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                            ),
+                            Vec::new(),
                         );
                     }
                     let mut usage = acr_core::history::ProviderUsage::empty(harness, None);
@@ -3461,23 +3627,27 @@ impl RuntimeManager {
                             confidence: acr_core::ledgers::QuotaConfidence::Authoritative,
                         })
                         .collect();
-                    return usage;
+                    return (usage, probed.quota);
                 }
                 Some(HarnessAuth::SignedIn) => {}
             }
         }
-        driver.read_provider_usage().await
+        driver.read_provider_usage_with_quota().await
     }
 
     pub(crate) async fn probe_harness_health(
         &self,
     ) -> Vec<acr_core::harness_health::HarnessHealth> {
-        use crate::harness_health::{probe_drivers, HARNESSES};
+        use crate::harness_health::HARNESSES;
         let drivers = {
             let registry = self.drivers.read().await;
             HARNESSES.map(|harness| registry.get(harness))
         };
-        let health = probe_drivers(drivers).await;
+        let health = crate::harness_health::probe_drivers_with_settings(
+            drivers,
+            &self.driver_settings,
+        )
+        .await;
         for item in &health {
             self.apply_probe(item).await;
             if !item.quota.is_empty() {
@@ -3532,6 +3702,10 @@ impl RuntimeManager {
     /// `grok` `_x.ai/billing`) per cooldown window per harness so rapid turns never trigger
     /// request bursts while keeping the quota ledger up to date.
     async fn schedule_poll_quota_refresh(&self, harness: HarnessKind) {
+        let base_cooldown_secs = self.post_turn_quota_cooldown_secs.load(Ordering::Relaxed);
+        if base_cooldown_secs <= 0 {
+            return;
+        }
         if self
             .provider_smart_health
             .read()
@@ -3552,7 +3726,7 @@ impl RuntimeManager {
             }
             if let Some(last) = gate.last_attempt {
                 if now.saturating_duration_since(last)
-                    < poll_quota_cooldown(gate.consecutive_failures)
+                    < poll_quota_cooldown(gate.consecutive_failures, base_cooldown_secs as u64)
                 {
                     return;
                 }

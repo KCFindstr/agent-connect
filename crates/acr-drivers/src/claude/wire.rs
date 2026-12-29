@@ -19,7 +19,8 @@ use acr_core::domain::{
 use acr_core::error::RejectionCode;
 use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::{
-    AccountQuotaRecord, QuotaConfidence, UsageAccountingMode, UsageCostSource, UsageSample,
+    AccountQuotaRecord, QuotaConfidence, SessionContextMetrics, UsageAccountingMode,
+    UsageCostSource, UsageSample,
 };
 use acr_core::redaction::{redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{
@@ -70,6 +71,9 @@ pub struct ClaudeControlRequestOut<R: Serialize> {
 pub enum ClaudeControlBodyOut {
     Initialize,
     GetUsage,
+    GetContextUsage {
+        detail: &'static str,
+    },
     GetSettings,
     McpStatus,
     /// Adds servers to the running process. The only way to reach the app's own server under
@@ -1052,6 +1056,9 @@ pub struct ClaudeNormalizerState {
     pub policy_revision: i64,
     pub model_slug: String,
     pub actual_model: Option<String>,
+    pub supports_context_usage: bool,
+    pub context_window_limit: Option<i64>,
+    pub last_context_metrics: Option<(i64, i64)>,
     pub last_total_cost: Option<(acr_core::ids::ConnGen, f64)>,
     /// Human prompt & steer UUIDs pre-registered BEFORE stdin write (`P1.8`).
     pub in_flight_human_uuids: HashMap<String, String>, // prompt_uuid -> client_request_id
@@ -1120,9 +1127,59 @@ pub struct ClaudeNormalizerState {
     pub allowed_attachment_read_order: VecDeque<PathBuf>,
     /// Automatic replies for the reader to send. No approval is raised for them.
     pub automatic_replies: Vec<ClaudeControlResponseOut>,
+    /// Configured cap on retained idle subagents (`cli.maxIdleSubagents`, default `MAX_IDLE_CLAUDE_SUBAGENTS`).
+    pub max_idle_subagents: Option<usize>,
+    /// Live runtime settings handle (used for `claude.rateLimitWaitSeconds` so changes apply immediately).
+    pub runtime_settings: Option<crate::runtime_settings::DriverRuntimeSettingsHandle>,
+}
+
+/// Adds a task to a list, dropping the oldest finished one when the list is full. False when every
+/// task of a full list is still open.
+pub(super) fn push_task(
+    tasks: &mut Vec<(String, acr_core::runtime::TaskListItem)>,
+    id: String,
+    item: acr_core::runtime::TaskListItem,
+) -> bool {
+    if tasks.len() >= crate::protocol::MAX_TASK_LIST_ITEMS {
+        let Some(oldest) = tasks
+            .iter()
+            .position(|(_, task)| task.status == acr_core::runtime::TaskListItemStatus::Completed)
+        else {
+            return false;
+        };
+        tasks.remove(oldest);
+    }
+    tasks.push((id, item));
+    true
 }
 
 impl ClaudeNormalizerState {
+    pub(super) fn emit_live_context_metrics(
+        &mut self,
+        fence: &SessionFence,
+        usage: &Value,
+        now: DateTime<Utc>,
+    ) -> Option<FencedDriverEvent> {
+        let session_id = self
+            .observed_session_id
+            .as_deref()
+            .or(fence.harness_session_id.as_deref())?;
+        let limit = self.context_window_limit?;
+        let used = claude_usage_context_tokens(usage)?;
+        if self.last_context_metrics == Some((used, limit)) {
+            return None;
+        }
+        let metrics = build_claude_context_metrics(fence, session_id, used, limit, now)?;
+        self.last_context_metrics = Some((used, limit));
+        Some(FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: self.current_origin(),
+            emitted_at: now,
+            event: DriverEvent::ContextMetricsUpdated { metrics },
+        })
+    }
+
     pub(super) fn suggestion_for(
         &self,
         session: &str,
@@ -1410,33 +1467,46 @@ impl ClaudeNormalizerState {
         tool_id: &str,
         input: &Value,
     ) -> Option<DriverEvent> {
-        use crate::protocol::{task_content, task_list, task_status, MAX_TASK_LIST_ITEMS};
+        use crate::protocol::{task_content, task_list, task_status};
         use acr_core::runtime::{TaskListItem, TaskListItemStatus};
 
         if self.task_list_turn_id.as_deref() != Some(turn_id) {
-            self.tasks.clear();
-            self.pending_task_creates.clear();
+            // Claude Code keeps its list across turns, so a later turn goes on with the open tasks.
+            // A new task after a finished list starts a new one.
+            let unconfirmed = std::mem::take(&mut self.pending_task_creates);
+            self.tasks.retain(|(id, _)| !unconfirmed.contains(id));
+            if tool == "TaskCreate"
+                && self
+                    .tasks
+                    .iter()
+                    .all(|(_, item)| item.status == TaskListItemStatus::Completed)
+            {
+                self.tasks.clear();
+            }
             self.task_list_turn_id = Some(turn_id.to_owned());
         }
         let items = match tool {
             "TodoWrite" => task_list(input["todos"].as_array()?, "content"),
-            "TaskCreate" if self.tasks.len() < MAX_TASK_LIST_ITEMS => {
+            "TaskCreate" => {
                 let content = task_content(input["subject"].as_str()?)?;
                 if self.tasks.iter().any(|(id, _)| id == tool_id) {
                     return None;
                 }
+                let item = TaskListItem {
+                    content,
+                    status: TaskListItemStatus::Pending,
+                };
+                if !push_task(&mut self.tasks, tool_id.to_owned(), item) {
+                    return None;
+                }
                 self.pending_task_creates.insert(tool_id.to_owned());
-                self.tasks.push((
-                    tool_id.to_owned(),
-                    TaskListItem {
-                        content,
-                        status: TaskListItemStatus::Pending,
-                    },
-                ));
                 self.tasks.iter().map(|(_, item)| item.clone()).collect()
             }
             "TaskUpdate" => {
-                let task_id = input["taskId"].as_str()?;
+                // The stream carries the model's own spelling, which Claude Code repairs later.
+                let task_id = ["taskId", "id", "task_id"]
+                    .iter()
+                    .find_map(|key| input[*key].as_str())?;
                 let index = self.tasks.iter().position(|(id, _)| id == task_id)?;
                 if input["status"] == "deleted" {
                     self.tasks.remove(index);
@@ -1494,6 +1564,111 @@ impl ClaudeNormalizerState {
 /// Thinking shares its API message with the reply text, so it gets its own item key.
 fn thinking_item_id(message_id: &str) -> String {
     format!("{message_id}:thinking")
+}
+
+/// Matches SQLite `session_context_metrics` `CHECK (context_window_limit <= 9007199254740991)`.
+const MAX_SQLITE_CONTEXT_TOKENS: i64 = 9_007_199_254_740_991;
+
+/// Parses Claude Code's `get_context_usage` (`detail: "summary" | "full"`) control response into
+/// `(total_tokens, max_tokens)`.
+pub(crate) fn parse_claude_context_usage(response: &Value) -> Option<(i64, i64)> {
+    let used = response
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .and_then(|v| i64::try_from(v).ok())?;
+    let limit = response
+        .get("maxTokens")
+        .or_else(|| response.get("rawMaxTokens"))
+        .and_then(Value::as_u64)
+        .and_then(|v| i64::try_from(v).ok())?;
+    if limit <= 0 || limit > MAX_SQLITE_CONTEXT_TOKENS || used < 0 || used > MAX_SQLITE_CONTEXT_TOKENS {
+        return None;
+    }
+    Some((used, limit))
+}
+
+pub(crate) fn build_claude_context_metrics(
+    fence: &SessionFence,
+    session_id: &str,
+    used: i64,
+    limit: i64,
+    now: DateTime<Utc>,
+) -> Option<SessionContextMetrics> {
+    let sid = session_id.trim();
+    if sid.is_empty()
+        || limit <= 0
+        || limit > MAX_SQLITE_CONTEXT_TOKENS
+        || used < 0
+        || used > MAX_SQLITE_CONTEXT_TOKENS
+    {
+        return None;
+    }
+    let fill_ratio = (used as f64 / limit as f64).clamp(0.0, 1.0);
+    Some(SessionContextMetrics {
+        seat_id: fence.seat_id.clone(),
+        harness_session_id: sid.to_owned(),
+        daemon_epoch: fence.daemon_epoch,
+        conn_gen: fence.conn_gen,
+        context_tokens_used: used,
+        context_window_limit: limit,
+        fill_ratio,
+        updated_at: now,
+    })
+}
+
+/// Computes single-step context occupancy from a Claude API `usage` payload
+/// (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`).
+pub(super) fn claude_usage_context_tokens(usage: &Value) -> Option<i64> {
+    let obj = usage.as_object()?;
+    let mut saw_field = false;
+    let mut total: i64 = 0;
+    for key in [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ] {
+        if let Some(val) = obj.get(key).and_then(Value::as_u64) {
+            saw_field = true;
+            let n = i64::try_from(val).ok()?;
+            total = total.checked_add(n)?;
+        }
+    }
+    if !saw_field || total > MAX_SQLITE_CONTEXT_TOKENS {
+        return None;
+    }
+    Some(total)
+}
+
+/// Extracts final-step context occupancy from a Claude `result.usage` payload, preferring the
+/// last element of `iterations` so multi-step tool turns never sum across API calls.
+pub(super) fn claude_result_context_tokens(usage: &Value) -> Option<i64> {
+    if let Some(last) = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|items| items.last())
+    {
+        if let Some(tokens) = claude_usage_context_tokens(last) {
+            return Some(tokens);
+        }
+    }
+    claude_usage_context_tokens(usage)
+}
+
+/// Fallback context window extractor from `result.modelUsage` / `model_usage_since_last_result`
+/// for older CLIs where `get_context_usage` is unavailable.
+pub(super) fn claude_model_usage_context_window(
+    model_usage: Option<&Value>,
+    actual_model: Option<&str>,
+) -> Option<i64> {
+    let models = model_usage?.as_object()?;
+    let entry = actual_model
+        .and_then(|model| models.get(model))
+        .or_else(|| (models.len() == 1).then(|| models.values().next()).flatten())?;
+    let window = entry
+        .get("contextWindow")
+        .and_then(Value::as_u64)
+        .and_then(|v| i64::try_from(v).ok())?;
+    (window > 0 && window <= MAX_SQLITE_CONTEXT_TOKENS).then_some(window)
 }
 
 mod control;
@@ -2123,7 +2298,11 @@ pub fn normalize_claude_frame(
                         ));
                         state.idle_subagents.retain(|id| id != &task_id);
                         state.idle_subagents.push_back(task_id);
-                        while state.idle_subagents.len() > MAX_IDLE_CLAUDE_SUBAGENTS {
+                        let max_idle = state
+                            .max_idle_subagents
+                            .unwrap_or(MAX_IDLE_CLAUDE_SUBAGENTS)
+                            .clamp(1, 64);
+                        while state.idle_subagents.len() > max_idle {
                             let Some(oldest) = state.idle_subagents.pop_front() else {
                                 break;
                             };
@@ -2247,13 +2426,19 @@ pub fn normalize_claude_frame(
                     // Transient 429 retries must carry a bounded cooldown rather than `reset_at: None`,
                     // which would permanently stall queued user prompts if no `rate_limit_info`
                     // follows and the turn later fails or is interrupted.
+                    let fallback_secs = state
+                        .runtime_settings
+                        .as_ref()
+                        .map(|h| h.snapshot().claude.rate_limit_wait_secs)
+                        .unwrap_or(60)
+                        .clamp(5, 300) as i64;
                     let delay_ms = retry_delay_ms
                         .filter(|ms| ms.is_finite() && *ms > 0.0)
                         .map(|ms| ms.ceil().clamp(1_000.0, 300_000.0) as i64)
-                        .unwrap_or(60_000);
+                        .unwrap_or(fallback_secs * 1_000);
                     let reset_at = now
                         .checked_add_signed(chrono::Duration::milliseconds(delay_ms))
-                        .or_else(|| now.checked_add_signed(chrono::Duration::seconds(60)));
+                        .or_else(|| now.checked_add_signed(chrono::Duration::seconds(fallback_secs)));
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -2305,9 +2490,10 @@ pub fn normalize_claude_frame(
                     }
                 }
             }
-            ClaudeSystemEvent::TaskUpdated { .. }
-            | ClaudeSystemEvent::CompactBoundary { .. }
-            | ClaudeSystemEvent::Other => {}
+            ClaudeSystemEvent::CompactBoundary { .. } => {
+                state.last_context_metrics = None;
+            }
+            ClaudeSystemEvent::TaskUpdated { .. } | ClaudeSystemEvent::Other => {}
         },
         ClaudeInboundFrame::CommandLifecycle {
             command_uuid,
@@ -2397,6 +2583,13 @@ pub fn normalize_claude_frame(
                         state
                             .stream_item_ids
                             .insert(parent_tool_use_id.clone(), id.to_owned());
+                    }
+                }
+                if parent_tool_use_id.is_none() {
+                    if let Some(usage) = event.pointer("/message/usage") {
+                        if let Some(ev) = state.emit_live_context_metrics(fence, usage, now) {
+                            out.push((true, ev));
+                        }
                     }
                 }
             } else if event["type"] == "message_stop" {
@@ -2563,6 +2756,13 @@ pub fn normalize_claude_frame(
                 state.held_usage_limit = error.as_deref() == Some("rate_limit");
             }
             let is_api_error = error.is_some() || message["model"] == "<synthetic>";
+            if parent_tool_use_id.is_none() && !is_api_error {
+                if let Some(usage) = message.get("usage") {
+                    if let Some(ev) = state.emit_live_context_metrics(fence, usage, now) {
+                        out.push((true, ev));
+                    }
+                }
+            }
             let output_start = out.len();
             if let Some(blocks) = message.get("content").and_then(Value::as_array) {
                 use crate::protocol::{append_bounded_text, MAX_ASSISTANT_TEXT_BYTES};
@@ -4378,6 +4578,14 @@ mod thinking_tests {
         assert!(state.suggestion_for("root", "lead").is_none());
         let second = state.suggestion_for("root", "second").unwrap();
         assert!(second.borrow().is_none());
+
+        // Background-task autonomous wake turns also carry prompt suggestions.
+        state.active_human_turn_uuid = None;
+        state.active_autonomous_wake_id = Some("wake-1".into());
+        run(&mut state, result("wake-result"));
+        let wake_wait = state.suggestion_for("root", "wake-1").unwrap();
+        assert!(run(&mut state, suggest("root")).is_empty());
+        assert_eq!(wake_wait.borrow().as_deref(), Some("Run tests"));
     }
 
     #[test]
@@ -5900,10 +6108,11 @@ pub(crate) fn canonical_attachment_read_path(path: &Path) -> Option<PathBuf> {
 
 fn claude_can_use_tool_attachment_read_allowed(
     state: &ClaudeNormalizerState,
+    caller_seat_id: &str,
     tool_name: &str,
     input: &Value,
 ) -> bool {
-    if state.allowed_attachment_read_paths.is_empty() || tool_name != "Read" {
+    if tool_name != "Read" {
         return false;
     }
     let Some(obj) = input.as_object() else {
@@ -5920,10 +6129,17 @@ fn claude_can_use_tool_attachment_read_allowed(
     let Some(target_path) = obj.get("file_path").and_then(Value::as_str) else {
         return false;
     };
-    let Some(canon_candidate) = canonical_attachment_read_path(Path::new(target_path)) else {
-        return false;
-    };
-    state.allowed_attachment_read_paths.contains(&canon_candidate)
+    if !state.allowed_attachment_read_paths.is_empty() {
+        if let Some(canon_candidate) = canonical_attachment_read_path(Path::new(target_path)) {
+            if state.allowed_attachment_read_paths.contains(&canon_candidate) {
+                return true;
+            }
+        }
+    }
+    state
+        .peer_read_access
+        .as_ref()
+        .is_some_and(|registry| registry.is_exact_file_read_allowed(caller_seat_id, target_path))
 }
 
 fn claude_can_use_tool_peer_read_allowed(

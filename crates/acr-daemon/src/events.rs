@@ -86,6 +86,8 @@ pub enum DaemonEvent {
         btw_id: String,
         seat_id: SeatId,
         phase: acr_core::btw::BtwPhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<u32>,
         #[serde(default)]
         entries: Vec<acr_core::sqlite::chat::ChatEntry>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

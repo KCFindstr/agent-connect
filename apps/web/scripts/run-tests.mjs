@@ -79,6 +79,9 @@ try {
   const companionReconnectMod = await server.ssrLoadModule("/src/services/companionReconnect.test.ts");
   console.log(`PASS companionReconnect.test.ts (${(await companionReconnectMod.runCompanionReconnectTests()).passed} groups)`);
 
+  const companionSettingsApiMod = await server.ssrLoadModule("/src/services/companionSettingsApi.test.ts");
+  console.log(`PASS companionSettingsApi.test.ts (${(await companionSettingsApiMod.runCompanionSettingsApiTests()).passed} groups)`);
+
   const settingsSyncMod = await server.ssrLoadModule("/src/stores/guild/settingsSync.test.ts");
   console.log(`PASS settingsSync.test.ts (${(await settingsSyncMod.runSettingsSyncTests()).passed} groups)`);
 
@@ -166,6 +169,9 @@ try {
   const useNowMod = await server.ssrLoadModule("/src/features/shared/useNow.test.ts");
   console.log(`PASS useNow.test.ts (${useNowMod.runUseNowTests().passed} groups)`);
 
+  const formatMod = await server.ssrLoadModule("/src/features/shared/format.test.ts");
+  console.log(`PASS format.test.ts (${formatMod.runFormatTests().passed} groups)`);
+
   const reviewDraftMod = await server.ssrLoadModule("/src/features/review/reviewDraftStore.test.ts");
   console.log(`PASS reviewDraftStore.test.ts (${reviewDraftMod.runReviewDraftStoreTests().passed} groups)`);
 
@@ -181,6 +187,10 @@ try {
     ["/src/features/review/peerDiffReview.test.ts", "runPeerDiffReviewTests"],
     ["/src/stores/liveTaskList.test.ts", "runLiveTaskListTests"],
     ["/src/stores/btwStore.test.ts", "runBtwStoreTests"],
+    ["/src/stores/quotaReads.test.ts", "runQuotaReadsTests"],
+    ["/src/stores/quotaResetStore.test.ts", "runQuotaResetStoreTests"],
+    ["/src/features/dev-log/devLog.test.ts", "runDevLogTests"],
+    ["/src/features/settings/settingsLayout.test.ts", "runSettingsLayoutTests"],
     ["/src/features/inspector/composer/promptPrediction.test.ts", "runPromptPredictionTests"],
     ["/src/features/inspector/btwPanel.test.tsx", "runBtwPanelTests"],
     ["/src/features/inspector/seatAppearance.test.tsx", "runSeatAppearanceTests"],

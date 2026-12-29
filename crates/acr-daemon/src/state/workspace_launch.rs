@@ -363,10 +363,115 @@ fn find_unix_exe_in_path(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
-pub(super) fn open_workspace_root_in_editor(root: &Path) -> CoreResult<()> {
+#[derive(Debug, Clone, Default)]
+pub(super) struct WorkspaceLaunchPreferences {
+    pub editor: String,
+    pub editor_command: String,
+    pub terminal: String,
+    pub terminal_command: String,
+}
+
+impl WorkspaceLaunchPreferences {
+    pub(super) fn from_settings(settings: &acr_core::settings::GuildSettings) -> Self {
+        Self {
+            editor: settings.effective_str("open.editor", None),
+            editor_command: settings.effective_str("open.editorCommand", None),
+            terminal: settings.effective_str("open.terminal", None),
+            terminal_command: settings.effective_str("open.terminalCommand", None),
+        }
+    }
+}
+
+/// Splits a user-configured local command template into `(program, args)` respecting single/double
+/// quotes without passing anything through a shell interpreter.
+pub(super) fn split_custom_command(raw: &str) -> Option<(String, Vec<String>)> {
+    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut iter = tokens.into_iter();
+    let program = iter.next()?;
+    if program.trim().is_empty() {
+        return None;
+    }
+    Some((program, iter.collect()))
+}
+
+fn try_spawn_custom_command(template: &str, root: &Path, append_root_if_no_placeholder: bool) -> bool {
+    let Some((program, args)) = split_custom_command(template) else {
+        return false;
+    };
+    let mut command = std::process::Command::new(&program);
+    command.current_dir(root);
+    let mut used_placeholder = false;
+    for arg in args {
+        if arg == "{path}" {
+            command.arg(root);
+            used_placeholder = true;
+        } else if arg.contains("{path}") {
+            command.arg(arg.replace("{path}", &root.to_string_lossy()));
+            used_placeholder = true;
+        } else {
+            command.arg(arg);
+        }
+    }
+    if append_root_if_no_placeholder && !used_placeholder {
+        command.arg(root);
+    }
+    spawn_detached(&mut command).is_ok()
+}
+
+pub(super) fn open_workspace_root_in_editor_with_prefs(
+    root: &Path,
+    prefs: &WorkspaceLaunchPreferences,
+) -> CoreResult<()> {
+    let editor_pref = prefs.editor.trim().to_ascii_lowercase();
+    if editor_pref == "custom"
+        && !prefs.editor_command.trim().is_empty()
+        && try_spawn_custom_command(&prefs.editor_command, root, true)
+    {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
-        for exe in find_windows_editor_executables() {
+        let mut exes = find_windows_editor_executables();
+        if matches!(editor_pref.as_str(), "vscode" | "cursor" | "zed") {
+            let needle = match editor_pref.as_str() {
+                "vscode" => "code.exe",
+                "cursor" => "cursor.exe",
+                "zed" => "zed.exe",
+                _ => "",
+            };
+            exes.sort_by_key(|p| {
+                let matches = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(needle));
+                !matches
+            });
+        }
+        for exe in exes {
             let mut command = std::process::Command::new(&exe);
             command.arg(root).current_dir(root);
             if spawn_detached(&mut command).is_ok() {
@@ -377,6 +482,21 @@ pub(super) fn open_workspace_root_in_editor(root: &Path) -> CoreResult<()> {
     }
     #[cfg(target_os = "macos")]
     {
+        let preferred_app = match editor_pref.as_str() {
+            "vscode" => Some("Visual Studio Code.app"),
+            "cursor" => Some("Cursor.app"),
+            "zed" => Some("Zed.app"),
+            _ => None,
+        };
+        if let Some(app_name) = preferred_app {
+            if let Some(app_path) = find_macos_app(app_name) {
+                let mut command = std::process::Command::new("/usr/bin/open");
+                command.arg("-a").arg(&app_path).arg(root);
+                if spawn_detached(&mut command).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
         for app_name in [
             "Visual Studio Code.app",
             "Cursor.app",
@@ -407,6 +527,21 @@ pub(super) fn open_workspace_root_in_editor(root: &Path) -> CoreResult<()> {
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
+        let preferred_exe = match editor_pref.as_str() {
+            "vscode" => Some("code"),
+            "cursor" => Some("cursor"),
+            "zed" => Some("zed"),
+            _ => None,
+        };
+        if let Some(exe_name) = preferred_exe {
+            if let Some(exe) = find_unix_exe_in_path(exe_name) {
+                let mut command = std::process::Command::new(&exe);
+                command.arg(root).current_dir(root);
+                if spawn_detached(&mut command).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
         for exe_name in [
             "code", "cursor", "windsurf", "zed", "zeditor", "codium", "subl", "kate", "gedit",
         ] {
@@ -422,14 +557,24 @@ pub(super) fn open_workspace_root_in_editor(root: &Path) -> CoreResult<()> {
     }
 }
 
-pub(super) fn open_workspace_root_in_terminal(root: &Path) -> CoreResult<()> {
+pub(super) fn open_workspace_root_in_terminal_with_prefs(
+    root: &Path,
+    prefs: &WorkspaceLaunchPreferences,
+) -> CoreResult<()> {
+    let term_pref = prefs.terminal.trim().to_ascii_lowercase();
+    if term_pref == "custom"
+        && !prefs.terminal_command.trim().is_empty()
+        && try_spawn_custom_command(&prefs.terminal_command, root, false)
+    {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // Windows Terminal treats `;` in arguments as a subcommand delimiter; skip it when the
         // folder name contains `;` and launch a resolved shell directly in `root` instead.
-        if !root.to_string_lossy().contains(';') {
+        if term_pref != "powershell" && !root.to_string_lossy().contains(';') {
             if let Some(wt_exe) = find_windows_exe_in_path("wt.exe") {
                 let mut wt = std::process::Command::new(&wt_exe);
                 wt.arg("-d").arg(root);
@@ -514,6 +659,19 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn split_custom_command_handles_quotes_and_rejects_unclosed() {
+        assert_eq!(
+            split_custom_command("\"C:\\Program Files\\Code\\Code.exe\" --reuse-window {path}"),
+            Some((
+                r"C:\Program Files\Code\Code.exe".to_owned(),
+                vec!["--reuse-window".to_owned(), "{path}".to_owned()]
+            ))
+        );
+        assert_eq!(split_custom_command("  \"unclosed"), None);
+        assert_eq!(split_custom_command("bad\nline"), None);
     }
 
     #[test]

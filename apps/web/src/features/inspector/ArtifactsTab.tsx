@@ -9,6 +9,7 @@ import type { ChatDiffEntry } from "../../services";
 import { useGuildStore } from "../../stores";
 import { diffReviewKey } from "../review/reviewDraftStore";
 import { ArtifactList } from "../shared/ArtifactCard";
+import { isArtifactPinned } from "../shared/artifactPin";
 import { openRichContextMenu } from "../shared/RichContextMenu";
 import { DiffBlock, DiffStatCounts, diffStats } from "../shared/DiffBlock";
 import { pathBasename } from "../shared/richMedia";
@@ -32,7 +33,7 @@ export function ArtifactsTab({ seat }: ArtifactsTabProps): ReactElement {
       .filter((entry): entry is ChatDiffEntry => entry.kind === "diff")
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }, [chatByThread, seat.seatId]);
-  const artifacts = board?.artifacts ?? [];
+  const artifacts = (board?.artifacts ?? []).filter(isArtifactPinned);
 
   if (!reviewing && diffs.length === 0 && artifacts.length === 0) {
     return <p className="py-10 text-center text-[13px] text-ink-muted">{t("artifacts.empty")}</p>;

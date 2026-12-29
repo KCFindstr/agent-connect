@@ -15,6 +15,7 @@
 import type { CompanionHttpContract, EnrollDeviceRequest, RejectionCode } from "@acr/shared-types";
 
 import { DaemonClientError, isCoreRejection, toDaemonClientError } from "./errors";
+import { traceRequest } from "./clientLog";
 import type { Guard } from "./wireGuards";
 import { isCompanionHealth, isEnrollResponse } from "./wireGuards";
 
@@ -162,6 +163,8 @@ export interface CompanionResponse<T> {
 export interface CompanionRequestOptions<T> {
   method: HttpMethod;
   path: string;
+  /** The path without ids, for the developer log. */
+  route?: string;
   body?: unknown;
   attachment?: { name: string; bytes: Uint8Array };
   attachmentResponse?: boolean;
@@ -222,6 +225,9 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
     }
     headers[COMPANION_CSRF_HEADER] = csrfToken;
   }
+  const route = options.route ?? options.path.split("?", 1)[0]!.split("/").slice(0, 4).join("/");
+  // A failed report would only bring another one.
+  const trace = route === "/api/v1/dev-log/report" ? null : traceRequest(options.method, route);
   let response: Response;
   try {
     // Use `mode: "cors"` after strict pre-send origin validation so Firefox does not send `Origin: null`
@@ -238,11 +244,26 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
       body: serializedBody,
     });
   } catch (error) {
+    trace?.failed(error, "send");
     throw toDaemonClientError(error);
   }
   assertSameOrigin(response, origin);
+  const facts = { status: response.status, cfRay: response.headers.get("cf-ray") };
+  /** Reaches the user as a plain "could not finish", so the log keeps what was wrong. */
+  const unexpected = (reason: string, message = reason): DaemonClientError => {
+    trace?.failed(reason, "answer", facts);
+    return new DaemonClientError("SERVICE_UNAVAILABLE", message);
+  };
   const binary = options.attachmentResponse && response.ok;
-  const text = binary ? "" : await response.text();
+  let text = "";
+  if (!binary) {
+    try {
+      text = await response.text();
+    } catch (error) {
+      trace?.failed(error, "read", facts);
+      throw error;
+    }
+  }
   let parsed: unknown = text ? safeJson(text) : undefined;
   if (response.status === 401) {
     const triggered = signalUnauthorized(requestCredGen);
@@ -256,19 +277,26 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
   }
   if (!response.ok) {
     if (isCoreRejection(parsed)) throw new DaemonClientError(parsed.code, parsed.message, true);
-    throw new DaemonClientError(STATUS_CODES[response.status] ?? "SERVICE_UNAVAILABLE", `HTTP ${response.status}`);
+    const code = STATUS_CODES[response.status];
+    throw code === undefined ? unexpected(`HTTP ${response.status}`) : new DaemonClientError(code, `HTTP ${response.status}`);
   }
   if (options.expectedDaemonEpoch !== undefined &&
     response.headers.get("x-acr-daemon-epoch") !== String(options.expectedDaemonEpoch)) {
     throw new DaemonClientError("CONFLICT", "Companion history was superseded by a newer daemon session");
   }
   if (binary) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      trace?.failed(error, "read", facts);
+      throw error;
+    }
     parsed = { mime: response.headers.get("x-acr-attachment-mime"), bytes };
   }
-  if (text && parsed === undefined) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Companion returned malformed JSON");
+  if (text && parsed === undefined) throw unexpected("Companion returned malformed JSON");
   if (!options.validate(parsed)) {
-    throw new DaemonClientError("SERVICE_UNAVAILABLE", `Companion returned an unexpected ${options.method} ${options.path} body`);
+    throw unexpected("Companion returned an unexpected body", `Companion returned an unexpected ${options.method} ${options.path} body`);
   }
   return { status: response.status, body: parsed };
 }

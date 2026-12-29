@@ -50,6 +50,8 @@ pub struct ProjectFile {
 struct Catalog {
     checked: Instant,
     identity: String,
+    include_hidden: bool,
+    extra_ignores: Vec<String>,
     entries: Vec<(String, bool)>,
     truncated: bool,
 }
@@ -356,6 +358,22 @@ impl DaemonHandle {
             ));
         }
         let start = Instant::now();
+        let (include_hidden, extra_ignores) = self
+            .store()
+            .load_guild_settings()
+            .await
+            .ok()
+            .map(|s| {
+                let hidden = s.effective_bool("files.includeHidden", None);
+                let ignores: Vec<String> = s
+                    .effective_string_list("files.extraIgnores", None)
+                    .into_iter()
+                    .map(|entry| entry.trim().trim_matches('/').to_owned())
+                    .filter(|entry| !entry.is_empty())
+                    .collect();
+                (hidden, ignores)
+            })
+            .unwrap_or((false, Vec::new()));
         let work = async {
             let folder = self
                 .mention_folder(&request.project_id, request.seat_id.as_deref())
@@ -365,7 +383,10 @@ impl DaemonHandle {
                 entries
                     .get(&folder)
                     .filter(|catalog| {
-                        catalog.identity == identity && catalog.checked.elapsed() < CACHE_AGE
+                        catalog.identity == identity
+                            && catalog.include_hidden == include_hidden
+                            && catalog.extra_ignores == extra_ignores
+                            && catalog.checked.elapsed() < CACHE_AGE
                     })
                     .cloned()
             });
@@ -374,13 +395,17 @@ impl DaemonHandle {
             } else {
                 let git = crate::repository_inspection::list_project_files(&folder).await?;
                 let path = folder.clone();
-                let (entries, truncated) =
-                    tokio::task::spawn_blocking(move || build_catalog(&path, git, start))
-                        .await
-                        .map_err(|error| CoreError::Storage(error.to_string()))?;
+                let ignores_for_build = extra_ignores.clone();
+                let (entries, truncated) = tokio::task::spawn_blocking(move || {
+                    build_catalog(&path, git, include_hidden, &ignores_for_build, start)
+                })
+                .await
+                .map_err(|error| CoreError::Storage(error.to_string()))?;
                 let catalog = Arc::new(Catalog {
                     checked: Instant::now(),
                     identity,
+                    include_hidden,
+                    extra_ignores,
                     entries,
                     truncated,
                 });
@@ -415,9 +440,17 @@ impl DaemonHandle {
     }
 }
 
+fn is_extra_ignored(segment: &str, extra_ignores: &[String]) -> bool {
+    extra_ignores
+        .iter()
+        .any(|ignored| ignored.eq_ignore_ascii_case(segment))
+}
+
 fn build_catalog(
     root: &Path,
     git: Option<(Vec<u8>, bool)>,
+    include_hidden: bool,
+    extra_ignores: &[String],
     start: Instant,
 ) -> (Vec<(String, bool)>, bool) {
     let mut entries = Vec::new();
@@ -428,6 +461,13 @@ fn build_catalog(
                 continue;
             };
             if path_segments(path).is_err() {
+                continue;
+            }
+            if !extra_ignores.is_empty()
+                && path
+                    .split('/')
+                    .any(|seg| is_extra_ignored(seg, extra_ignores))
+            {
                 continue;
             }
             for (entry, dir) in std::iter::once((path, false))
@@ -459,7 +499,7 @@ fn build_catalog(
             let Some(name) = file_name.to_str() else {
                 continue;
             };
-            if path_segments(name).is_err() {
+            if path_segments(name).is_err() || is_extra_ignored(name, extra_ignores) {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -470,7 +510,8 @@ fn build_catalog(
             }
             let path = format!("{prefix}{name}");
             if meta.is_dir() {
-                if name.starts_with('.') || matches!(name, "node_modules" | "target") {
+                let skip_hidden = name == ".git" || (!include_hidden && name.starts_with('.'));
+                if skip_hidden || matches!(name, "node_modules" | "target") {
                     continue;
                 }
                 todo.push((entry.path(), format!("{path}/")));
@@ -597,6 +638,8 @@ fn catalog_bounds_every_tier_before_reading_metadata() {
     let catalog = Catalog {
         checked: Instant::now(),
         identity: String::new(),
+        include_hidden: false,
+        extra_ignores: Vec::new(),
         entries: (0..600)
             .rev()
             .flat_map(|i| [(format!("a{i}"), false), (format!("folder/ba{i}"), false)])

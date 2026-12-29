@@ -5,12 +5,13 @@
  * Source rows carry `data-line` for line-range and comment tools. The header keeps the viewing
  * controls (Rendered / Source, full screen); path, OS and chat actions sit in its `⋯` menu.
  */
-import type { WhiteboardArtifact } from "@acr/shared-types";
+import type { ArtifactVersion, WhiteboardArtifact } from "@acr/shared-types";
 import type { ReactElement } from "react";
 import { useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
+import { GuildSelect } from "../../ui";
 import { toArtifactDraftRef } from "../inspector/composer/composerModel";
 import { artifactReviewKey } from "../review/reviewDraftStore";
 import type { LineCommentTarget } from "../review/useViewerLineComments";
@@ -26,11 +27,14 @@ import {
   useArtifactContent,
   useArtifactFrameUrl,
 } from "../shared/artifactPreview";
+import { useArtifactPinMenuItem } from "../shared/artifactPin";
 import { resolveArtifactProvenance } from "../shared/artifactProvenance";
+import { useFormatters } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { languageForPath } from "../shared/highlightCode";
 import { workspaceDocumentDirectory } from "../shared/markdownParser";
 import { CommentableMarkdown } from "../shared/RichDocumentPreview";
+import { useSessionStableLoad } from "../shared/useSessionStableLoad";
 import { ViewerDetails, ViewerHeader } from "./ViewerChrome";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
@@ -62,15 +66,31 @@ function CommentableSource({ artifact, code, lang }: { artifact: WhiteboardArtif
   );
 }
 
+/** Every saved version, newest first; empty while there is only one or the list is not here yet. */
+function useArtifactVersions({ projectId, artifactId, version = 1 }: WhiteboardArtifact): readonly ArtifactVersion[] {
+  const canList = useGuildStore((state) => state.capabilities.artifactPinning);
+  const load = useSessionStableLoad(canList && version > 1 ? `artifact-versions\0${projectId}\0${artifactId}\0${version}` : null, (client) =>
+    client.listArtifactVersions(projectId, artifactId),
+  );
+  return useMemo(() => (load.state === "ready" ? [...load.value].sort((a, b) => b.version - a.version) : []), [load]);
+}
+
 export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact }): ReactElement {
   const { t } = useI18n();
+  const { relative } = useFormatters();
   const [mode, setMode] = useState<HtmlViewMode>("rendered");
+  const versions = useArtifactVersions(artifact);
+  /** Null follows the newest version. */
+  const [pastVersion, setPastVersion] = useState<number | null>(null);
+  const shown = pastVersion === null ? null : (versions.find((item) => item.version === pastVersion) ?? null);
+  const isPast = pastVersion !== null;
+  const pinItem = useArtifactPinMenuItem(artifact);
   // The frame fetches the page itself. Remotely its source waits for that, so the same bytes do not share a
   // slow link with it.
-  const showsFrameFirst = useArtifactFrameUrl(artifact) !== null && isHtmlArtifact(artifact);
+  const showsFrameFirst = useArtifactFrameUrl(artifact) !== null && isHtmlArtifact(artifact) && !isPast;
   const remote = useGuildStore((state) => state.transportMode === "companion");
   const [frameLoaded, setFrameLoaded] = useState(false);
-  const content = useArtifactContent(artifact, !(showsFrameFirst && remote) || frameLoaded || mode === "source");
+  const content = useArtifactContent(artifact, !(showsFrameFirst && remote) || frameLoaded || mode === "source", pastVersion);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [fullscreenMounted, setFullscreenMounted] = useState(false);
   const { branch, commit, relPath, producer } = resolveArtifactProvenance(artifact);
@@ -87,6 +107,21 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
       mime={artifact.mimeType}
       name={relPath}
       title={artifact.title}
+      picker={
+        versions.length > 1 ? (
+          <GuildSelect
+            size="sm"
+            aria-label={t("whiteboard.artifacts.versionPicker")}
+            value={String(pastVersion ?? versions[0]!.version)}
+            onChange={(value) => setPastVersion(Number(value) === versions[0]!.version ? null : Number(value))}
+            options={versions.map((item) => ({
+              value: String(item.version),
+              label: `${t("whiteboard.artifacts.version", { version: item.version })} · ${relative(item.createdAt)}`,
+            }))}
+            className="flex-none"
+          />
+        ) : null
+      }
       mode={mode}
       onModeChange={source !== null || (showsFrameFirst && content.kind === "loading") ? setMode : undefined}
       onFullscreen={
@@ -98,11 +133,25 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
           : undefined
       }
       menuTarget={{ kind: "artifact", artifactId: artifact.artifactId, projectId: artifact.projectId, artifact }}
+      menuExtra={pinItem ? [pinItem] : undefined}
     />
   );
 
   let body: ReactElement;
-  if (source !== null && mode === "source") {
+  if (isPast) {
+    // Read only: comments and the served page are about the newest version.
+    body = (
+      <div className="flex min-h-0 flex-1 flex-col p-2">
+        {source !== null && mode === "source" ? (
+          <CodeLinesView code={source.text} lang={source.lang} ariaLabel={artifact.title} className="flex-1" toolbar />
+        ) : content.kind === "text" ? (
+          <CodeLinesView code={content.text} lang={languageForPath(relPath)} ariaLabel={artifact.title} className="flex-1" toolbar />
+        ) : fullscreenOpen && (content.kind === "video" || content.kind === "html") ? null : (
+          <ArtifactView content={content} title={artifact.title} large />
+        )}
+      </div>
+    );
+  } else if (source !== null && mode === "source") {
     body = <CommentableSource artifact={artifact} code={source.text} lang={source.lang} />;
   } else if (content.kind === "markdown") {
     const isGenerated = artifact.provenance?.kind === "generated";
@@ -150,12 +199,12 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
                 commit: commit && /^[0-9a-f]{9,}$/i.test(commit) ? commit.slice(0, 8) : (commit || "-"),
               })
         } · ${relPath}`}
-        mime={artifact.mimeType}
-        byteSize={artifact.byteSize}
+        mime={shown?.mimeType ?? artifact.mimeType}
+        byteSize={shown?.byteSize ?? artifact.byteSize}
         sandboxed={content.kind === "html" || (showsFrameFirst && content.kind === "loading")}
       />
       {body}
-      <ViewerReviewBar reviewKey={reviewKey} sourceProjectId={artifact.projectId} artifactRef={toArtifactDraftRef(artifact)} />
+      {isPast ? null : <ViewerReviewBar reviewKey={reviewKey} sourceProjectId={artifact.projectId} artifactRef={toArtifactDraftRef(artifact)} />}
       {fullscreenMounted ? (
         <ArtifactFullscreenModal
           artifact={artifact}
@@ -165,6 +214,7 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
           subtitle={relPath}
           htmlMode={mode}
           onHtmlModeChange={setMode}
+          isPastVersion={isPast}
         />
       ) : null}
     </WorkbenchPaneLayout>

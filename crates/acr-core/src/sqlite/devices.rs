@@ -562,6 +562,10 @@ impl SqliteStore {
         }
         let mut normalized = settings.clone();
         normalized.preferred_user_name = cleaned_name;
+        // Legacy `update_settings` ignores `options` and `cli_options` and preserves stored values;
+        // clients mutate those strictly via `patch_settings`.
+        normalized.options = existing.options;
+        normalized.cli_options = existing.cli_options;
         normalized.revision = existing.revision.saturating_add(1);
         let now = Utc::now();
         let raw = serde_json::to_string(&normalized)?;
@@ -579,6 +583,122 @@ impl SqliteStore {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(normalized)
+    }
+
+    /// Patches `GuildSettings.options` or `GuildSettings.cli_options` atomically, validating every
+    /// key against `active_specs`, enforcing `local_only` for remote callers, and storing only
+    /// non-default values.
+    pub async fn patch_guild_settings_checked(
+        &self,
+        request: &crate::setting_specs::PatchSettingsRequest,
+        active_specs: &[crate::setting_specs::SettingSpec],
+        is_local_host: bool,
+    ) -> CoreResult<GuildSettings> {
+        let find_spec = |key: &str| {
+            active_specs
+                .iter()
+                .find(|spec| spec.key == key && spec.harness == request.harness)
+                .ok_or_else(|| {
+                    CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        format!("unknown or inactive setting key `{key}`"),
+                    )
+                })
+        };
+
+        let mut reset_specs = Vec::with_capacity(request.reset.len());
+        for key in &request.reset {
+            let spec = find_spec(key)?;
+            if spec.local_only && !is_local_host {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!("setting `{key}` can only be changed on the local host"),
+                ));
+            }
+            reset_specs.push(spec);
+        }
+
+        let mut validated_sets = Vec::with_capacity(request.set.len());
+        for (key, raw_value) in &request.set {
+            let spec = find_spec(key)?;
+            if spec.local_only && !is_local_host {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!("setting `{key}` can only be changed on the local host"),
+                ));
+            }
+            let normalized = crate::setting_specs::validate_setting_value(spec, raw_value)?;
+            validated_sets.push((spec, normalized));
+        }
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut settings = load_guild_settings_from(&mut tx).await?;
+
+        match request.harness {
+            None => {
+                for spec in reset_specs {
+                    settings.options.remove(&spec.key);
+                }
+                for (spec, value) in validated_sets {
+                    if value.semantically_eq(&spec.default) {
+                        settings.options.remove(&spec.key);
+                    } else {
+                        settings.options.insert(spec.key.clone(), value);
+                    }
+                }
+            }
+            Some(harness) => {
+                for spec in reset_specs {
+                    if let Some(map) = settings.cli_options.get_mut(&harness) {
+                        map.remove(&spec.key);
+                    }
+                }
+                for (spec, value) in validated_sets {
+                    // Preserve explicit per-CLI override equal to default when the spec inherits a
+                    // global key, so a CLI can override a modified global value back to default.
+                    if spec.inherits.is_none() && value.semantically_eq(&spec.default) {
+                        if let Some(map) = settings.cli_options.get_mut(&harness) {
+                            map.remove(&spec.key);
+                        }
+                    } else {
+                        settings
+                            .cli_options
+                            .entry(harness)
+                            .or_default()
+                            .insert(spec.key.clone(), value);
+                    }
+                }
+                if settings
+                    .cli_options
+                    .get(&harness)
+                    .is_some_and(|m| m.is_empty())
+                {
+                    settings.cli_options.remove(&harness);
+                }
+            }
+        }
+
+        settings.revision = settings.revision.saturating_add(1);
+        let now = Utc::now();
+        let raw = serde_json::to_string(&settings)?;
+        sqlx::query(
+            "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES ('guild_settings', ?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(&raw)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(settings)
     }
 }
 
@@ -619,5 +739,194 @@ pub(super) async fn load_guild_settings_from(
             serde_json::from_str(&raw).map_err(CoreError::Serialization)
         }
         None => Ok(GuildSettings::default()),
+    }
+}
+
+#[cfg(test)]
+mod setting_patch_tests {
+    use super::*;
+    use crate::domain::HarnessKind;
+    use crate::setting_specs::{ActiveSettingSpecs, PatchSettingsRequest, SettingValue};
+
+    #[tokio::test]
+    async fn patch_settings_validates_enforces_local_only_and_survives_legacy_update() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        let mut active = ActiveSettingSpecs::new();
+        active.enable_global("quota.recheckMinutes");
+        active.enable_global("quota.autoContinue");
+        active.enable_global("remote.port");
+        active.enable_cli(HarnessKind::Codex, "quota.recheckMinutes");
+        active.enable_cli(HarnessKind::Codex, "btw.timeoutSeconds");
+        active.enable_cli(HarnessKind::Codex, "btw.model");
+        active.enable_cli(HarnessKind::Codex, "cli.extraArgs");
+        let specs = active.list();
+
+        // Unknown / inactive key is rejected.
+        let err = store
+            .patch_guild_settings_checked(
+                &PatchSettingsRequest {
+                    harness: None,
+                    set: [("dev.enabled".into(), SettingValue::Bool(true))].into(),
+                    reset: vec![],
+                },
+                &specs,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Rejected {
+                code: RejectionCode::InvalidInput,
+                ..
+            }
+        ));
+
+        // Out-of-range choice is rejected.
+        let err = store
+            .patch_guild_settings_checked(
+                &PatchSettingsRequest {
+                    harness: None,
+                    set: [("quota.recheckMinutes".into(), SettingValue::text("45"))].into(),
+                    reset: vec![],
+                },
+                &specs,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Rejected {
+                code: RejectionCode::InvalidInput,
+                ..
+            }
+        ));
+
+        // localOnly key is rejected from remote caller, allowed locally.
+        let err = store
+            .patch_guild_settings_checked(
+                &PatchSettingsRequest {
+                    harness: None,
+                    set: [("remote.port".into(), SettingValue::int(42_000))].into(),
+                    reset: vec![],
+                },
+                &specs,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Rejected {
+                code: RejectionCode::Forbidden,
+                ..
+            }
+        ));
+        let saved = store
+            .patch_guild_settings_checked(
+                &PatchSettingsRequest {
+                    harness: None,
+                    set: [
+                        ("remote.port".into(), SettingValue::int(42_000)),
+                        ("quota.recheckMinutes".into(), SettingValue::text("120")),
+                    ]
+                    .into(),
+                    reset: vec![],
+                },
+                &specs,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.effective_u32("remote.port", None), 42_000);
+        assert_eq!(saved.effective_quota_recheck_minutes(None), 120);
+        assert_eq!(
+            saved.effective_quota_recheck_minutes(Some(HarnessKind::Codex)),
+            120
+        );
+
+        // Per-CLI override pinning back to default "60" is preserved because it inherits global.
+        let saved = store
+            .patch_guild_settings_checked(
+                &PatchSettingsRequest {
+                    harness: Some(HarnessKind::Codex),
+                    set: [
+                        ("quota.recheckMinutes".into(), SettingValue::text("60")),
+                        ("btw.timeoutSeconds".into(), SettingValue::int(180)),
+                        ("btw.model".into(), SettingValue::text("gpt-5-mini")),
+                    ]
+                    .into(),
+                    reset: vec![],
+                },
+                &specs,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.effective_quota_recheck_minutes(Some(HarnessKind::Codex)),
+            60
+        );
+        assert_eq!(saved.effective_btw_timeout_secs(HarnessKind::Codex), 180);
+        assert_eq!(
+            saved.effective_btw_model(HarnessKind::Codex).as_deref(),
+            Some("gpt-5-mini")
+        );
+
+        // Legacy `save_guild_settings_checked` ignores incoming `options`/`cli_options` and keeps stored ones.
+        let mut legacy = saved.clone();
+        legacy.locale = "zh-CN".into();
+        legacy.options.clear();
+        legacy.cli_options.clear();
+        let after_legacy = store
+            .save_guild_settings_checked(&legacy, Some(saved.revision), false)
+            .await
+            .unwrap();
+        assert_eq!(after_legacy.locale, "zh-CN");
+        assert_eq!(after_legacy.effective_u32("remote.port", None), 42_000);
+        assert_eq!(
+            after_legacy.effective_quota_recheck_minutes(Some(HarnessKind::Codex)),
+            60
+        );
+        assert_eq!(
+            after_legacy.effective_btw_timeout_secs(HarnessKind::Codex),
+            180
+        );
+
+        // Reset removes per-CLI override so it inherits global again; setting global back to default prunes storage.
+        let after_reset = store
+            .patch_guild_settings_checked(
+                &PatchSettingsRequest {
+                    harness: Some(HarnessKind::Codex),
+                    set: Default::default(),
+                    reset: vec!["quota.recheckMinutes".into(), "btw.model".into()],
+                },
+                &specs,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_reset.effective_quota_recheck_minutes(Some(HarnessKind::Codex)),
+            120
+        );
+        assert_eq!(after_reset.effective_btw_model(HarnessKind::Codex), None);
+
+        let pruned = store
+            .patch_guild_settings_checked(
+                &PatchSettingsRequest {
+                    harness: None,
+                    set: [("quota.recheckMinutes".into(), SettingValue::text("60"))].into(),
+                    reset: vec![],
+                },
+                &specs,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!pruned.options.contains_key("quota.recheckMinutes"));
     }
 }

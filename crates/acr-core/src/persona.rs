@@ -2,6 +2,7 @@
 //! and this module only checks, bounds and renders it.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
@@ -37,12 +38,25 @@ pub enum PersonaStrength {
     Full,
 }
 
+static QUIETER_IN_FOCUS: AtomicBool = AtomicBool::new(true);
+
+/// Configures whether Work-Focused and Silent autonomy modes cap persona strength to `Subtle`.
+pub fn set_quieter_in_focus(quieter: bool) {
+    QUIETER_IN_FOCUS.store(quieter, Ordering::Relaxed);
+}
+
+/// Returns whether Work-Focused and Silent autonomy modes cap persona strength to `Subtle`.
+pub fn quieter_in_focus() -> bool {
+    QUIETER_IN_FOCUS.load(Ordering::Relaxed)
+}
+
 impl PersonaStrength {
-    /// Work-focused and silent seats never go above subtle.
+    /// Work-focused and silent seats cap at subtle while `persona.quieterInFocus` is enabled.
     pub fn effective(self, autonomy: AutonomyMode) -> Self {
         match (self, autonomy) {
             (Self::Off, _) => Self::Off,
             (strength, AutonomyMode::Living) => strength,
+            (strength, _) if !quieter_in_focus() => strength,
             _ => Self::Subtle,
         }
     }

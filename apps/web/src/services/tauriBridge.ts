@@ -386,6 +386,9 @@ export function createTauriClient(): DaemonClient {
     harnessSignIn: true,
     harnessExecutablePath: true,
     btwQuestion: true,
+    devLog: true,
+    quotaResets: true,
+    artifactPinning: true,
     runtimeDetail: "full",
   });
 
@@ -625,7 +628,7 @@ export function createTauriClient(): DaemonClient {
         expectedDaemonEpoch,
       );
     },
-    pickDirectory: () => invokeFenced("pick_directory", NO_ARGS),
+    pickHostPath: (mode) => invokeFenced("pick_host_path", { mode }),
     listSeatPresets: () => invokeFenced("list_seat_presets", NO_ARGS),
     createSeatPreset: async (draft) => {
       const expectedDaemonEpoch = await epoch();
@@ -641,11 +644,13 @@ export function createTauriClient(): DaemonClient {
     },
     interruptTurn: (payload) => tauriInvoke("interrupt_turn", payload),
     setQuotaResume: (seatId, operationId, enabled) => tauriInvoke("set_quota_resume", { seatId, operationId, enabled }),
-    startBtwQuestion: async (seatId, prompt) => {
+    startBtwQuestion: async (seatId, request) => {
       const expectedDaemonEpoch = await epoch();
-      return invokeFenced("start_btw_question", { seatId, prompt, expectedDaemonEpoch }, expectedDaemonEpoch);
+      return invokeFenced("start_btw_question", { seatId, ...request, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    cancelBtwQuestion: (btwId) => tauriInvoke("cancel_btw_question", { btwId }),
+    cancelBtwQuestion: (btwId, turn) => tauriInvoke("cancel_btw_question", { btwId, ...(turn === undefined ? {} : { turn }) }),
+    readBtw: (btwId) => tauriInvoke("read_btw", { btwId }),
+    closeBtw: (btwId) => tauriInvoke("close_btw", { btwId }),
     listPromptPredictionCapabilities: () => tauriInvoke("list_prompt_prediction_capabilities", NO_ARGS),
     predictNextPrompt: async (seatId, turnId) => {
       const expectedDaemonEpoch = await epoch();
@@ -671,8 +676,19 @@ export function createTauriClient(): DaemonClient {
         beforeSeq: options?.beforeSeq ?? null,
         limit: options?.limit ?? null,
       }),
-    readWhiteboardArtifact: async (projectId, artifactId) =>
-      splitMimePayload(new Uint8Array(await tauriInvoke("read_whiteboard_artifact", { projectId, artifactId }))),
+    readWhiteboardArtifact: async (projectId, artifactId, version) =>
+      splitMimePayload(
+        new Uint8Array(await tauriInvoke("read_whiteboard_artifact", { projectId, artifactId, ...(version !== undefined ? { version } : {}) })),
+      ),
+    setArtifactPinned: async (projectId, artifactId, pinned) => {
+      const artifact = await invokeFenced("set_artifact_pinned", { projectId, artifactId, pinned });
+      if (!isWhiteboardArtifact(artifact)) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed artifact response");
+      }
+      refreshWhiteboard(projectId);
+      return artifact;
+    },
+    listArtifactVersions: (projectId, artifactId) => invokeFenced("list_artifact_versions", { projectId, artifactId }),
     readWorkspaceFile: async (projectId, relPath, options) => {
       const view = await invokeFenced("read_workspace_file", {
         projectId,
@@ -895,7 +911,7 @@ export function createTauriClient(): DaemonClient {
       const expectedDaemonEpoch = lastTauriEpoch ?? (await refresher.fetchNow()).daemonEpoch;
       await tauriInvoke("abandon_project_pod", { projectId, expectedDaemonEpoch });
     },
-    completeLocalPath: (prefix) => tauriInvoke("complete_local_path", { prefix }),
+    completeHostPath: (prefix, mode) => tauriInvoke("complete_host_path", { prefix, mode }),
     relocateSeat: async (request) => {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("relocate_seat", { request: { ...request, expectedDaemonEpoch } }, expectedDaemonEpoch);
@@ -919,6 +935,16 @@ export function createTauriClient(): DaemonClient {
       }
       return tauriInvoke("update_settings", { settings });
     },
+    listSettingSpecs: () => invokeFenced("list_setting_specs", NO_ARGS),
+    patchSettings: (request) => tauriInvoke("patch_settings", { request }),
+    listCliEnv: (harness) => invokeFenced("list_cli_env", { harness }),
+    setCliEnv: (harness, name, value) => tauriInvoke("set_cli_env", { harness, name, value }),
+    removeCliEnv: (harness, name) => tauriInvoke("remove_cli_env", { harness, name }),
+    listQuotaResets: (refresh) => invokeFenced("list_quota_resets", { refresh }),
+    consumeQuotaReset: (request) => tauriInvoke("use_quota_reset", { request }),
+    readDevLog: (query) => invokeFenced("read_dev_log", { query }),
+    clearDevLog: () => tauriInvoke("clear_dev_log", NO_ARGS),
+    reportClientLog: (entries) => tauriInvoke("report_client_log", { entries }),
     listWakePrompts: (locale) => invokeFenced("list_wake_prompts", { locale: locale ?? null }),
     listDevices: () => invokeFenced("list_devices", NO_ARGS),
     revokeDevice: async (deviceId) => {

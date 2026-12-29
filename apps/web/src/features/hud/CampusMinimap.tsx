@@ -159,7 +159,7 @@ export function CampusMinimap({ canvasRef }: { canvasRef: RefObject<CampusCanvas
       padding="none"
       flourishes={false}
       innerBorder={false}
-      className="pcr-minimap pointer-events-auto"
+      className="pcr-minimap pcr-quiet-host pointer-events-auto"
       bodyClassName="p-1.5"
     >
       <span className="pcr-minimap-label" aria-hidden="true">
@@ -167,7 +167,7 @@ export function CampusMinimap({ canvasRef }: { canvasRef: RefObject<CampusCanvas
       </span>
       <button
         type="button"
-        className="pcr-minimap-close"
+        className="pcr-minimap-close pcr-quiet"
         aria-label={t("hud.minimap.hide")}
         title={t("hud.minimap.hide")}
         onClick={() => useUiStore.getState().toggleMinimap()}

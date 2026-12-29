@@ -9,6 +9,7 @@ import { useGuildStore } from "../../stores";
 import { GuildBadge, GuildGaugeBar, GuildPanel } from "../../ui";
 import { useFormatters } from "../shared/format";
 import { formatCountdown, splitCountdownDays, useNow } from "../shared/useNow";
+import { useQuotaWarnLevels } from "../shared/warnLevels";
 import { CONFIDENCE_VISUALS, providerName } from "./ledgerMeta";
 import { ProviderUsageSection } from "./ProviderUsageSection";
 import { QuotaTrend } from "./QuotaTrend";
@@ -20,6 +21,7 @@ const HARNESSES: readonly HarnessKind[] = ["claude_code", "codex", "acp", "grok"
 function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }): ReactElement {
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
+  const levels = useQuotaWarnLevels();
   const visual = CONFIDENCE_VISUALS[record.confidence];
   const value = record.confidence === "unavailable" || record.utilization === null ? null : quotaLeft(record.utilization);
   const resetsAt = record.resetsAt ? Date.parse(record.resetsAt) : null;
@@ -57,6 +59,7 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
         dimmed={visual.dimmed}
         tone="mint"
         lowIsBad
+        thresholds={levels}
       />
       <QuotaTrend record={record} />
       <p className="text-[11px] text-ink-muted">{t("stats.quota.observed", { source: record.source, time: relative(record.observedAt) })}</p>

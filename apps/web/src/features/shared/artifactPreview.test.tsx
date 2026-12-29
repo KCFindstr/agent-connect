@@ -17,6 +17,7 @@ import {
   shouldLoadArtifactContent,
   sortArtifactsNewestFirst,
 } from "./ArtifactCard";
+import { ArtifactBrowser } from "./ArtifactBrowser";
 import {
   ArtifactView,
   HTML_ARTIFACT_CSP,
@@ -267,11 +268,11 @@ export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
     assert(cardHtml.includes('title="text/html"'), "the file type is in the size's tooltip");
     assert(cardHtml.includes("Preview"), "card renders Preview button");
     assert((cardHtml.match(/<button/g) ?? []).length === 2 && cardHtml.includes('aria-label="More actions"'), "everything but Preview sits in one menu");
-    assert(cardHtml.includes("Pinned by Gemini"), "card renders pinned-by seat");
+    assert(cardHtml.includes("From Gemini"), "card renders the seat it came from");
 
     const noPreviewCard = renderToStaticMarkup(<ArtifactCard artifact={htmlArt} pinnedBy={null} canPreview={false} />);
     assert((noPreviewCard.match(/<button/g) ?? []).length === 1, "without the preview capability only the menu is left");
-    assert(noPreviewCard.includes("Pinned by Guild Master"), "without a nickname the user goes by the default title");
+    assert(noPreviewCard.includes("From Guild Master"), "without a nickname the user goes by the default title");
 
     const audioCard = renderToStaticMarkup(<ArtifactCard artifact={audioArt} pinnedBy={null} canPreview />);
     assert(audioCard.includes("Preview"), "audio card still offers inline Preview");
@@ -282,6 +283,16 @@ export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
 
     const sorted = sortArtifactsNewestFirst([htmlArt, audioArt]);
     assert(sorted[0]?.artifactId === "art-audio-1", "sortArtifactsNewestFirst puts newer artifact first");
+
+    const updated = { ...htmlArt, version: 3, updatedAt: "2026-12-07T09:00:00.000Z" };
+    assert(sortArtifactsNewestFirst([audioArt, updated])[0]?.artifactId === htmlArt.artifactId, "an updated artifact moves up");
+    assert(renderToStaticMarkup(<ArtifactCard artifact={updated} pinnedBy={seat} canPreview />).includes("Version 3"), "an updated artifact shows its version");
+    assert(!cardHtml.includes("Version 1"), "the only version is not mentioned");
+
+    const allPinned = renderToStaticMarkup(<ArtifactBrowser artifacts={[htmlArt, audioArt]} />);
+    assert(!allPinned.includes('role="radiogroup"') && allPinned.includes("Chime"), "no filter while everything is pinned");
+    const mixed = renderToStaticMarkup(<ArtifactBrowser artifacts={[htmlArt, { ...audioArt, pinned: false }]} />);
+    assert(mixed.includes('role="radiogroup"') && mixed.includes("Telemetry Dashboard") && !mixed.includes("Chime"), "the pinned ones show first");
 
     const emptyList = renderToStaticMarkup(<ArtifactList artifacts={[]} emptyMessage="Nothing pinned" />);
     assert(emptyList.includes("Nothing pinned"), "ArtifactList renders empty message");

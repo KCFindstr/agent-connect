@@ -39,6 +39,11 @@ export function runPromptHistoryTests(): number {
   const capped = getPromptHistory(threadB);
   check(capped.length === 50 && capped[0] === "entry-11" && capped[49] === "entry-60", "history keeps newest 50 entries");
 
+  const threadC = "history-limit-thread";
+  for (let i = 1; i <= 80; i++) recordPromptHistory(threadC, `item-${i}`, 70);
+  check(getPromptHistory(threadC, 70).length === 70 && getPromptHistory(threadC, 70)[0] === "item-11", "a larger limit keeps more");
+  check(getPromptHistory(threadC, 20).length === 20 && getPromptHistory(threadC, 20)[0] === "item-61", "a smaller limit shows fewer at once");
+
   // Draft stash ignores blank text, stores raw text, notifies listeners, and pops/clears cleanly.
   const notifications: number[] = [];
   const count = (): number => notifications.length;
@@ -64,5 +69,5 @@ export function runPromptHistoryTests(): number {
     unsubscribe();
   }
 
-  return 5;
+  return 6;
 }

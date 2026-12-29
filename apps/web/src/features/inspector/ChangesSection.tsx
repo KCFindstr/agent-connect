@@ -10,7 +10,9 @@ import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { mentionHandle } from "../../services";
 import { findPod, findRuntime, useChatThread, useGuildStore, useUiStore } from "../../stores";
+import { useDevicePref } from "../../stores/devicePrefs";
 import { getClient } from "../../stores/guild/support";
+import { noticesBetween } from "../notices/noticeDiff";
 import type { JewelTone } from "../../ui";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx, pushToast, seatVisualFamily } from "../../ui";
 import { buildPeerReviewRecipients, type PeerDiffReviewFile, type PeerDiffReviewInput } from "../review/peerDiffReview";
@@ -78,6 +80,23 @@ export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined,
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
+  const refreshWhen = useDevicePref("diff.refresh");
+  useEffect(() => {
+    if (!active) return undefined;
+    if (refreshWhen === "focus") {
+      window.addEventListener("focus", refresh);
+      return () => window.removeEventListener("focus", refresh);
+    }
+    if (refreshWhen === "turn_end") {
+      return useGuildStore.subscribe((state, previous) => {
+        const ended = noticesBetween(previous.snapshot, state.snapshot).some(
+          (notice) => notice.kind === "turn_ended" && (seatId ? notice.seatId === seatId : state.snapshot?.seats.some((seat) => seat.seatId === notice.seatId && seat.projectId === projectId)),
+        );
+        if (ended) refresh();
+      });
+    }
+    return undefined;
+  }, [active, refreshWhen, seatId, projectId, refresh]);
   useEffect(() => {
     if (!active) return undefined;
     const unsubClient = getClient().subscribe((event) => { if (event.kind === "desktop_resynced") refresh(); });

@@ -39,6 +39,7 @@ const MAX_PARENT_DISCOVERY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_ACTIVE_TAILERS: usize = 64;
+#[cfg(test)]
 const TAIL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 // Allow up to 3 minutes of skew between parent transcript launch timestamps and ACP tool_call
 // timestamps so parallel subagent batches (where `agy` writes parent GENERIC lines while later
@@ -873,6 +874,7 @@ struct RunningChildTailer {
 /// Manages active Antigravity subagent transcript tailers for a single ACP session.
 pub(crate) struct AgySubagentTailerManager {
     brain_dir: Option<PathBuf>,
+    poll_interval: Duration,
     tailers: Mutex<HashMap<String, RunningChildTailer>>,
     claimed_conv_ids: Arc<Mutex<HashSet<String>>>,
     /// Candidate UUIDs that participated in an ambiguous parent-log correlation and are
@@ -884,13 +886,16 @@ pub(crate) struct AgySubagentTailerManager {
 }
 
 impl AgySubagentTailerManager {
-    pub(crate) fn new() -> Self {
-        Self::with_brain_dir(antigravity_brain_dir())
+    #[cfg(test)]
+    pub(crate) fn with_brain_dir(brain_dir: Option<PathBuf>) -> Self {
+        Self::with_options(brain_dir, TAIL_POLL_INTERVAL)
     }
 
-    pub(crate) fn with_brain_dir(brain_dir: Option<PathBuf>) -> Self {
+    pub(crate) fn with_options(brain_dir: Option<PathBuf>, poll_interval: Duration) -> Self {
+        let clamped = poll_interval.clamp(Duration::from_millis(100), Duration::from_secs(5));
         Self {
             brain_dir,
+            poll_interval: clamped,
             tailers: Mutex::new(HashMap::new()),
             claimed_conv_ids: Arc::new(Mutex::new(HashSet::new())),
             ambiguous_fallback_ids: Arc::new(Mutex::new(HashSet::new())),
@@ -1013,6 +1018,7 @@ impl AgySubagentTailerManager {
             );
         }
         let child_key = req.child_id.clone();
+        let poll_interval = self.poll_interval;
         let handle = tokio::spawn(async move {
             let mut conv_id = initial_conv_id;
             let mut conv_is_authoritative = conv_id.is_some();
@@ -1021,7 +1027,7 @@ impl AgySubagentTailerManager {
             }
             let mut offset: u64 = 0;
             let mut parser = AgyTranscriptParserState::default();
-            let mut interval = tokio::time::interval(TAIL_POLL_INTERVAL);
+            let mut interval = tokio::time::interval(poll_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {

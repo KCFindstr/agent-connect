@@ -12,6 +12,7 @@ import {
   MessageSquare,
   MessagesSquare,
   Paperclip,
+  ScrollText,
   User,
   Users,
 } from "lucide-react";
@@ -41,6 +42,7 @@ export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>>
   diff: FileDiff,
   activity: Activity,
   roster: Users,
+  dev_log: ScrollText,
   btw: MessageCircleQuestion,
 };
 
@@ -109,6 +111,9 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
       break;
     case "roster":
       label = t("workbench.rail.roster");
+      break;
+    case "dev_log":
+      label = t("workbench.rail.devLog");
       break;
     case "btw":
       label = t("btw.tab.label", { name: seat?.displayName ?? tab.title });

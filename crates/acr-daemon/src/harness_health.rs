@@ -30,6 +30,12 @@ const CACHE_INTERVAL: Duration = Duration::from_secs(120);
 #[derive(Default)]
 pub(crate) struct HealthCache(Option<(Instant, Vec<HarnessHealth>)>);
 
+impl HealthCache {
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 pub(crate) struct StdinSubmission {
     pub(crate) line: String,
     pub(crate) ack: oneshot::Sender<Result<(), String>>,
@@ -186,9 +192,29 @@ pub(crate) fn auth_after_probe(
 pub(crate) async fn probe_drivers(
     drivers: [Option<Arc<dyn AgentDriver>>; 4],
 ) -> Vec<HarnessHealth> {
-    async fn probe(harness: HarnessKind, driver: Option<Arc<dyn AgentDriver>>) -> HarnessHealth {
+    probe_drivers_with_settings(
+        drivers,
+        &acr_drivers::DriverRuntimeSettingsHandle::default(),
+    )
+    .await
+}
+
+pub(crate) async fn probe_drivers_with_settings(
+    drivers: [Option<Arc<dyn AgentDriver>>; 4],
+    driver_settings: &acr_drivers::DriverRuntimeSettingsHandle,
+) -> Vec<HarnessHealth> {
+    async fn probe(
+        harness: HarnessKind,
+        driver: Option<Arc<dyn AgentDriver>>,
+        driver_settings: &acr_drivers::DriverRuntimeSettingsHandle,
+    ) -> HarnessHealth {
         if let Some(driver) = driver {
-            let mut health = tokio::time::timeout(Duration::from_secs(25), driver.probe_health())
+            let snap = driver_settings.snapshot();
+            let outer_timeout = snap
+                .common_for(harness)
+                .probe_timeout
+                .saturating_add(Duration::from_secs(7));
+            let mut health = tokio::time::timeout(outer_timeout, driver.probe_health())
                 .await
                 .unwrap_or_else(|_| {
                     let mut health =
@@ -200,7 +226,8 @@ pub(crate) async fn probe_drivers(
                 .executable_override()
                 .map(|path| path.to_string_lossy().into_owned());
             if harness == HarnessKind::Grok {
-                enrich_grok_health(&mut health, driver.executable_override()).await;
+                enrich_grok_health(&mut health, driver.executable_override(), driver_settings)
+                    .await;
             }
             return health;
         }
@@ -211,10 +238,10 @@ pub(crate) async fn probe_drivers(
 
     let [codex, claude, acp, grok] = drivers;
     let (codex, claude, acp, grok) = tokio::join!(
-        probe(HarnessKind::Codex, codex),
-        probe(HarnessKind::ClaudeCode, claude),
-        probe(HarnessKind::Acp, acp),
-        probe(HarnessKind::Grok, grok),
+        probe(HarnessKind::Codex, codex, driver_settings),
+        probe(HarnessKind::ClaudeCode, claude, driver_settings),
+        probe(HarnessKind::Acp, acp, driver_settings),
+        probe(HarnessKind::Grok, grok, driver_settings),
     );
     vec![codex, claude, acp, grok]
 }
@@ -278,20 +305,44 @@ fn grok_config_supports_permission(toml_text: &str) -> bool {
     support_permission && !local_auto_approve
 }
 
-async fn enrich_grok_health(health: &mut HarnessHealth, override_path: Option<&std::path::Path>) {
+async fn enrich_grok_health(
+    health: &mut HarnessHealth,
+    override_path: Option<&std::path::Path>,
+    driver_settings: &acr_drivers::DriverRuntimeSettingsHandle,
+) {
     if !matches!(
         health.state,
         HarnessInstallState::Ready | HarnessInstallState::UntestedVersion
     ) {
         return;
     }
+    let snap = driver_settings.snapshot();
+    let common = snap.common_for(HarnessKind::Grok);
+    let grok_config_dir = common.config_dir.clone();
     if health.auth != HarnessAuth::SignedIn {
         let override_str = override_path.and_then(|p| p.to_str());
-        if let Ok(resolved) = resolve_sign_in_binary(HarnessKind::Grok, override_str) {
-            if let Some(combined) = acr_drivers::health::read_probe_combined_output(
+        let disc_opts = acr_drivers::discovery::DiscoveryOptions {
+            order: common.discovery_order,
+            search_dirs: common.search_dirs,
+        };
+        if let Ok(resolved) =
+            resolve_sign_in_binary_with_options(HarnessKind::Grok, override_str, &disc_opts)
+        {
+            let cli_env = driver_settings.load_cli_env(HarnessKind::Grok);
+            let mut harness_env = std::collections::BTreeMap::new();
+            if let Some(dir) = &grok_config_dir {
+                harness_env.insert(
+                    "GROK_HOME".to_string(),
+                    acr_core::ids::RedactedSecret::new(dir.to_string_lossy().into_owned()),
+                );
+            }
+            if let Some(combined) = acr_drivers::health::read_probe_combined_output_with_env(
                 &resolved,
                 &["models"],
                 Duration::from_secs(6),
+                &cli_env,
+                &harness_env,
+                &snap.process,
             )
             .await
             {
@@ -311,9 +362,12 @@ async fn enrich_grok_health(health: &mut HarnessHealth, override_path: Option<&s
         }
     }
     if health.reason_code.is_none() {
-        let grok_home = std::env::var_os("GROK_HOME")
-            .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from)
+        let grok_home = grok_config_dir
+            .or_else(|| {
+                std::env::var_os("GROK_HOME")
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::PathBuf::from)
+            })
             .or_else(|| acr_drivers::home::os_home_dir().map(|home| home.join(".grok")));
         let permission_enabled = grok_home
             .map(|home| home.join("config.toml"))
@@ -387,12 +441,22 @@ impl DaemonHandle {
     }
 
     pub(crate) async fn read_harness_health(&self, refresh: bool) -> Vec<HarnessHealth> {
-        let mut cache = self.harness_health_cache.lock().await;
         let ttl = if refresh {
             REFRESH_INTERVAL
         } else {
-            CACHE_INTERVAL
+            let mins = self
+                .store()
+                .load_guild_settings()
+                .await
+                .ok()
+                .map(|s| {
+                    s.effective_f64("runtime.cliStatusCacheMinutes", None)
+                        .clamp(0.5, 30.0)
+                })
+                .unwrap_or(CACHE_INTERVAL.as_secs_f64() / 60.0);
+            Duration::from_secs_f64(mins * 60.0)
         };
+        let mut cache = self.harness_health_cache.lock().await;
         if let Some((checked, results)) = &cache.0 {
             if checked.elapsed() < ttl {
                 return results.clone();
@@ -514,12 +578,20 @@ impl DaemonHandle {
                 "this CLI does not support interactive sign-in",
             ));
         };
+        let setting_open_browser = self
+            .store()
+            .load_guild_settings()
+            .await
+            .ok()
+            .map(|s| s.effective_bool("cli.openBrowserOnSignIn", Some(harness)))
+            .unwrap_or(spec.auto_open_url);
         let auto_open_url = if principal.is_remote() {
             false
         } else {
-            spec.auto_open_url
+            setting_open_browser
         };
-        let suppress_host_browser = principal.is_remote();
+        let suppress_host_browser =
+            principal.is_remote() || (!setting_open_browser && spec.auto_open_url);
 
         // Register the sticky cancellation + stdin handle BEFORE executable discovery so an early
         // Cancel arriving while resolving the binary is never missed.
@@ -576,8 +648,14 @@ impl DaemonHandle {
                 return Err(err);
             }
         };
+        let driver_snap = self.runtime().driver_settings().snapshot();
+        let common_cfg = driver_snap.common_for(harness);
+        let disc_opts = acr_drivers::discovery::DiscoveryOptions {
+            order: common_cfg.discovery_order,
+            search_dirs: common_cfg.search_dirs.clone(),
+        };
         let binary = match tokio::task::spawn_blocking(move || {
-            resolve_sign_in_binary(harness, override_path.as_deref())
+            resolve_sign_in_binary_with_options(harness, override_path.as_deref(), &disc_opts)
         })
         .await
         {
@@ -657,6 +735,28 @@ impl DaemonHandle {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(config_dir) = &common_cfg.config_dir {
+            let dir_str = config_dir.to_string_lossy().into_owned();
+            match harness {
+                HarnessKind::ClaudeCode => {
+                    command.env("CLAUDE_CONFIG_DIR", dir_str);
+                }
+                HarnessKind::Codex => {
+                    command.env("CODEX_HOME", dir_str);
+                }
+                HarnessKind::Acp => {
+                    command.env("ANTIGRAVITY_CLI_DATA_DIR", &dir_str);
+                    command.args(["--app-data-dir", &dir_str]);
+                }
+                HarnessKind::Grok => {
+                    command.env("GROK_HOME", dir_str);
+                }
+                HarnessKind::Byok => {}
+            }
+        }
+        for (name, secret) in self.runtime().driver_settings().load_cli_env(harness) {
+            command.env(name, secret.expose_secret());
+        }
         if suppress_host_browser {
             // Never launch a browser window on the host PC when sign-in was started remotely;
             // the remote user clicks "Open sign-in link" in their own browser.
@@ -978,21 +1078,22 @@ pub(crate) fn friendly_executable_error(
     }
 }
 
-fn resolve_sign_in_binary(
+fn resolve_sign_in_binary_with_options(
     harness: HarnessKind,
     override_path: Option<&str>,
+    options: &acr_drivers::discovery::DiscoveryOptions,
 ) -> acr_drivers::DriverResult<acr_drivers::discovery::ResolvedBinary> {
     use acr_drivers::discovery::{
-        discover_acp_vendor_binary, discover_binary, validate_executable,
+        discover_acp_vendor_binary_with_options, discover_binary_with_options, validate_executable,
         verify_vendor_artifact_identity,
     };
     let resolved = if let Some(path) = override_path {
         validate_executable(std::path::Path::new(path))?
     } else {
         match harness {
-            HarnessKind::Acp => discover_acp_vendor_binary("agy")?,
-            HarnessKind::Grok => discover_acp_vendor_binary("grok")?,
-            other => discover_binary(other, &[])?,
+            HarnessKind::Acp => discover_acp_vendor_binary_with_options("agy", options)?,
+            HarnessKind::Grok => discover_acp_vendor_binary_with_options("grok", options)?,
+            other => discover_binary_with_options(other, &[], options)?,
         }
     };
     verify_vendor_artifact_identity(harness, None, &resolved)?;

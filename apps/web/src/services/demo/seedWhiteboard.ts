@@ -153,6 +153,7 @@ export const DEMO_ARTIFACTS = {
   companion: artifactIdentity(POD_CORE, "crates/acr-daemon/src/companion.rs", "text/x-rust", 41_870),
   crest: artifactIdentity(POD_CORE, "assets/mocks/crest.webp", "image/webp", 182_331),
   lightingMoods: artifactIdentity(POD_ART, "research/lighting-moods.md", "text/markdown", 5_120),
+  paletteNotes: artifactIdentity(POD_ART, "notes/palette-scratch.md", "text/markdown", 640),
 };
 
 function artifact(
@@ -160,6 +161,7 @@ function artifact(
   title: string,
   pinnedBy: SeatId,
   agoMs: number,
+  extra: Partial<Pick<WhiteboardArtifact, "pinned" | "version" | "updatedAt">> = {},
 ): WhiteboardArtifact {
   const { artifactId, projectId, sha256, byteSize, mimeType, branch, commitSha, relPath } = identity;
   return {
@@ -175,6 +177,7 @@ function artifact(
     sourceRelPath: relPath,
     pinnedBySeatId: pinnedBy,
     createdAt: isoAgo(agoMs),
+    ...extra,
   };
 }
 
@@ -210,7 +213,7 @@ function coreWhiteboard(locale: Locale): WhiteboardSnapshot {
     ],
     artifacts: [
       artifact(DEMO_ARTIFACTS.telemetryReport, t("demo.wb.core.art4"), SEAT_GEMINI, 2 * MINUTE_MS),
-      artifact(DEMO_ARTIFACTS.hudLayout, t("demo.wb.core.art1"), SEAT_GEMINI, 50 * MINUTE_MS),
+      artifact(DEMO_ARTIFACTS.hudLayout, t("demo.wb.core.art1"), SEAT_GEMINI, 50 * MINUTE_MS, { version: 3, updatedAt: isoAgo(9 * MINUTE_MS) }),
       artifact(DEMO_ARTIFACTS.companion, t("demo.wb.core.art2"), SEAT_CLAUDE, 6 * MINUTE_MS),
       artifact(DEMO_ARTIFACTS.crest, t("demo.wb.core.art3"), SEAT_GEMINI, 2 * DAY_MS),
     ],
@@ -232,6 +235,7 @@ function artWhiteboard(locale: Locale): WhiteboardSnapshot {
     ],
     artifacts: [
       artifact(DEMO_ARTIFACTS.lightingMoods, t("demo.wb.art.art1"), SEAT_ARCHIVIST, 2 * HOUR_MS),
+      artifact(DEMO_ARTIFACTS.paletteNotes, "Palette scratch notes", SEAT_ARCHIVIST, 25 * MINUTE_MS, { pinned: false }),
     ],
   };
 }

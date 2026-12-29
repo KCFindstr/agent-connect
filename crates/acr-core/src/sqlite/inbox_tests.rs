@@ -2657,3 +2657,29 @@ async fn origin_chain_matches_list_live_and_stop_all_for_steered_in_next_turn_an
         "stop_all must agree with active_only list and return 0 when bridge only has next_turn pending"
     );
 }
+
+#[tokio::test]
+async fn wake_debounce_honors_project_ceiling_up_to_300_seconds() {
+    let store = store().await;
+    // Project allows up to 300s; DeliveryWindow and wake enqueue must honor 180s and 300s
+    // instead of silently clamping to 120s.
+    let w180 = clock(0, 180);
+    assert_eq!(w180.ready_at(10_000, None), 10_000 + 180_000);
+    let w300 = clock(0, 300);
+    assert_eq!(w300.ready_at(10_000, None), 10_000 + 300_000);
+    let w999 = clock(0, 999);
+    assert_eq!(w999.ready_at(10_000, None), 10_000 + 300_000);
+
+    message(&store, Some(A), &[B], "post-debounce", InboxKind::Ask, "ping", 0).await;
+
+    // At 150s (past old 120s clamp, before 180s): must NOT wake yet.
+    assert!(matches!(
+        store.enqueue_inbox_wake(B, clock(150_000, 180)).await.unwrap(),
+        WakeAdmission::Unavailable
+    ));
+    // At 180s: must wake now.
+    assert!(matches!(
+        store.enqueue_inbox_wake(B, clock(180_000, 180)).await.unwrap(),
+        WakeAdmission::Queued
+    ));
+}

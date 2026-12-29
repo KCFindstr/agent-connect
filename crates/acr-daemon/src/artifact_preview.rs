@@ -7,6 +7,7 @@
 //!   confined to the project/seat workspace root (no `..`, no symlinks/junctions, no arbitrary host files).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,12 +90,28 @@ struct StoreInner {
     scope_entries: HashMap<String, WorkspaceScopeBinding>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InlineHtmlPreviewStore {
     inner: Arc<Mutex<StoreInner>>,
+    scope_token_ttl_secs: Arc<AtomicU64>,
+}
+
+impl Default for InlineHtmlPreviewStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(StoreInner::default())),
+            scope_token_ttl_secs: Arc::new(AtomicU64::new(WORKSPACE_SCOPE_TOKEN_TTL.as_secs())),
+        }
+    }
 }
 
 impl InlineHtmlPreviewStore {
+    /// Updates the lifetime for newly minted `_ws/<scopeToken>` preview subresource tokens
+    /// (`remote.previewMinutes`, 5..=240 minutes).
+    pub fn set_scope_token_ttl_secs(&self, secs: u64) {
+        self.scope_token_ttl_secs
+            .store(secs.clamp(5 * 60, 240 * 60), Ordering::Relaxed);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
@@ -244,7 +261,8 @@ impl InlineHtmlPreviewStore {
             validate_single_component_id("seat_id", sid)?;
         }
         let token = format!("ws_{}", Uuid::new_v4().simple());
-        let expires_at = Instant::now() + WORKSPACE_SCOPE_TOKEN_TTL;
+        let ttl = Duration::from_secs(self.scope_token_ttl_secs.load(Ordering::Relaxed));
+        let expires_at = Instant::now() + ttl;
         let mut guard = self
             .inner
             .lock()

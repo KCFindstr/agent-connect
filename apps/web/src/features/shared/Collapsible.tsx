@@ -18,7 +18,9 @@ export function Collapsible({
   fullWidthWhenClosed?: boolean;
   compact?: boolean;
 }): ReactElement {
-  const [open, setOpen] = useState(defaultOpen);
+  // Until the user opens or closes it, the card follows `defaultOpen`, even when that changes.
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const open = chosen ?? defaultOpen;
   const bodyId = useId();
   return (
     <div
@@ -32,7 +34,7 @@ export function Collapsible({
         type="button"
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => setChosen(!open)}
         className={cx(
           "flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left leading-tight",
           compact ? "px-2 py-0.5" : "px-2.5 py-1.5",

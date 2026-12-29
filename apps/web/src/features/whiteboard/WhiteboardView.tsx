@@ -14,6 +14,7 @@ import { seatsInPod, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
 import { CollaborationModeChip, GuildBadge, GuildButton, GuildPanel, GuildTabs, PodShapeGlyph, cx, tabDomId, tabPanelDomId } from "../../ui";
 import { CommsFeedPane } from "./CommsFeedPane";
+import { isArtifactPinned } from "../shared/artifactPin";
 import { PinnedArtifactsPane } from "./PinnedArtifactsPane";
 import { QuestChecklistPane } from "./QuestChecklistPane";
 import type { WhiteboardPaneTab } from "./whiteboardDrafts";
@@ -95,7 +96,7 @@ export function WhiteboardView({ podId, layout, onSelectPod, onPlaceBoard }: Whi
   const paneItems: GuildTabItem<Pane>[] = [
     { id: "comms", label: t("whiteboard.pane.comms"), icon: PANE_ICON.comms, badge: (board?.guildPosts.length ?? 0) + (board?.nativeProjectionPosts.length ?? 0) },
     { id: "quests", label: t("whiteboard.pane.quests"), icon: PANE_ICON.quests, badge: board?.tasks.filter((task) => task.status !== "done" && task.status !== "archived").length ?? 0 },
-    { id: "artifacts", label: t("whiteboard.pane.artifacts"), icon: PANE_ICON.artifacts, badge: board?.artifacts.length ?? 0 },
+    { id: "artifacts", label: t("whiteboard.pane.artifacts"), icon: PANE_ICON.artifacts, badge: board?.artifacts.filter(isArtifactPinned).length ?? 0 },
   ];
   const podItems: GuildTabItem<string>[] = pods.map((candidate) => ({ id: candidate.id, label: <PodShapeGlyph pod={candidate} size={16} showName /> }));
 

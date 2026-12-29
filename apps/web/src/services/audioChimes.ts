@@ -6,6 +6,8 @@
  * oscillator + envelope disconnect themselves in `onended`; and the user-gesture resume listeners stay
  * armed until the context actually reports `running` (a failed resume no longer disarms them).
  */
+import { getDevicePref } from "../stores/devicePrefs";
+
 export type ChimeKind =
   | "send"
   | "approval"
@@ -34,7 +36,7 @@ interface Note {
 }
 
 const STORAGE_KEY = "acr.chimes";
-const THROTTLE_MS = 110;
+
 /** Opt-in by default: fresh or invalid storage stays muted until enabled in Settings. */
 const DEFAULT_CONFIG: ChimeConfig = { muted: true, volume: 0.45 };
 
@@ -332,7 +334,7 @@ export function disposeChimes(): void {
 export function playChime(kind: ChimeKind): void {
   if (config.muted || config.volume <= 0) return;
   const now = Date.now();
-  if (now - (lastPlayed.get(kind) ?? 0) < THROTTLE_MS) return;
+  if (now - (lastPlayed.get(kind) ?? 0) < getDevicePref("sound.minGapSeconds") * 1000) return;
   lastPlayed.set(kind, now);
   const ctx = ensureContext();
   if (!ctx) return;

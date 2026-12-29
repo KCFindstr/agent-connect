@@ -1,9 +1,9 @@
 /** Pure wording rules for CLI health: what is wrong, and what the person can do about it. */
-import type { HarnessHealth, HarnessInstallState, HarnessKind, HarnessModelOption, HarnessQuotaWindow, HarnessSignInCommand } from "@acr/shared-types";
+import type { AccountQuotaRecord, HarnessHealth, HarnessInstallState, HarnessKind, HarnessModelOption, HarnessQuotaWindow, HarnessSignInCommand } from "@acr/shared-types";
 
 import type { TranslateFn, TranslationKey, TranslationParams } from "../../i18n";
 import type { PortraitFamily, ToneName } from "../../ui";
-import { quotaScopeLabel, windowName } from "../stats/quotaMath";
+import { harnessOfProvider, mergeQuotaWindows, quotaScopeLabel, windowLength, windowName } from "../stats/quotaMath";
 
 export const HARNESS_FAMILY: Readonly<Record<HarnessKind, PortraitFamily | null>> = { codex: "gpt", claude_code: "claude", acp: "gemini", grok: "grok", byok: null };
 /** Order shown everywhere, matching the characters' order on the welcome screen. */
@@ -93,6 +93,17 @@ export function formatQuotaWindowLabel(t: TranslateFn, quota: HarnessQuotaWindow
   return parsed.scope === null
     ? base
     : t("harness.quota.scoped", { scope: quotaScopeLabel(t, parsed.scope), window: base });
+}
+
+/** The limits a CLI's check found, with the newer readings that turns and quota reads brought since. */
+export function currentQuotaWindows(health: HarnessHealth, records: readonly AccountQuotaRecord[]): HarnessQuotaWindow[] {
+  const newer = mergeQuotaWindows(records.filter(({ provider, observedAt }) => harnessOfProvider(provider) === health.harness && Date.parse(observedAt) > Date.parse(health.checkedAt)));
+  return health.quota.map((quota) => {
+    const length = quota.windowMinutes === null ? windowLength(quota.label) : quota.windowMinutes * 60_000;
+    const { limit } = windowName(quota.label);
+    const record = newer.find(({ limitBucket }) => windowName(limitBucket).limit === limit && windowLength(limitBucket) === length);
+    return record && record.utilization !== null ? { ...quota, usedPercent: record.utilization * 100, resetsAt: record.resetsAt ?? quota.resetsAt } : quota;
+  });
 }
 
 export interface ModelHint {

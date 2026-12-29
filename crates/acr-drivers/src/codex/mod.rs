@@ -38,13 +38,13 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::discovery::{
-    discover_binary, validate_executable, verify_vendor_artifact_identity, ResolvedBinary, SemVer,
-    VersionPolicy,
+    discover_binary_with_options, validate_executable, verify_vendor_artifact_identity,
+    DiscoveryOptions, ResolvedBinary, SemVer, VersionPolicy,
 };
 use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::{compose_literal_prompt, sanitize_outbound_text};
 use crate::process::{
-    spawn_supervised_stdio_with_harness_env, ProcessTreeGuard, StderrRing, SupervisedChild,
+    spawn_supervised_stdio_with_policy, ProcessTreeGuard, StderrRing, SupervisedChild,
 };
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
@@ -58,8 +58,10 @@ use crate::transport::{
     NdjsonWriterHandle, PendingRpcTable, ProvisionalAckBuffer, FRAME_QUEUED, FRAME_WRITING,
 };
 
+#[cfg(test)]
+use self::wire::build_turn_sandbox_policy;
 use self::wire::{
-    build_turn_sandbox_policy, build_validated_codex_approval_response,
+    build_turn_sandbox_policy_with_options, build_validated_codex_approval_response,
     build_validated_codex_user_input_response, configured_network_access, map_approval_mode,
     normalize_codex_frame, ClientInfo, CodexInboundFrame, CodexNormalizerState,
     CodexOutboundNotification, CodexOutboundRequest, CodexOutboundResponse,
@@ -70,10 +72,9 @@ use self::wire::{
 };
 
 pub const CODEX_PINNED_VERSION: &str = "0.177.1";
+const CODEX_PLAN_TOOL_CONFIG: &str = "tools.update_plan.enabled=true";
 pub const CODEX_SCHEMA_HASH: &str = "codex-app-server-v2-0.177";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
-/// Asked on every turn so reasoning streams readable summaries ("**Planning the fix**").
-const CODEX_REASONING_SUMMARY: &str = "auto";
 
 /// Native `codex app-server` driver implementing `AgentDriver`.
 pub struct CodexDriver {
@@ -81,6 +82,11 @@ pub struct CodexDriver {
     version_policy: VersionPolicy,
     live_probe: crate::health::LiveProbeCache,
     executable_override: Option<PathBuf>,
+    /// Most recently observed banked resets, tagged with `account_generation(HarnessKind::Codex)`
+    /// so settings/env/account changes immediately invalidate stale entries.
+    last_quota_resets:
+        Arc<std::sync::RwLock<Option<(u64, acr_core::quota_resets::QuotaResets)>>>,
+    runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
 }
 
 impl Default for CodexDriver {
@@ -128,6 +134,8 @@ impl CodexDriver {
             },
             executable_override: None,
             live_probe: Default::default(),
+            last_quota_resets: Arc::new(std::sync::RwLock::new(None)),
+            runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle::default(),
         }
     }
 
@@ -136,11 +144,28 @@ impl CodexDriver {
         self
     }
 
+    pub fn with_runtime_settings(
+        mut self,
+        settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
+    ) -> Self {
+        self.runtime_settings = settings;
+        self
+    }
+
     fn resolve_executable(&self) -> DriverResult<ResolvedBinary> {
+        let snap = self.runtime_settings.snapshot();
+        let common = snap.common_for(HarnessKind::Codex);
         let resolved = if let Some(overridden) = &self.executable_override {
             validate_executable(overridden)?
         } else {
-            discover_binary(HarnessKind::Codex, &[])?
+            discover_binary_with_options(
+                HarnessKind::Codex,
+                &[],
+                &DiscoveryOptions {
+                    order: common.discovery_order,
+                    search_dirs: common.search_dirs,
+                },
+            )?
         };
         verify_vendor_artifact_identity(HarnessKind::Codex, None, &resolved)?;
         Ok(resolved)
@@ -156,10 +181,16 @@ impl CodexDriver {
     }
 
     fn probe(&self) -> crate::health::HarnessProbe<'_> {
+        let probe_timeout = self
+            .runtime_settings
+            .snapshot()
+            .common_for(HarnessKind::Codex)
+            .probe_timeout;
         crate::health::HarnessProbe {
             manifest: &self.manifest,
             policy: &self.version_policy,
             cache: &self.live_probe,
+            probe_timeout,
         }
     }
 
@@ -177,12 +208,24 @@ impl CodexDriver {
     )> {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
-        let (codex_env, excluded_env) = if isolated {
-            (BTreeMap::new(), CodexShellExclusions::default())
+        let snap = self.runtime_settings.snapshot();
+        let request_timeout = snap.common_for(HarnessKind::Codex).request_timeout;
+        let cli_env = if isolated {
+            BTreeMap::new()
         } else {
-            collect_codex_provider_env(&BTreeMap::new())
+            self.runtime_settings.load_cli_env(HarnessKind::Codex)
         };
-        let args = codex_runtime_args_with_excluded_env(cwd, false, &excluded_env);
+        let (codex_env, excluded_env, _) = if isolated {
+            (BTreeMap::new(), CodexShellExclusions::default(), false)
+        } else {
+            collect_codex_provider_env_with_settings(&cli_env, &snap)
+        };
+        let args = codex_runtime_args_with_options(
+            cwd,
+            false,
+            &excluded_env,
+            snap.codex.unload_wait_secs,
+        );
         let mut proc = if isolated {
             crate::process::spawn_isolated_handshake(
                 "codex-probe".into(),
@@ -192,14 +235,15 @@ impl CodexDriver {
                 4990,
             )?
         } else {
-            spawn_supervised_stdio_with_harness_env(
+            spawn_supervised_stdio_with_policy(
                 "codex-probe".into(),
                 &resolved.canonical_path,
                 &args,
                 cwd,
                 4990,
-                &BTreeMap::new(),
+                &cli_env,
                 &codex_env,
+                &snap.process,
             )?
         };
 
@@ -262,7 +306,7 @@ impl CodexDriver {
                         }),
                     }),
                 },
-                RPC_TIMEOUT,
+                request_timeout,
                 false,
                 "initialize",
             )
@@ -301,11 +345,7 @@ impl CodexDriver {
                     .and_then(|data| transcript::parse(data, thread_id, turn_id));
                 return Ok((
                     init,
-                    CodexRateLimitsEnvelope {
-                        ordinary_usage_allowed: None,
-                        rate_limits: None,
-                        rate_limits_by_limit_id: HashMap::new(),
-                    },
+                    CodexRateLimitsEnvelope::default(),
                     Default::default(),
                     transcript,
                 ));
@@ -343,18 +383,31 @@ impl CodexDriver {
                         };
                         (account, quota)
                     },
-                    read_codex_models(&writer, &pending),
+                    read_codex_models(&writer, &pending, snap.codex.show_hidden_models),
                     read(6, "config/read", json!({ "includeLayers": false })),
                 );
                 (account, quota, models, config, None)
             };
-            let quota: CodexRateLimitsEnvelope = quota
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or(CodexRateLimitsEnvelope {
-                    ordinary_usage_allowed: None,
-                    rate_limits: None,
-                    rate_limits_by_limit_id: HashMap::new(),
-                });
+            let quota_raw = quota;
+            let quota_parsed: Option<CodexRateLimitsEnvelope> = quota_raw
+                .and_then(|value| serde_json::from_value(value).ok());
+            let account_signed_out = account
+                .as_ref()
+                .is_some_and(|data| !data.get("account").is_some_and(Value::is_object));
+            if account_signed_out {
+                *self
+                    .last_quota_resets
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            } else if let Some(ref parsed_quota) = quota_parsed {
+                let gen = self.runtime_settings.account_generation(HarnessKind::Codex);
+                let parsed = wire::quota::parse_codex_quota_resets(parsed_quota, Utc::now());
+                *self
+                    .last_quota_resets
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = parsed.map(|r| (gen, r));
+            }
+            let quota = quota_parsed.unwrap_or_default();
             let mut details = codex_probe_details_with_env(
                 account.as_ref(),
                 &quota,
@@ -486,10 +539,14 @@ impl CodexDriver {
             });
         let mut writer_task = AbortOnDrop::new(writer_task);
 
+        let snap = self.runtime_settings.snapshot();
+        let codex_common = snap.common_for(HarnessKind::Codex);
+        let request_timeout = codex_common.request_timeout;
         let normalizer = Arc::new(Mutex::new(CodexNormalizerState {
             root_thread_id: None,
             account_id: None,
             model_slug: request.model_slug.clone(),
+            max_idle_collab_children: Some(codex_common.max_idle_subagents),
             ..Default::default()
         }));
         let closed_threads = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
@@ -774,7 +831,7 @@ impl CodexDriver {
                         }),
                     }),
                 },
-                RPC_TIMEOUT,
+                request_timeout,
                 false,
                 "initialize",
             )
@@ -1200,6 +1257,8 @@ impl CodexDriver {
             effort: request.effort,
             approval_mode: Arc::new(Mutex::new(effective_mode)),
             network_access,
+            request_timeout,
+            runtime_settings: self.runtime_settings.clone(),
             downgraded_from_full_control: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             policy_dispatch_lock: Arc::new(Mutex::new(())),
             pending_ack_gate,
@@ -1271,30 +1330,98 @@ impl AgentDriver for CodexDriver {
     }
 
     async fn read_provider_usage(&self) -> acr_core::history::ProviderUsage {
+        self.read_provider_usage_with_quota().await.0
+    }
+
+    async fn read_provider_usage_with_quota(
+        &self,
+    ) -> (
+        acr_core::history::ProviderUsage,
+        Vec<acr_core::harness_health::HarnessQuotaWindow>,
+    ) {
         use acr_core::harness_health::HarnessAuth;
         use acr_core::history::ProviderUsage;
         let Ok(binary) = self.resolve_executable() else {
-            return ProviderUsage::empty(HarnessKind::Codex, Some("DRIVER_UNAVAILABLE".into()));
+            return (
+                ProviderUsage::empty(HarnessKind::Codex, Some("DRIVER_UNAVAILABLE".into())),
+                Vec::new(),
+            );
         };
         match self.probe_at(&binary, false, true, None).await {
-            Ok((_, _, details, _)) => details.provider_usage.unwrap_or_else(|| {
+            Ok((_, _, details, _)) => {
+                let usage = details.provider_usage.unwrap_or_else(|| {
+                    ProviderUsage::empty(
+                        HarnessKind::Codex,
+                        Some(
+                            if details.auth == HarnessAuth::SignedOut {
+                                "HARNESS_SIGNED_OUT"
+                            } else {
+                                "PROVIDER_USAGE_UNAVAILABLE"
+                            }
+                            .into(),
+                        ),
+                    )
+                });
+                (usage, details.quota)
+            }
+            Err(_) => (
                 ProviderUsage::empty(
                     HarnessKind::Codex,
-                    Some(
-                        if details.auth == HarnessAuth::SignedOut {
-                            "HARNESS_SIGNED_OUT"
-                        } else {
-                            "PROVIDER_USAGE_UNAVAILABLE"
-                        }
-                        .into(),
-                    ),
-                )
-            }),
-            Err(_) => ProviderUsage::empty(
-                HarnessKind::Codex,
-                Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                    Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                ),
+                Vec::new(),
             ),
         }
+    }
+
+    async fn cached_quota_resets(&self) -> Option<acr_core::quota_resets::QuotaResets> {
+        let current_gen = self.runtime_settings.account_generation(HarnessKind::Codex);
+        let guard = self
+            .last_quota_resets
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|(gen, _)| *gen == current_gen)
+            .map(|(_, resets)| resets.clone())
+    }
+
+    fn clear_cached_quota_resets(&self) {
+        *self
+            .last_quota_resets
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn read_quota_resets(&self) -> Option<acr_core::quota_resets::QuotaResets> {
+        let binary = self.resolve_executable().ok()?;
+        let (_, quota, details, _) = self.probe_at(&binary, false, true, None).await.ok()?;
+        if details.auth == acr_core::harness_health::HarnessAuth::SignedOut {
+            self.clear_cached_quota_resets();
+            return None;
+        }
+        let gen = self.runtime_settings.account_generation(HarnessKind::Codex);
+        let parsed = wire::quota::parse_codex_quota_resets(&quota, Utc::now());
+        *self
+            .last_quota_resets
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = parsed.clone().map(|r| (gen, r));
+        parsed
+    }
+
+    async fn use_quota_reset(
+        &self,
+        credit_id: Option<&str>,
+        idempotency_key: &str,
+    ) -> DriverResult<acr_core::quota_resets::UseQuotaResetResult> {
+        self.clear_cached_quota_resets();
+        let res = self
+            .consume_quota_reset_credit(credit_id, idempotency_key)
+            .await;
+        // Always leave driver passive cache cleared after any consume attempt (success,
+        // `Unknown`, or error) so the next `list_quota_resets` genuinely queries Codex.
+        self.clear_cached_quota_resets();
+        res
     }
 
     async fn read_native_transcript(
@@ -1320,11 +1447,16 @@ impl AgentDriver for CodexDriver {
             .resolve_executable()
             .ok()
             .map(|path| path.path.to_string_lossy().into_owned());
-        let (args, codex_env) = codex_session_launch(request);
-        let environment = crate::process::sanitized_env_names_with_harness_extras(
+        let snap = self.runtime_settings.snapshot();
+        let merged_env = self
+            .runtime_settings
+            .merged_env_overrides(HarnessKind::Codex, &request.env_allowlist);
+        let (args, codex_env) = codex_session_launch_with_settings(request, &merged_env, &snap);
+        let environment = crate::process::sanitized_env_names_with_harness_extras_and_policy(
             request.port_base,
-            &request.env_allowlist,
+            &merged_env,
             &codex_env,
+            &snap.process,
         );
         codex_launch_details(request, executable.as_deref(), &args, Some(environment))
     }
@@ -1372,16 +1504,22 @@ impl AgentDriver for CodexDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let (args, codex_env) = codex_session_launch(&plan.request);
+        let snap = self.runtime_settings.snapshot();
+        let merged_env = self
+            .runtime_settings
+            .merged_env_overrides(HarnessKind::Codex, &plan.request.env_allowlist);
+        let (args, codex_env) =
+            codex_session_launch_with_settings(&plan.request, &merged_env, &snap);
 
-        let proc = spawn_supervised_stdio_with_harness_env(
+        let proc = spawn_supervised_stdio_with_policy(
             plan.request.connection_id.clone(),
             &PathBuf::from(&plan.executable_path),
             &args,
             &cwd,
             plan.request.port_base,
-            &plan.request.env_allowlist,
+            &merged_env,
             &codex_env,
+            &snap.process,
         )?;
 
         let mut launch_details = codex_launch_details(
@@ -1417,13 +1555,11 @@ impl AgentDriver for CodexDriver {
         })
     }
 
-    async fn run_btw(
+    async fn open_btw_session(
         &self,
-        req: crate::btw::BtwDriverRequest,
-        events: mpsc::Sender<crate::btw::BtwDriverEvent>,
-        cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> DriverResult<()> {
-        self.run_side_question(req, events, cancel).await
+        req: crate::btw::BtwSessionOpenRequest,
+    ) -> DriverResult<Arc<dyn crate::btw::BtwSession>> {
+        self.open_side_question_session(req).await
     }
 
     async fn predict_next_prompt(
@@ -1494,16 +1630,30 @@ pub(crate) fn build_codex_btw_thread_start_params(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_codex_btw_turn_start_params(
     req: &crate::btw::BtwDriverRequest,
     thread_id: &str,
 ) -> TurnStartParams {
+    build_codex_btw_turn_start_params_for_turn(
+        req,
+        thread_id,
+        crate::btw::format_btw_prompt(&req.prompt),
+        &[],
+        &[],
+    )
+}
+
+pub(crate) fn build_codex_btw_turn_start_params_for_turn(
+    req: &crate::btw::BtwDriverRequest,
+    thread_id: &str,
+    prompt_text: String,
+    mentions: &[acr_core::policy::FileMention],
+    files: &[crate::PromptFile],
+) -> TurnStartParams {
     TurnStartParams {
         thread_id: thread_id.to_string(),
-        input: vec![CodexUserInput::Text {
-            text: crate::btw::format_btw_prompt(&req.prompt),
-            text_elements: Vec::new(),
-        }],
+        input: codex_prompt_input(prompt_text, mentions, files),
         client_user_message_id: None,
         cwd: Some(req.canonical_cwd.clone()),
         model: (!req.model_slug.is_empty()).then(|| req.model_slug.clone()),
@@ -1625,6 +1775,8 @@ struct CodexSession {
     /// The user's own Codex `[sandbox_workspace_write] network_access`, as resolved at launch;
     /// Auto and Smart turns keep it (see `build_turn_sandbox_policy`).
     network_access: bool,
+    request_timeout: Duration,
+    runtime_settings: crate::runtime_settings::DriverRuntimeSettingsHandle,
     /// Set when the thread was downgraded from `FullControl`; refuses `review/start` (which cannot
     /// carry a replacement policy) until a thread rebind occurs (`P0.6`).
     downgraded_from_full_control: Arc<std::sync::atomic::AtomicBool>,
@@ -1915,9 +2067,15 @@ impl DriverSession for CodexSession {
                 let _policy_guard = self.policy_dispatch_lock.lock().await;
                 let mode = *self.approval_mode.lock().await;
                 let (approval_policy, _sandbox, reviewer) = map_approval_mode(mode);
+                let live_codex = self.runtime_settings.snapshot().codex;
                 // Always send explicit worktree-bounded `sandboxPolicy` on every turn (`P0.6`)!
-                let sandbox_policy =
-                    build_turn_sandbox_policy(mode, &self.canonical_cwd, self.network_access);
+                let sandbox_policy = build_turn_sandbox_policy_with_options(
+                    mode,
+                    &self.canonical_cwd,
+                    self.network_access,
+                    live_codex.sandbox_network,
+                    &live_codex.writable_roots,
+                );
                 let model = self.model_slug.lock().await.clone();
                 let collaboration_mode = if plan {
                     let native_model = if model.is_empty() {
@@ -1964,14 +2122,14 @@ impl DriverSession for CodexSession {
                             cwd: Some(self.canonical_cwd.clone()),
                             model: (!model.is_empty()).then_some(model),
                             effort: self.effort.clone(),
-                            summary: Some(CODEX_REASONING_SUMMARY),
+                            summary: Some(live_codex.reasoning_summary.as_wire_str()),
                             approval_policy: Some(approval_policy),
                             approvals_reviewer: reviewer.map(String::from),
                             sandbox_policy: Some(sandbox_policy),
                             collaboration_mode,
                         }),
                     },
-                    RPC_TIMEOUT,
+                    self.request_timeout,
                     false,
                     "turn/start",
                 )
@@ -2126,7 +2284,7 @@ impl DriverSession for CodexSession {
                             client_user_message_id: Some(client_request_id),
                         }),
                     },
-                    RPC_TIMEOUT,
+                    self.request_timeout,
                     false,
                     "turn/steer",
                 )
@@ -2313,6 +2471,13 @@ impl DriverSession for CodexSession {
                         .entry(self.root_thread_id.clone())
                         .or_default();
                     let id = self.next_rpc_id();
+                    let review_delivery = self
+                        .runtime_settings
+                        .snapshot()
+                        .codex
+                        .review_target
+                        .wire_delivery()
+                        .to_string();
                     let resp = match call_rpc_with_timeout(
                         &self.writer,
                         &self.pending_rpcs,
@@ -2323,10 +2488,10 @@ impl DriverSession for CodexSession {
                             params: Some(ReviewStartParams {
                                 thread_id: self.root_thread_id.clone(),
                                 target,
-                                delivery: Some("inline".to_string()),
+                                delivery: Some(review_delivery),
                             }),
                         },
-                        RPC_TIMEOUT,
+                        self.request_timeout,
                         false,
                         "review/start",
                     )
@@ -2951,7 +3116,7 @@ impl DriverSession for CodexSession {
                                 include_turns: Some(true),
                             }),
                         },
-                        RPC_TIMEOUT,
+                        self.request_timeout,
                         false,
                         "thread/read",
                     )
@@ -3084,7 +3249,7 @@ impl CodexSession {
                     turn_id: turn_id.to_string(),
                 }),
             },
-            RPC_TIMEOUT,
+            self.request_timeout,
             false,
             "turn/interrupt",
         )
@@ -3512,6 +3677,7 @@ async fn read_probe_rpc(
 async fn read_codex_models(
     writer: &NdjsonWriterHandle,
     pending: &PendingRpcTable<CodexRequestId>,
+    include_hidden: bool,
 ) -> Option<Value> {
     let mut cursor = None;
     let mut seen = std::collections::HashSet::new();
@@ -3524,7 +3690,7 @@ async fn read_codex_models(
             "model/list",
             json!({
                 "limit": (200 - models.len()).min(64),
-                "includeHidden": false,
+                "includeHidden": include_hidden,
                 "cursor": cursor,
             }),
         )
@@ -4024,6 +4190,16 @@ pub(crate) fn parse_codex_shell_exclude_globs(config_toml: &str) -> Vec<String> 
     out
 }
 
+/// Whether the user's own Codex `config.toml` already turns the `update_plan` tool on or off.
+fn user_sets_plan_tool(config_toml: &str) -> bool {
+    toml::from_str::<toml::Value>(config_toml).is_ok_and(|config| {
+        config
+            .get("tools")
+            .and_then(|tools| tools.get("update_plan")?.get("enabled"))
+            .is_some()
+    })
+}
+
 /// Extracts validated `env_key` and `env_http_headers` environment variable names from the
 /// top-level `model_providers` table of a user's Codex `config.toml`.
 pub(crate) fn parse_codex_provider_env_keys(config_toml: &str) -> Vec<String> {
@@ -4081,29 +4257,55 @@ where
 }
 
 /// The Codex launch's harness extras and tool-shell exclusions. Provider variables are inherited,
-/// so the only extra is a forced, absolute `CODEX_HOME` when the seat's or host's value would not
-/// resolve to the home whose `config.toml` was read. `env_allowlist` is the seat's own overrides
-/// (empty for probes and `/btw`, which have none); which credentials are set is judged from the
-/// deduplicated environment the child really gets.
+/// so the only extra is a forced, absolute `CODEX_HOME` when configured via `cli.configDir` or
+/// when the seat's or host's value would not resolve to the home whose `config.toml` was read.
+#[cfg(test)]
 fn collect_codex_provider_env(
     env_allowlist: &BTreeMap<String, RedactedSecret>,
 ) -> (BTreeMap<String, RedactedSecret>, CodexShellExclusions) {
-    let (codex_home, forced_home) = resolve_launch_codex_home(
-        seat_codex_home(env_allowlist),
-        std::env::var_os("CODEX_HOME").as_deref(),
-        crate::home::os_home_dir,
+    let (env, exclusions, _) = collect_codex_provider_env_with_settings(
+        env_allowlist,
+        &crate::runtime_settings::DriverRuntimeSettings::default(),
     );
+    (env, exclusions)
+}
+
+/// Like `collect_codex_provider_env`, plus whether to leave the `update_plan` tool as it is: that
+/// home's `config.toml` sets it, or could not be read.
+fn collect_codex_provider_env_with_settings(
+    env_allowlist: &BTreeMap<String, RedactedSecret>,
+    settings: &crate::runtime_settings::DriverRuntimeSettings,
+) -> (BTreeMap<String, RedactedSecret>, CodexShellExclusions, bool) {
+    let configured_home = settings
+        .config_dir_for(HarnessKind::Codex)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.to_string_lossy().into_owned());
+    let (codex_home, forced_home) = if let Some(dir) = configured_home {
+        (Some(PathBuf::from(&dir)), Some(dir))
+    } else {
+        resolve_launch_codex_home(
+            seat_codex_home(env_allowlist),
+            std::env::var_os("CODEX_HOME").as_deref(),
+            crate::home::os_home_dir,
+        )
+    };
     let config_toml = codex_home
         .as_deref()
         .map_or(Ok(None), read_user_codex_config_toml);
-    let effective = crate::process::build_sanitized_env(0, env_allowlist);
+    let effective =
+        crate::process::build_sanitized_env_with_policy(0, env_allowlist, &settings.process);
     let user_toml = config_toml.as_ref().ok().and_then(Option::as_deref);
     let names = collect_codex_provider_secret_names_from(user_toml, |key| {
         crate::process::child_env_value(&effective, key).map(str::to_owned)
     });
-    let user_globs = user_toml
+    let mut user_globs = user_toml
         .map(parse_codex_shell_exclude_globs)
         .unwrap_or_default();
+    for pat in &settings.codex.hidden_env {
+        if !pat.is_empty() && !pat.contains('\0') && !user_globs.iter().any(|g| g == pat) {
+            user_globs.push(pat.clone());
+        }
+    }
     let mut env = BTreeMap::new();
     if let Some(home) = forced_home {
         env.insert("CODEX_HOME".to_string(), RedactedSecret::new(home));
@@ -4113,7 +4315,8 @@ fn collect_codex_provider_env(
         user_globs,
         force_default_excludes: config_toml.is_err(),
     };
-    (env, exclusions)
+    let keep_plan_tool = config_toml.is_err() || user_toml.is_some_and(user_sets_plan_tool);
+    (env, exclusions, keep_plan_tool)
 }
 
 /// Whether a probe's Codex child has `key` set: inherited from the daemon, non-empty, and not
@@ -4124,15 +4327,44 @@ fn codex_child_has_env(key: &str) -> bool {
 
 /// The session launch's app-server args plus the provider env it forwards, shared by
 /// `preview_launch` and `spawn_session` so the preview shows exactly what the session gets.
+#[cfg(test)]
 fn codex_session_launch(
     request: &DriverLaunchRequest,
 ) -> (Vec<String>, BTreeMap<String, RedactedSecret>) {
-    let (codex_env, excluded_env) = collect_codex_provider_env(&request.env_allowlist);
-    let args = codex_runtime_args_with_excluded_env(
+    codex_session_launch_with_settings(
+        request,
+        &request.env_allowlist,
+        &crate::runtime_settings::DriverRuntimeSettings::default(),
+    )
+}
+
+pub(crate) fn codex_session_launch_with_settings(
+    request: &DriverLaunchRequest,
+    merged_env: &BTreeMap<String, RedactedSecret>,
+    settings: &crate::runtime_settings::DriverRuntimeSettings,
+) -> (Vec<String>, BTreeMap<String, RedactedSecret>) {
+    let (codex_env, excluded_env, keep_plan_tool) =
+        collect_codex_provider_env_with_settings(merged_env, settings);
+    let mut args = codex_runtime_args_with_options(
         std::path::Path::new(&request.canonical_cwd),
         request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
         &excluded_env,
+        settings.codex.unload_wait_secs,
     );
+    if !keep_plan_tool {
+        // Off by default since Codex 0.152; the live task list is built from its plan updates.
+        args.extend(["-c".into(), CODEX_PLAN_TOOL_CONFIG.into()]);
+    }
+    let extra_args = &settings.common_for(HarnessKind::Codex).extra_args;
+    if !extra_args.is_empty()
+        && acr_core::setting_specs::validate_cli_extra_args_for(
+            Some(HarnessKind::Codex),
+            extra_args,
+        )
+        .is_ok()
+    {
+        args.extend(extra_args.iter().cloned());
+    }
     (args, codex_env)
 }
 
@@ -4169,6 +4401,15 @@ fn codex_runtime_args_with_excluded_env(
     trusted: bool,
     extra_excluded_env: &CodexShellExclusions,
 ) -> Vec<String> {
+    codex_runtime_args_with_options(cwd, trusted, extra_excluded_env, 0)
+}
+
+fn codex_runtime_args_with_options(
+    cwd: &std::path::Path,
+    trusted: bool,
+    extra_excluded_env: &CodexShellExclusions,
+    unload_wait_secs: u64,
+) -> Vec<String> {
     let mut exclude_entries = vec![toml_basic_string("ACR_*")];
     for key in &extra_excluded_env.names {
         if crate::process::is_valid_env_var_name(key) && !key.eq_ignore_ascii_case("ACR_*") {
@@ -4195,7 +4436,7 @@ fn codex_runtime_args_with_excluded_env(
         "app-server".into(),
         "--stdio".into(),
         "-c".into(),
-        "thread_unload_delay_secs=0".into(),
+        format!("thread_unload_delay_secs={}", unload_wait_secs.min(3600)),
         "-c".into(),
         exclude_arg,
     ];
@@ -4287,11 +4528,7 @@ mod probe_regressions {
 
     #[test]
     fn codex_probe_prefers_user_configured_default_model_and_effort() {
-        let empty_limits = CodexRateLimitsEnvelope {
-            ordinary_usage_allowed: None,
-            rate_limits: None,
-            rate_limits_by_limit_id: HashMap::new(),
-        };
+        let empty_limits = CodexRateLimitsEnvelope::default();
         let catalog = json!({
             "data": [
                 {
@@ -4498,6 +4735,35 @@ env_key = "NOT_A_PROVIDER_KEY"
     }
 
     #[test]
+    fn codex_plan_tool_is_left_alone_when_the_user_config_sets_it_or_is_unreadable() {
+        let temp =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let home = temp.join(format!("acr-codex-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&home).unwrap();
+        let mut settings = crate::runtime_settings::DriverRuntimeSettings::default();
+        settings
+            .common
+            .entry(HarnessKind::Codex)
+            .or_insert_with(|| {
+                crate::runtime_settings::CommonCliSettings::default_for(HarnessKind::Codex)
+            })
+            .config_dir = Some(home.clone());
+        let mut kept = Vec::new();
+        for config in [
+            "",
+            "[tools]\nweb_search = true",
+            "[tools.update_plan]\nenabled = false",
+            "tools.update_plan.enabled = true",
+            "[tools.update_plan\nenabled = false",
+        ] {
+            std::fs::write(home.join("config.toml"), config).unwrap();
+            kept.push(collect_codex_provider_env_with_settings(&BTreeMap::new(), &settings).2);
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(kept, [false, false, true, true, true]);
+    }
+
+    #[test]
     fn codex_inherited_openai_api_key_is_excluded_from_tool_shells() {
         let host = BTreeMap::from([
             ("OPENAI_API_KEY", "sk-openai-secret"),
@@ -4643,11 +4909,7 @@ X-Invalid = "123_BAD"
             a == r#"shell_environment_policy.exclude=["ACR_*","DEEPSEEK_API_KEY","OPENROUTER_REFERER"]"#
         }));
 
-        let empty_limits = CodexRateLimitsEnvelope {
-            ordinary_usage_allowed: None,
-            rate_limits: None,
-            rate_limits_by_limit_id: HashMap::new(),
-        };
+        let empty_limits = CodexRateLimitsEnvelope::default();
         let account = json!({ "account": null, "requiresOpenaiAuth": false });
         let config = json!({
             "config": {
@@ -5456,5 +5718,111 @@ mod fork_bootstrap_tests {
             "t1",
             Some("turn-1"),
         ));
+    }
+
+    #[test]
+    fn codex_runtime_settings_preserve_defaults_and_apply_overrides() {
+        use crate::runtime_settings::{
+            CodexSandboxNetwork, CommonCliSettings, DriverRuntimeSettings,
+        };
+
+        let extra_root = std::env::temp_dir().join("acr-codex-extra-root");
+        let default_policy = build_turn_sandbox_policy_with_options(
+            ApprovalMode::AutoWorkspace,
+            "/tmp/repo",
+            false,
+            CodexSandboxNetwork::ApprovalMode,
+            &[],
+        );
+        assert_eq!(
+            default_policy,
+            build_turn_sandbox_policy(ApprovalMode::AutoWorkspace, "/tmp/repo", false)
+        );
+        assert_eq!(default_policy["networkAccess"], false);
+
+        let override_policy = build_turn_sandbox_policy_with_options(
+            ApprovalMode::Manual,
+            "/tmp/repo",
+            false,
+            CodexSandboxNetwork::Allow,
+            &[extra_root.clone()],
+        );
+        assert_eq!(override_policy["networkAccess"], true);
+        let roots = override_policy["writableRoots"].as_array().unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[1], extra_root.to_string_lossy().as_ref());
+
+        let deny_policy = build_turn_sandbox_policy_with_options(
+            ApprovalMode::AutoWorkspace,
+            "/tmp/repo",
+            true,
+            CodexSandboxNetwork::Deny,
+            &[],
+        );
+        assert_eq!(deny_policy["networkAccess"], false);
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-codex-cfg".into(),
+            seat_id: "seat-codex-cfg".into(),
+            harness: HarnessKind::Codex,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/repo".into(),
+            model_slug: "gpt-5.4".into(),
+            effort: None,
+            approval_mode: ApprovalMode::AutoWorkspace,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 4320,
+            env_allowlist: BTreeMap::new(),
+        };
+
+        let (default_args, _) = codex_session_launch(&req);
+        let (settings_default_args, _) = codex_session_launch_with_settings(
+            &req,
+            &req.env_allowlist,
+            &DriverRuntimeSettings::default(),
+        );
+        assert_eq!(default_args, settings_default_args);
+        assert!(!codex_btw_runtime_args(Path::new("/tmp/repo"))
+            .iter()
+            .any(|arg| arg == CODEX_PLAN_TOOL_CONFIG));
+
+        let mut custom = DriverRuntimeSettings::default();
+        let custom_home = std::env::temp_dir().join("acr-codex-home-test");
+        custom.codex.unload_wait_secs = 45;
+        custom.codex.hidden_env = vec!["CORP_TOKEN_*".into()];
+        custom
+            .common
+            .entry(HarnessKind::Codex)
+            .or_insert_with(|| CommonCliSettings::default_for(HarnessKind::Codex))
+            .config_dir = Some(custom_home.clone());
+        custom
+            .common
+            .get_mut(&HarnessKind::Codex)
+            .unwrap()
+            .extra_args = vec!["--search".into()];
+
+        let (custom_args, codex_env) =
+            codex_session_launch_with_settings(&req, &req.env_allowlist, &custom);
+        // Before the user's own arguments, which can turn it off again.
+        assert!(custom_args.ends_with(&[
+            "-c".into(),
+            CODEX_PLAN_TOOL_CONFIG.into(),
+            "--search".into()
+        ]));
+        assert!(custom_args
+            .iter()
+            .any(|a| a.contains("shell_environment_policy.exclude=") && a.contains("CORP_TOKEN_*")));
+        assert!(custom_args.iter().any(|a| a == "thread_unload_delay_secs=45"));
+        assert!(custom_args.iter().any(|a| a == "--search"));
+        assert_eq!(
+            codex_env.get("CODEX_HOME").map(|s| s.expose_secret()),
+            Some(custom_home.to_string_lossy().as_ref())
+        );
     }
 }

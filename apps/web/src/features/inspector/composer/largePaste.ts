@@ -23,10 +23,10 @@ function lineCount(text: string): number {
   return lines;
 }
 
-/** Returns true when plain text meets the 16 KiB UTF-8 or 150-line threshold. */
-export function shouldConvertPasteToFile(text: string): boolean {
-  if (text.length === 0) return false;
-  if (lineCount(text) >= LARGE_PASTE_MIN_LINES) return true;
+/** Returns true when plain text meets the 16 KiB UTF-8 or line threshold (150 by default); `null` never converts. */
+export function shouldConvertPasteToFile(text: string, minLines: number | null = LARGE_PASTE_MIN_LINES): boolean {
+  if (text.length === 0 || minLines === null) return false;
+  if (lineCount(text) >= minLines) return true;
   return UTF8_ENCODER.encode(text).length >= LARGE_PASTE_MIN_BYTES;
 }
 

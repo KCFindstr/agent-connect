@@ -10,10 +10,9 @@
 //! 4. `session/load` replay frames carry `_meta.isReplay: true` -> suppressed cleanly without duplicating turns.
 //! 5. `session/prompt` result `_meta.usage` (`inputTokens`, `outputTokens`, `cachedReadTokens`, `costUsdTicks`, `modelId`, `_meta.totalTokens`) -> emits `UsageReported` & `ContextMetricsUpdated`.
 //! 6. `_x.ai/*` vendor notifications silently ignored.
-//! 7. `run_btw` fails closed with `DriverError::Unsupported`.
+//! 7. Grok `/btw` enforces read-only CLI flags and denies write/tool permission requests over duplex.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use acr_core::domain::{
@@ -22,9 +21,8 @@ use acr_core::domain::{
 use acr_core::ledgers::UsageCostSource;
 use acr_core::runtime::ThreadScope;
 use acr_core::tool_command::ParsedToolOutput;
-use acr_drivers::btw::BtwDriverRequest;
 use acr_drivers::{
-    AcpVendor, AgentDriver, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
+    AcpVendor, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     GenericAcpDriver, ResumeBinding, SubagentEvent, TurnOutcome,
 };
 use serde_json::Value;
@@ -537,32 +535,287 @@ async fn grok_1_0_116_live_capture_session_load_suppresses_is_replay_chunks() {
 }
 
 #[tokio::test]
-async fn grok_acp_run_btw_fails_closed_as_unsupported() {
+async fn grok_acp_btw_enforces_read_only_args_and_rejects_writes_and_tools_over_duplex() {
+    use acr_drivers::btw::{BtwDriverEvent, BtwSessionOpenRequest, BtwTurnRequest};
+    use serde_json::json;
+
+    // 1. Verify hard read-only CLI launch flags without touching any host binary.
+    let args = acr_drivers::acp::build_grok_btw_args();
+    assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+    assert!(args.windows(2).any(|w| w == ["--deny", "bash"]));
+    assert!(args.windows(2).any(|w| w == ["--deny", "mcp__*"]));
+    assert!(args.iter().any(|a| a == "--disable-web-search"));
+    assert!(args.iter().any(|a| a == "--no-subagents"));
+    assert!(args.iter().any(|a| a == "--no-memory"));
+    assert!(args.windows(3).any(|w| w == ["agent", "--no-leader", "stdio"]));
+
+    // 2. Drive the full Grok `/btw` fork, permission gate, multi-turn, and cleanup over duplex.
+    let temp_root =
+        std::env::temp_dir().join(format!("acr-grok-btw-e2e-{}", uuid::Uuid::new_v4()));
+    let worktree = temp_root.join("repo");
+    let inside_file = worktree.join("src").join("lib.rs");
+    let outside_file = temp_root.join("outside.txt");
+    std::fs::create_dir_all(inside_file.parent().unwrap()).unwrap();
+    std::fs::write(&inside_file, "pub fn ok() {}\n").unwrap();
+    std::fs::write(&outside_file, "secret\n").unwrap();
+
+    let (client_in, server_in) = tokio::io::duplex(256 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(256 * 1024);
+    let inside_str = inside_file.to_string_lossy().into_owned();
+    let outside_str = outside_file.to_string_lossy().into_owned();
+
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        let mut line = String::new();
+        let mut perm_outcomes = Vec::<(String, String, Option<String>)>::new();
+        let mut saw_session_close = false;
+        let mut saw_fork_delete = false;
+        let mut prompt_turns = 0u32;
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read req");
+            if n == 0 {
+                break;
+            }
+            let frame: Value = serde_json::from_str(line.trim()).expect("json");
+            let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = frame.get("id").cloned();
+
+            match method {
+                "initialize" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "loadSession": true, "promptCapabilities": {} },
+                            "_meta": { "agentVersion": "1.0.116" }
+                        }
+                    });
+                    writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                }
+                "_x.ai/session/fork" => {
+                    assert_eq!(
+                        frame["params"]["sourceSessionId"].as_str(),
+                        Some("01a28fa6-1460-7361-a05a-fb11032ca85f")
+                    );
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "newSessionId": "grok-fork-ro-1" }
+                    });
+                    writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                }
+                "session/resume" => {
+                    assert_eq!(frame["params"]["sessionId"].as_str(), Some("grok-fork-ro-1"));
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "grok-fork-ro-1",
+                            "modes": {
+                                "currentModeId": "plan",
+                                "availableModes": [{ "id": "plan", "name": "Plan" }]
+                            }
+                        }
+                    });
+                    writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                }
+                "session/prompt" => {
+                    prompt_turns += 1;
+                    if prompt_turns == 1 {
+                        let probes = [
+                            ("edit", "edit", Some(inside_str.as_str()), true),
+                            ("execute", "execute", None, true),
+                            ("read_inside", "read", Some(inside_str.as_str()), true),
+                            ("read_outside", "read", Some(outside_str.as_str()), true),
+                            ("edit_no_reject", "edit", Some(inside_str.as_str()), false),
+                        ];
+                        for (idx, (label, kind, loc, include_reject)) in probes.into_iter().enumerate() {
+                            let req_id = 900 + idx as i64;
+                            let locations = loc
+                                .map(|p| json!([{ "path": p }]))
+                                .unwrap_or_else(|| json!([]));
+                            let options = if include_reject {
+                                json!([
+                                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                                ])
+                            } else {
+                                json!([
+                                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" }
+                                ])
+                            };
+                            let perm = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": "grok-fork-ro-1",
+                                    "toolCall": {
+                                        "toolCallId": format!("tc-{label}"),
+                                        "title": label,
+                                        "kind": kind,
+                                        "locations": locations
+                                    },
+                                    "options": options
+                                }
+                            });
+                            writer.write_all(format!("{perm}\n").as_bytes()).await.unwrap();
+                            writer.flush().await.unwrap();
+
+                            line.clear();
+                            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                            let resp: Value = serde_json::from_str(line.trim()).unwrap();
+                            assert_eq!(resp["id"], req_id);
+                            let outcome = resp["result"]["outcome"]["outcome"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned();
+                            let option_id = resp["result"]["outcome"]["optionId"]
+                                .as_str()
+                                .map(str::to_owned);
+                            perm_outcomes.push((label.to_owned(), outcome, option_id));
+                        }
+                    }
+
+                    let chunk = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "grok-fork-ro-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {
+                                    "type": "text",
+                                    "text": format!("grok-turn-{prompt_turns}")
+                                }
+                            }
+                        }
+                    });
+                    let done = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    });
+                    writer
+                        .write_all(format!("{chunk}\n{done}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    writer.flush().await.unwrap();
+                }
+                "session/close" => {
+                    assert_eq!(frame["params"]["sessionId"].as_str(), Some("grok-fork-ro-1"));
+                    saw_session_close = true;
+                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                    writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                }
+                "_x.ai/session/delete" => {
+                    assert_eq!(frame["params"]["sessionId"].as_str(), Some("grok-fork-ro-1"));
+                    saw_fork_delete = true;
+                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                    writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    writer.flush().await.unwrap();
+                    break;
+                }
+                _ => {
+                    if let Some(id) = id {
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                }
+            }
+        }
+        (perm_outcomes, saw_session_close, saw_fork_delete, prompt_turns)
+    });
+
     let driver = GenericAcpDriver::new(AcpVendor::Grok);
-    let (tx, _rx) = mpsc::channel(8);
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let req = BtwDriverRequest {
-        btw_id: "btw-grok-test".into(),
-        seat_id: "seat-grok-e2e".into(),
-        prompt: "What does this file do?".into(),
-        canonical_cwd: PathBuf::from("/workspace/grok-e2e")
-            .to_string_lossy()
-            .into_owned(),
-        model_slug: "grok-4.6".into(),
-        effort: None,
-        trust_profile: TrustProfile::UserTrusted,
-        source_session_id: Some("01a28fa6-1460-7361-a05a-fb11032ca85f".into()),
-        claude_resume_at: None,
-        port_base: 44820,
-    };
-    let err = driver
-        .run_btw(req, tx, cancel_rx)
+    let session = driver
+        .open_btw_session_with_duplex(
+            BtwSessionOpenRequest {
+                btw_id: "btw-grok-test".into(),
+                seat_id: "seat-grok-e2e".into(),
+                canonical_cwd: worktree.to_string_lossy().into_owned(),
+                model_slug: String::new(),
+                effort: None,
+                trust_profile: TrustProfile::UserTrusted,
+                source_session_id: Some("01a28fa6-1460-7361-a05a-fb11032ca85f".into()),
+                claude_resume_at: None,
+                port_base: 44820,
+                turn_timeout: Duration::from_secs(30),
+            },
+            client_out,
+            client_in,
+        )
         .await
-        .expect_err("Grok ACP /btw must fail closed");
-    assert!(
-        matches!(err, DriverError::Unsupported(_)),
-        "expected DriverError::Unsupported, got {err:?}"
+        .expect("open Grok /btw over duplex");
+    assert!(session.forked_from_session());
+
+    for turn_no in [1u32, 2u32] {
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        session
+            .ask(
+                BtwTurnRequest {
+                    turn_key: format!("btw-grok-t{turn_no}"),
+                    turn_number: turn_no,
+                    prompt: format!("question {turn_no}"),
+                    attachments: vec![],
+                    mentions: vec![],
+                },
+                tx,
+                cancel_rx,
+            )
+            .await
+            .expect("grok btw turn succeeds");
+        let mut saw_text = false;
+        let mut saw_completed = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                BtwDriverEvent::Chat(inner) => {
+                    if let DriverEvent::AssistantDelta { text_delta, .. } = *inner {
+                        if text_delta.contains(&format!("grok-turn-{turn_no}")) {
+                            saw_text = true;
+                        }
+                    }
+                }
+                BtwDriverEvent::Completed => saw_completed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_text && saw_completed);
+    }
+
+    session.close().await;
+    let (perm_outcomes, saw_session_close, saw_fork_delete, prompt_turns) =
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("duplex server finished")
+            .unwrap();
+
+    assert_eq!(prompt_turns, 2);
+    assert_eq!(
+        perm_outcomes,
+        vec![
+            ("edit".into(), "selected".into(), Some("deny".into())),
+            ("execute".into(), "selected".into(), Some("deny".into())),
+            ("read_inside".into(), "selected".into(), Some("allow".into())),
+            ("read_outside".into(), "selected".into(), Some("deny".into())),
+            ("edit_no_reject".into(), "cancelled".into(), None),
+        ],
+        "Grok /btw must deny edits, bash/execute, and outside-worktree reads (selecting reject_once or cancelling) while allowing in-worktree reads"
     );
+    assert!(saw_session_close, "close must issue session/close");
+    assert!(saw_fork_delete, "close must clean up forked Grok session via _x.ai/session/delete");
+
+    let _ = std::fs::remove_dir_all(&temp_root);
 }
 
 #[tokio::test]

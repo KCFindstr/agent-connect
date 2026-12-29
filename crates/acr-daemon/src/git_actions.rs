@@ -3,6 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use acr_core::artifact_fs::{
@@ -21,8 +22,39 @@ const DISABLED_HOOKS_PATH: &str = "NUL";
 #[cfg(not(windows))]
 const DISABLED_HOOKS_PATH: &str = "/dev/null";
 
-const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_GIT_OUTPUT_BYTES: usize = 512 * 1024;
+
+static GIT_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(15);
+static GIT_LONG_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(120);
+static GIT_PUSH_TAGS: AtomicBool = AtomicBool::new(false);
+
+/// Synchronizes `git.timeoutSeconds`, `git.longTimeoutSeconds`, and `git.pushTags` live.
+pub fn sync_git_action_settings(settings: &acr_core::settings::GuildSettings) {
+    let short = settings
+        .effective_u64("git.timeoutSeconds", None)
+        .clamp(5, 300);
+    let long = settings
+        .effective_u64("git.longTimeoutSeconds", None)
+        .clamp(30, 900);
+    GIT_TIMEOUT_SECS.store(short, Ordering::Relaxed);
+    GIT_LONG_TIMEOUT_SECS.store(long, Ordering::Relaxed);
+    GIT_PUSH_TAGS.store(
+        settings.effective_bool("git.pushTags", None),
+        Ordering::Relaxed,
+    );
+}
+
+pub(crate) fn git_timeout() -> Duration {
+    Duration::from_secs(GIT_TIMEOUT_SECS.load(Ordering::Relaxed))
+}
+
+pub(crate) fn git_long_timeout() -> Duration {
+    Duration::from_secs(GIT_LONG_TIMEOUT_SECS.load(Ordering::Relaxed))
+}
+
+pub(crate) fn git_push_tags() -> bool {
+    GIT_PUSH_TAGS.load(Ordering::Relaxed)
+}
 
 fn invalid_input(message: impl Into<String>) -> CoreError {
     CoreError::rejected(RejectionCode::InvalidInput, message)
@@ -226,7 +258,7 @@ async fn validate_git_repo_root(repo_root: &Path) -> CoreResult<(PathBuf, PathBu
     let (code, stdout, stderr) = exec_git_with_code(
         &normalized,
         &["rev-parse", "--show-toplevel"],
-        DEFAULT_GIT_TIMEOUT,
+        git_timeout(),
     )
     .await?;
     if code != Some(0) {
@@ -267,7 +299,7 @@ async fn has_head(normalized_root: &Path) -> CoreResult<bool> {
     let (code, _, _) = exec_git_with_code(
         normalized_root,
         &["rev-parse", "--verify", "HEAD"],
-        DEFAULT_GIT_TIMEOUT,
+        git_timeout(),
     )
     .await?;
     Ok(code == Some(0))
@@ -278,7 +310,7 @@ async fn path_exists_in_head(normalized_root: &Path, path: &str) -> CoreResult<b
     let (code, _, _) = exec_git_with_code(
         normalized_root,
         &["cat-file", "-e", &spec],
-        DEFAULT_GIT_TIMEOUT,
+        git_timeout(),
     )
     .await?;
     Ok(code == Some(0))
@@ -420,7 +452,7 @@ pub async fn list_git_branches(repo_root: PathBuf) -> CoreResult<Vec<GitBranchIn
             "--format=%(HEAD)%09%(refname:short)",
             "refs/heads",
         ],
-        DEFAULT_GIT_TIMEOUT,
+        git_timeout(),
     )
     .await?;
     if !ok {
@@ -469,7 +501,7 @@ async fn git_rm_cached(normalized_root: &Path, path: &str, fallback_err: &str) -
     let (code, stdout, stderr) = exec_git_with_code(
         normalized_root,
         &["rm", "--cached", "-f", "--ignore-unmatch", "--", path],
-        DEFAULT_GIT_TIMEOUT,
+        git_timeout(),
     )
     .await?;
     if code != Some(0) {
@@ -486,7 +518,7 @@ async fn git_checkout_head(
     let (code, stdout, stderr) = exec_git_with_code(
         normalized_root,
         &["checkout", "HEAD", "--", path],
-        DEFAULT_GIT_TIMEOUT,
+        git_timeout(),
     )
     .await?;
     if code != Some(0) {
@@ -535,7 +567,7 @@ async fn discard_unstaged(
                 let (code, stdout, stderr) = exec_git_with_code(
                     normalized_root,
                     &["checkout", "--", path],
-                    DEFAULT_GIT_TIMEOUT,
+                    git_timeout(),
                 )
                 .await?;
                 if code != Some(0) {
@@ -703,7 +735,7 @@ pub async fn run_git_action_with_trust(
                 args.push(path.as_str());
             }
             let (code, stdout, stderr) =
-                exec_git_for_trust(&normalized_root, &args, DEFAULT_GIT_TIMEOUT, trusted).await?;
+                exec_git_for_trust(&normalized_root, &args, git_timeout(), trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -737,7 +769,7 @@ pub async fn run_git_action_with_trust(
                 args.push(path.as_str());
             }
             let (code, stdout, stderr) =
-                exec_git_for_trust(&normalized_root, &args, DEFAULT_GIT_TIMEOUT, trusted).await?;
+                exec_git_for_trust(&normalized_root, &args, git_timeout(), trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -757,7 +789,7 @@ pub async fn run_git_action_with_trust(
             let (code, stdout, stderr) = exec_git_for_trust(
                 &normalized_root,
                 &["add", "-A"],
-                DEFAULT_GIT_TIMEOUT,
+                git_timeout(),
                 trusted,
             )
             .await?;
@@ -784,7 +816,7 @@ pub async fn run_git_action_with_trust(
                 &["rm", "-r", "--cached", "--ignore-unmatch", "--", "."]
             };
             let (code, stdout, stderr) =
-                exec_git_for_trust(&normalized_root, args, DEFAULT_GIT_TIMEOUT, trusted).await?;
+                exec_git_for_trust(&normalized_root, args, git_timeout(), trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -816,7 +848,7 @@ pub async fn run_git_action_with_trust(
                     "--untracked-files=all",
                     "--ignore-submodules=all",
                 ],
-                DEFAULT_GIT_TIMEOUT,
+                git_timeout(),
                 true,
             )
             .await?;
@@ -848,7 +880,7 @@ pub async fn run_git_action_with_trust(
             let (diff_code, diff_stdout, diff_stderr) = exec_git_with_code(
                 &normalized_root,
                 &["diff", "--cached", "--quiet"],
-                DEFAULT_GIT_TIMEOUT,
+                git_timeout(),
             )
             .await?;
             match diff_code {
@@ -865,7 +897,7 @@ pub async fn run_git_action_with_trust(
             let (commit_code, commit_stdout, commit_stderr) = exec_git_for_trust(
                 &normalized_root,
                 &["commit", "-m", trimmed],
-                DEFAULT_GIT_TIMEOUT,
+                git_timeout(),
                 trusted,
             )
             .await?;
@@ -879,7 +911,7 @@ pub async fn run_git_action_with_trust(
             let (sha_code, sha_stdout, sha_stderr) = exec_git_with_code(
                 &normalized_root,
                 &["rev-parse", "--short", "HEAD"],
-                DEFAULT_GIT_TIMEOUT,
+                git_timeout(),
             )
             .await?;
             if sha_code != Some(0) {
@@ -893,7 +925,7 @@ pub async fn run_git_action_with_trust(
             let (branch_code, branch_stdout, _) = exec_git_with_code(
                 &normalized_root,
                 &["branch", "--show-current"],
-                DEFAULT_GIT_TIMEOUT,
+                git_timeout(),
             )
             .await?;
             let branch = if branch_code == Some(0) {
@@ -922,7 +954,7 @@ pub async fn run_git_action_with_trust(
             let (check_code, _, _) = exec_git_with_code(
                 &normalized_root,
                 &["check-ref-format", "--branch", trimmed],
-                DEFAULT_GIT_TIMEOUT,
+                git_timeout(),
             )
             .await?;
             if check_code != Some(0) {
@@ -934,7 +966,7 @@ pub async fn run_git_action_with_trust(
                 &["checkout", trimmed]
             };
             let (code, stdout, stderr) =
-                exec_git_for_trust(&normalized_root, args, DEFAULT_GIT_TIMEOUT, trusted).await?;
+                exec_git_for_trust(&normalized_root, args, git_timeout(), trusted).await?;
             if code != Some(0) {
                 return Err(conflict(summarize_git_error(
                     &stderr,
@@ -975,7 +1007,7 @@ mod tests {
         let (code, _, stderr) = exec_git_with_code(
             &normalized,
             &["init", "--initial-branch=main"],
-            DEFAULT_GIT_TIMEOUT,
+            git_timeout(),
         )
         .await
         .unwrap();
@@ -986,7 +1018,7 @@ mod tests {
             // Git for Windows may turn this on globally, which would change the bytes tests compare.
             &["config", "--local", "core.autocrlf", "false"][..],
         ] {
-            let (code, _, stderr) = exec_git_with_code(&normalized, args, DEFAULT_GIT_TIMEOUT)
+            let (code, _, stderr) = exec_git_with_code(&normalized, args, git_timeout())
                 .await
                 .unwrap();
             assert_eq!(code, Some(0), "git config failed: {stderr}");
@@ -999,7 +1031,7 @@ mod tests {
         let (scratch, repo) = init_temp_repo().await;
         let remote = scratch.path().join("destination.git");
         let git = async |args: &[&str]| {
-            let (status, out, err) = exec_git_with_code(&repo, args, DEFAULT_GIT_TIMEOUT)
+            let (status, out, err) = exec_git_with_code(&repo, args, git_timeout())
                 .await
                 .unwrap();
             assert_eq!(status, Some(0), "{args:?}: {err}");
@@ -1553,7 +1585,7 @@ mod tests {
         );
 
         let non_git = Scratch::new().unwrap();
-        let err = run_repo_git(non_git.path(), &["status"], DEFAULT_GIT_TIMEOUT)
+        let err = run_repo_git(non_git.path(), &["status"], git_timeout())
             .await
             .unwrap_err();
         assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
@@ -1653,7 +1685,7 @@ mod tests {
             vec!["init", "--bare", remote.to_str().unwrap()],
             vec!["remote", "add", "origin", remote.to_str().unwrap()],
         ] {
-            let (code, _, stderr) = exec_git_with_code(&repo, &args, DEFAULT_GIT_TIMEOUT)
+            let (code, _, stderr) = exec_git_with_code(&repo, &args, git_timeout())
                 .await
                 .unwrap();
             assert_eq!(code, Some(0), "{args:?}: {stderr}");

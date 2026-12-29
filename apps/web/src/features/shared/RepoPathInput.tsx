@@ -3,7 +3,7 @@
  * Combines instant known/recent project paths with live host directory/file completions,
  * empty-input root/home bootstrap, `..` parent navigation, Git repo indicators, and folder drill-down.
  */
-import type { HostPathCompletionEntry } from "@acr/shared-types";
+import type { HostPathCompletionResponse, HostPathMode } from "@acr/shared-types";
 import { ChevronRight, CornerLeftUp, File, Folder, FolderGit2, FolderOpen } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -24,10 +24,12 @@ export interface RepoPathInputProps {
   placeholder?: string;
   error?: string | null;
   onBlur?: () => void;
+  /** A path was settled on: picked from the list or the system dialog, or typed and entered. */
+  onChoose?: (path: string, picked: boolean) => void;
   /** `"directories"` for project folders (default) or `"files"` for selecting a host executable. */
-  mode?: "directories" | "files";
-  /** Hide the native OS folder dialog button (for file-mode inputs). */
-  hideBrowse?: boolean;
+  mode?: HostPathMode;
+  /** The label sits elsewhere and points at this id: a compact field without one of its own. */
+  inputId?: string;
 }
 
 interface PathOption {
@@ -66,8 +68,9 @@ export function RepoPathInput({
   placeholder,
   error = null,
   onBlur,
+  onChoose,
   mode = "directories",
-  hideBrowse = false,
+  inputId,
 }: RepoPathInputProps): ReactElement {
   const { t } = useI18n();
   const listboxId = useId();
@@ -77,18 +80,13 @@ export function RepoPathInput({
   const demo = useGuildStore((state) => state.transportMode === "demo");
   const sessionGen = useGuildStore((state) => state.sessionGen);
   const projects = useGuildStore((state) => state.snapshot?.projects);
-  const completeLocalPath = useGuildStore((state) => state.completeLocalPath);
-  const canBrowse = useGuildStore((state) => state.capabilities.folderPicker) && !hideBrowse && mode === "directories";
-  const pickDirectory = useGuildStore((state) => state.pickDirectory);
+  const canBrowse = useGuildStore((state) => state.capabilities.folderPicker);
+  const pickHostPath = useGuildStore((state) => state.pickHostPath);
+  const browseLabel = t(mode === "files" ? "workspace.path.browseFile" : "workspace.path.browse");
   const [browsing, setBrowsing] = useState(false);
   const [focused, setFocused] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const [completion, setCompletion] = useState<{
-    sessionGen: number;
-    query: string;
-    separator: string;
-    entries: HostPathCompletionEntry[];
-  } | null>(null);
+  const [completion, setCompletion] = useState<(Pick<HostPathCompletionResponse, "separator" | "entries"> & { sessionGen: number; query: string }) | null>(null);
 
   const liveResult = completion?.sessionGen === sessionGen && completion.query === value ? completion : null;
   const hostSeparator = liveResult?.separator ?? completion?.separator ?? (value.includes("\\") ? "\\" : "/");
@@ -103,39 +101,23 @@ export function RepoPathInput({
     if (!focused || disabled) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      const client = getClient();
-      if (typeof client.completeHostPath === "function") {
-        void client
-          .completeHostPath(value, mode)
-          .then((res) => {
-            if (!cancelled) {
-              setCompletion({ sessionGen, query: value, separator: res.separator || "/", entries: res.entries });
-            }
-          })
-          .catch(() => {
-            if (!cancelled) setCompletion({ sessionGen, query: value, separator: "/", entries: [] });
-          });
-      } else {
-        void completeLocalPath(value).then((matches) => {
-          if (!cancelled) {
-            setCompletion({
-              sessionGen,
-              query: value,
-              separator: matches[0]?.includes("\\") ? "\\" : "/",
-              entries: matches.map((path) => ({ path, kind: "dir" })),
-            });
-          }
+      void getClient()
+        .completeHostPath(value, mode)
+        .then(({ separator, entries }) => {
+          if (!cancelled) setCompletion({ sessionGen, query: value, separator: separator || "/", entries });
+        })
+        .catch(() => {
+          if (!cancelled) setCompletion({ sessionGen, query: value, separator: "/", entries: [] });
         });
-      }
     }, 90);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [focused, disabled, value, completeLocalPath, sessionGen, mode]);
+  }, [focused, disabled, value, sessionGen, mode]);
 
   const options = useMemo<PathOption[]>(() => {
-    const richByKey = new Map<string, HostPathCompletionEntry>();
+    const richByKey = new Map<string, HostPathCompletionResponse["entries"][number]>();
     for (const entry of liveResult?.entries ?? []) {
       richByKey.set(matchKeyOf(entry.path), entry);
     }
@@ -186,25 +168,28 @@ export function RepoPathInput({
     };
   }, [showMenu, options.length, value]);
 
+  /** Goes into the folder with `drill`, on the way up, and on the way to a file; settles on it otherwise. */
   const pick = (option: PathOption, drill = false): void => {
-    const nextValue =
-      option.kind === "parent" || drill
-        ? withTrailingSeparator(option.path, hostSeparator)
-        : option.path;
+    const onTheWay = drill || option.kind === "parent" || (mode === "files" && option.kind === "dir");
+    const nextValue = onTheWay ? withTrailingSeparator(option.path, hostSeparator) : option.path;
     onChange(nextValue);
-    if (mode === "directories" && !drill && option.kind === "dir") {
-      recordRecentRepoPath(option.path, demo);
-    }
     setActiveIndex(-1);
-    if (option.kind === "parent" || drill || /[\\/]$/.test(nextValue)) {
-      setFocused(true);
-    } else {
-      setFocused(false);
-    }
+    setFocused(onTheWay || /[\\/]$/.test(nextValue));
+    if (onTheWay) return;
+    // Recent folders are for finding projects again; a field that settles on its own is not one.
+    if (onChoose) onChoose(nextValue, true);
+    else if (option.kind === "dir") recordRecentRepoPath(option.path, demo);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (!showMenu || ime.isComposing(event)) return;
+    if (ime.isComposing(event)) return;
+    if (event.key === "Enter" && onChoose && (!showMenu || boundedActive < 0)) {
+      event.preventDefault();
+      setFocused(false);
+      onChoose(value.trim(), false);
+      return;
+    }
+    if (!showMenu) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setActiveIndex((current) => (current + 1) % options.length);
@@ -221,7 +206,7 @@ export function RepoPathInput({
       const target = options[boundedActive];
       if (target) {
         event.preventDefault();
-        pick(target, false);
+        pick(target);
       }
     } else if (event.key === "Escape") {
       event.preventDefault();
@@ -232,24 +217,26 @@ export function RepoPathInput({
 
   const browse = async (): Promise<void> => {
     setBrowsing(true);
-    const path = await pickDirectory();
+    const path = await pickHostPath(mode);
     setBrowsing(false);
-    if (path) pick({ path, kind: "dir" }, false);
+    if (path) pick({ path, kind: mode === "files" ? "file" : "dir" });
   };
 
   return (
     <div ref={containerRef} className="relative">
       <GuildTextField
         trailing={canBrowse ? (
-          <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("workspace.path.browse")} title={t("workspace.path.browse")} disabled={disabled || browsing} onClick={() => void browse()}>
+          <GuildButton size="xs" variant="ghost" iconOnly aria-label={browseLabel} title={browseLabel} disabled={disabled || browsing} onClick={() => void browse()}>
             <FolderOpen />
           </GuildButton>
         ) : undefined}
         mono
         disabled={disabled}
-        label={label ?? t("projectSetup.repo")}
+        id={inputId}
+        size={inputId === undefined ? "md" : "sm"}
+        label={inputId === undefined ? (label ?? t("projectSetup.repo")) : undefined}
         placeholder={placeholder ?? t("projectSetup.repoPlaceholder")}
-        leadingIcon={mode === "files" ? <File size={15} /> : <FolderGit2 size={15} />}
+        leadingIcon={mode === "files" ? <File size={15} /> : inputId === undefined ? <FolderGit2 size={15} /> : <Folder size={15} />}
         value={value}
         error={error}
         role="combobox"
@@ -301,7 +288,7 @@ export function RepoPathInput({
                     aria-selected={active}
                     onMouseDown={(event) => {
                       event.preventDefault();
-                      pick(option, mode === "files" && option.kind === "dir");
+                      pick(option);
                     }}
                     onMouseEnter={() => setActiveIndex(index)}
                     className={cx(

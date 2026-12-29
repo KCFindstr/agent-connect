@@ -46,7 +46,9 @@ import { dismissRemoteLocaleSync, flushPendingLocale } from "../localeSync";
 import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
 import { useBtwStore } from "../btwStore";
 import { usePromptPredictionStore } from "../promptPredictionStore";
+import { useSettingSpecs } from "../settingSpecsStore";
 import { bindCoinScope, useCoinStore } from "../coinStore";
+import { getDevicePref } from "../devicePrefs";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals, findSeat, userNickname } from "../selectors";
 import type { BuildOverlay } from "./buildOverlay";
@@ -291,6 +293,7 @@ export function createConnectionActions(
     useWhiteboardDraftStore.getState().resetAll();
     useBtwStore.getState().resetAll();
     usePromptPredictionStore.getState().reset();
+    useSettingSpecs.getState().reset();
     useCoinStore.getState().reset();
     return {
       snapshot: null,
@@ -343,6 +346,7 @@ export function createConnectionActions(
     client: DaemonClient,
     isCurrent: () => boolean,
   ): Promise<void> => {
+    void useBtwStore.getState().resumeActive();
     const syncGen = (allChatSyncGen += 1);
     const notify = canNotifyForChat();
     const threadGenSnapshot = new Map(rewindRefreshGenByThread);
@@ -461,6 +465,7 @@ export function createConnectionActions(
       useActivityStore.getState().reset();
       useChatUnreadStore.getState().reset();
       usePromptPredictionStore.getState().reset();
+      useSettingSpecs.getState().reset();
     } else if (sameTransientReconnect) {
       countNewActivityUnreadKey = scopeKeyOf(activeSessionGen, incoming.daemonEpoch);
     } else if (hadPreservedActivity || (scopeChanged && current !== null)) {
@@ -468,6 +473,7 @@ export function createConnectionActions(
       useActivityStore.getState().reset();
       useChatUnreadStore.getState().reset();
       usePromptPredictionStore.getState().reset();
+      useSettingSpecs.getState().reset();
     }
     if (scopeChanged || epochChanged || trackedEpoch === null || trackedEpoch !== incoming.daemonEpoch) {
       highestProjectRevision.clear();
@@ -998,6 +1004,10 @@ export function createConnectionActions(
               candidate.kind === "message" &&
               candidate.text.trim().length > 0,
           ) ?? false;
+        // The daemon sends a row again when its turn ends, also one from before the loaded part of the chat.
+        // That row is missing here because it is old, not because it is new.
+        const loadedFrom = beforeState.chatCursorByThread[event.threadKey] ?? null;
+        const beforeLoadedPart = loadedFrom !== null && (event.entry.seq ?? Infinity) < loadedFrom;
         const clearsPending =
           event.entry.kind !== "status" && !(event.entry.kind === "message" && event.entry.author === "human");
         set((state) => {
@@ -1009,7 +1019,7 @@ export function createConnectionActions(
           delete next[event.threadKey];
           return { chatByThread, pendingSubmitByThread: next };
         });
-        if (readyForUnread) {
+        if (readyForUnread && !beforeLoadedPart) {
           useChatUnreadStore.getState().recordIncomingMessage({
             threadKey: event.threadKey,
             entry: event.entry,
@@ -1019,7 +1029,7 @@ export function createConnectionActions(
         if (event.entry.kind === "tool_call" && event.entry.status === "running" && event.threadKey === seatThreadKey(event.entry.seatId)) {
           const seatId = event.entry.seatId;
           const workTarget = classifyWorkToolTarget(event.entry.toolName);
-          if (workTarget) {
+          if (workTarget && getDevicePref("campus.toolWalk")) {
             maybeTriggerWorkErrand(seatId, workTarget);
           }
         }

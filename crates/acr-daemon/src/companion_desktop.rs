@@ -7,6 +7,7 @@
 
 use acr_core::briefing::SeatBriefing;
 use acr_core::commands::CompletionCandidate;
+use acr_core::dev_log::{DevLogPage, DevLogQuery};
 use acr_core::domain::{
     AutonomyMode, CreateProjectPodRequest, HarnessKind, ProjectPod, SeatInstance,
     UpdateProjectRequest,
@@ -35,9 +36,10 @@ use acr_core::review::{
     TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery,
 };
 use acr_core::runtime::SeatRuntimeSnapshot;
+use acr_core::setting_specs::{CliEnvVar, PatchSettingsRequest};
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
 use acr_core::transcript::{TurnTranscript, TurnTranscriptQuery};
-use acr_core::whiteboard::{WhiteboardArtifact, WorkspaceFileView};
+use acr_core::whiteboard::{ArtifactVersion, WhiteboardArtifact, WorkspaceFileView};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
@@ -273,11 +275,19 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
         .route(
             "/api/v1/projects/{project_id}/artifacts/upload",
             post(pin_uploaded_artifact_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(140 * 1024 * 1024)),
         )
         .route(
             "/api/v1/projects/{project_id}/artifacts/{artifact_id}/allow-external",
             post(allow_artifact_external_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/artifacts/{artifact_id}/pinned",
+            post(set_artifact_pinned_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/artifacts/{artifact_id}/versions",
+            get(list_artifact_versions_handler),
         )
         .route(
             "/api/v1/inline-html-preview",
@@ -311,6 +321,8 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
             post(list_approval_history_handler),
         )
         .route("/api/v1/provider-usage", post(read_provider_usage_handler))
+        .route("/api/v1/quota-resets", get(list_quota_resets_handler))
+        .route("/api/v1/quota-resets/use", post(use_quota_reset_handler))
         .route("/api/v1/diagnostics", get(get_diagnostics_handler))
         // Harnesses, remote CLI sign-in, setup state & non-security settings
         .route("/api/v1/harnesses/probe", post(probe_harnesses_handler))
@@ -339,6 +351,18 @@ pub(crate) fn desktop_routes() -> Router<CompanionState> {
             get(get_setup_state_handler).post(set_setup_state_handler),
         )
         .route("/api/v1/settings/desktop", post(update_settings_desktop_handler))
+        .route("/api/v1/settings/patch", post(patch_settings_handler))
+        .route(
+            "/api/v1/harnesses/{harness}/env",
+            get(list_cli_env_handler).post(set_cli_env_handler),
+        )
+        .route(
+            "/api/v1/harnesses/{harness}/env/remove",
+            post(remove_cli_env_handler),
+        )
+        // Developer mode logs (desktop authority only)
+        .route("/api/v1/dev-log", get(read_dev_log_handler))
+        .route("/api/v1/dev-log/clear", post(clear_dev_log_handler))
 }
 
 // ── Host path completion & repository inspection ────────────────────────────
@@ -1342,15 +1366,29 @@ async fn get_diff_file_contents_handler(
 
 // ── Phase 3: Confined artifacts & inline HTML frames ──
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadArtifactQuery {
+    #[serde(default)]
+    version: Option<u32>,
+}
+
 async fn read_whiteboard_artifact_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
     Path((project_id, artifact_id)): Path<(ProjectId, String)>,
+    query: Result<Query<ReadArtifactQuery>, QueryRejection>,
 ) -> Result<Response<axum::body::Body>, DesktopHttpErr> {
     let _principal = authenticate_desktop_read(&state, &headers).await?;
+    let Query(query) = query.map_err(|e| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            e.body_text(),
+        ))
+    })?;
     let (mime, bytes) = state
         .daemon
-        .read_whiteboard_artifact(&project_id, &artifact_id)
+        .read_whiteboard_artifact_version(&project_id, &artifact_id, query.version)
         .await
         .map_err(map_error_response)?;
     let mut resp = Response::builder()
@@ -1367,6 +1405,41 @@ async fn read_whiteboard_artifact_handler(
     }
     resp.body(axum::body::Body::from(bytes))
         .map_err(|e| map_error_response(CoreError::Storage(e.to_string())))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetArtifactPinnedBody {
+    pinned: bool,
+}
+
+async fn set_artifact_pinned_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path((project_id, artifact_id)): Path<(ProjectId, String)>,
+    Json(body): Json<SetArtifactPinnedBody>,
+) -> Result<Json<WhiteboardArtifact>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    state
+        .daemon
+        .set_artifact_pinned(&principal, &project_id, &artifact_id, body.pinned)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn list_artifact_versions_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path((project_id, artifact_id)): Path<(ProjectId, String)>,
+) -> Result<Json<Vec<ArtifactVersion>>, DesktopHttpErr> {
+    let principal = authenticate_desktop_read(&state, &headers).await?;
+    state
+        .daemon
+        .list_artifact_versions(&principal, &project_id, &artifact_id)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
 }
 
 #[derive(Deserialize)]
@@ -1418,7 +1491,8 @@ async fn pin_uploaded_artifact_handler(
     Json(body): Json<PinUploadedArtifactBody>,
 ) -> Result<(StatusCode, Json<WhiteboardArtifact>), DesktopHttpErr> {
     let principal = authenticate_desktop_write(&state, &headers).await?;
-    let bytes = crate::state::decode_uploaded_artifact_base64(&body.bytes_base64)
+    let limit = state.daemon.configured_artifact_limit_bytes().await;
+    let bytes = crate::state::decode_uploaded_artifact_base64_with_limit(&body.bytes_base64, limit)
         .map_err(map_error_response)?;
     let artifact = state
         .daemon
@@ -1685,6 +1759,42 @@ async fn read_provider_usage_handler(
     Ok((history_headers(epoch), Json(usage)))
 }
 
+#[derive(Deserialize)]
+struct QuotaResetsQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn list_quota_resets_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Query(query): Query<QuotaResetsQuery>,
+) -> Result<(HeaderMap, Json<Vec<acr_core::quota_resets::QuotaResets>>), DesktopHttpErr> {
+    let principal = authenticate_desktop_read(&state, &headers).await?;
+    let epoch = state.daemon.daemon_epoch();
+    let resets = state
+        .daemon
+        .list_quota_resets(&principal, query.refresh)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(epoch), Json(resets)))
+}
+
+async fn use_quota_reset_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<acr_core::quota_resets::UseQuotaResetRequest>,
+) -> Result<(HeaderMap, Json<acr_core::quota_resets::UseQuotaResetResult>), DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    let epoch = state.daemon.daemon_epoch();
+    let result = state
+        .daemon
+        .use_quota_reset(&principal, &body)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(epoch), Json(result)))
+}
+
 async fn get_diagnostics_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -1857,5 +1967,106 @@ async fn update_settings_desktop_handler(
         .update_settings_checked(&body, Some(body.revision), true)
         .await
         .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn patch_settings_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<PatchSettingsRequest>,
+) -> Result<Json<GuildSettings>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    state
+        .daemon
+        .patch_settings(&principal, body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn list_cli_env_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(harness): Path<HarnessKind>,
+) -> Result<Json<Vec<CliEnvVar>>, DesktopHttpErr> {
+    let principal = authenticate_desktop_read(&state, &headers).await?;
+    state
+        .daemon
+        .list_cli_env(&principal, harness)
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetCliEnvBody {
+    name: String,
+    value: String,
+}
+
+async fn set_cli_env_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(harness): Path<HarnessKind>,
+    Json(body): Json<SetCliEnvBody>,
+) -> Result<Json<Vec<CliEnvVar>>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    state
+        .daemon
+        .set_cli_env(&principal, harness, &body.name, &body.value)
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoveCliEnvBody {
+    name: String,
+}
+
+async fn remove_cli_env_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(harness): Path<HarnessKind>,
+    Json(body): Json<RemoveCliEnvBody>,
+) -> Result<Json<Vec<CliEnvVar>>, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    state
+        .daemon
+        .remove_cli_env(&principal, harness, &body.name)
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn read_dev_log_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<DevLogQuery>, QueryRejection>,
+) -> Result<Json<DevLogPage>, DesktopHttpErr> {
+    let principal = authenticate_desktop_read(&state, &headers).await?;
+    let Query(query) = query.map_err(|e| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            e.body_text(),
+        ))
+    })?;
+    state
+        .daemon
+        .read_dev_log(&principal, query)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn clear_dev_log_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, DesktopHttpErr> {
+    let principal = authenticate_desktop_write(&state, &headers).await?;
+    state
+        .daemon
+        .clear_dev_log(&principal)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
         .map_err(map_error_response)
 }

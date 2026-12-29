@@ -3,6 +3,7 @@
 //! the campus presence lease and runs agent outings and arcade matches.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -334,6 +335,7 @@ pub struct CoinEngine {
     /// snapshot never counts coins both in the tray and in memory.
     flush_lock: tokio::sync::Mutex<()>,
     signals_rx: StdMutex<Option<mpsc::UnboundedReceiver<CoinSignal>>>,
+    auto_outings: AtomicBool,
 }
 
 fn now_ms() -> i64 {
@@ -379,7 +381,17 @@ impl CoinEngine {
             state: StdMutex::new(EngineState::new(now_ms())),
             flush_lock: tokio::sync::Mutex::new(()),
             signals_rx: StdMutex::new(Some(rx)),
+            auto_outings: AtomicBool::new(true),
         })
+    }
+
+    /// Synchronizes `world.autoOutings` live. Prices, earning rates and cooldowns are game balance:
+    /// they come from `coinEconomy.json` only and are never settings.
+    pub fn sync_settings(&self, settings: &acr_core::settings::GuildSettings) {
+        self.auto_outings.store(
+            settings.effective_bool("world.autoOutings", None),
+            Ordering::Relaxed,
+        );
     }
 
     fn lock(&self) -> MutexGuard<'_, EngineState> {
@@ -905,6 +917,9 @@ impl CoinEngine {
     /// Tries one outing: for `due` right after its long turn, otherwise for a random agent idle
     /// for the cooldown.
     async fn try_outing(&self, due: Option<&SeatId>) -> OutingAttempt {
+        if !self.auto_outings.load(Ordering::Relaxed) {
+            return OutingAttempt::Dropped;
+        }
         let now = now_ms();
         if !self.lock().presence_active(now) {
             return OutingAttempt::Dropped;

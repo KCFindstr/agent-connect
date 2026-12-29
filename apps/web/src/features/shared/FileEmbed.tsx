@@ -19,6 +19,7 @@ import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import type { DaemonClient } from "../../services";
 import { useGuildStore } from "../../stores";
+import { useDevicePref } from "../../stores/devicePrefs";
 import { cx } from "../../ui";
 import { inferAttachmentKind } from "../whiteboard/questAttachments";
 import { openRichTarget } from "../workbench/openRichTarget";
@@ -36,8 +37,8 @@ import type { RichMenuTarget } from "./richMenu";
 import { base64ToBytes, pathBasename, useInView } from "./richMedia";
 import { useSessionStableLoad } from "./useSessionStableLoad";
 
-/** Larger media stays a card, so scrolling past it never pulls it over a remote connection. */
-const MAX_INLINE_MEDIA_BYTES = 16 * 1024 * 1024;
+/** Larger media stays a card, so scrolling past it never pulls it over a remote connection. Settings can change the limit. */
+export const DEFAULT_INLINE_MEDIA_BYTES = 16 * 1024 * 1024;
 /** Enough for the daemon to tell a file's type from its first bytes when the name does not. */
 const TYPE_PROBE_BYTES = 512;
 
@@ -65,9 +66,10 @@ function toMedia(kind: MediaKind | null, bytes: Uint8Array | null, mime: string)
 export async function loadWorkspaceFile(
   client: DaemonClient,
   { projectId, seatId, relPath }: { projectId: ProjectId; seatId: SeatId | undefined; relPath: string },
+  maxMediaBytes: number = DEFAULT_INLINE_MEDIA_BYTES,
 ): Promise<LoadedFile> {
   const read = (maxBytes: number): Promise<WorkspaceFileView> => client.readWorkspaceFile(projectId, relPath, { ...(seatId ? { seatId } : {}), maxBytes });
-  const mediaBytes = (mime?: string): number => wholeDocumentBytes(relPath, mime) ?? MAX_INLINE_MEDIA_BYTES;
+  const mediaBytes = (mime?: string): number => wholeDocumentBytes(relPath, mime) ?? maxMediaBytes;
   const named = inlineMediaKind(null, relPath) !== null;
   // A card only needs the size and type, which a short read brings along.
   let file = await read(named ? mediaBytes() : TYPE_PROBE_BYTES);
@@ -146,12 +148,15 @@ function LocalFileEmbed({ label, source, projectId: contextProjectId, seatId, in
   const relPath = source.kind === "workspace" ? source.relPath : null;
   const fileName = pathBasename(relPath ?? artifact?.sourceRelPath ?? "");
   const name = label.trim() || artifact?.title || fileName || artifactId || "";
+  const autoLoadMb = useDevicePref("chat.autoLoadMb");
+  const maxMediaBytes = autoLoadMb === null ? null : autoLoadMb * 1024 * 1024;
 
   // A pinned artifact's type and size are known up front, so only media that fits is ever read.
   const readable =
     projectId !== undefined &&
+    maxMediaBytes !== null &&
     (artifact !== null
-      ? canReadArtifact && artifact.byteSize <= MAX_INLINE_MEDIA_BYTES && inlineMediaKind(artifact.mimeType, artifact.sourceRelPath) !== null
+      ? canReadArtifact && artifact.byteSize <= maxMediaBytes && inlineMediaKind(artifact.mimeType, artifact.sourceRelPath) !== null
       : relPath !== null && canReadWorkspace && normalizeAbsoluteLocalPath(relPath) === null);
   const [requested, setRequested] = useState(false);
   const [viewRef, inView] = useInView<HTMLElement>({ enabled: readable && !requested });
@@ -159,10 +164,10 @@ function LocalFileEmbed({ label, source, projectId: contextProjectId, seatId, in
     if (inView) setRequested(true);
   }, [inView]);
   const load = useSessionStableLoad(
-    readable && requested ? `embed\0${projectId}\0${seatId ?? ""}\0${artifactId === null ? `file:${relPath}` : `artifact:${artifactId}`}` : null,
+    readable && requested ? `embed\0${projectId}\0${seatId ?? ""}\0${artifactId === null ? `file:${relPath}` : `artifact:${artifactId}`}\0${maxMediaBytes}` : null,
     (client) => {
       if (projectId === undefined) return Promise.reject(new Error("missing project"));
-      return artifactId !== null ? loadArtifact(client, projectId, artifactId) : loadWorkspaceFile(client, { projectId, seatId, relPath: relPath ?? "" });
+      return artifactId !== null ? loadArtifact(client, projectId, artifactId) : loadWorkspaceFile(client, { projectId, seatId, relPath: relPath ?? "" }, maxMediaBytes ?? DEFAULT_INLINE_MEDIA_BYTES);
     },
     { dispose: disposeLoadedFile },
   );

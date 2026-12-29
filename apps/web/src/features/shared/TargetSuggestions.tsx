@@ -83,7 +83,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
           <span className="pcr-display text-[12px] text-ink-soft">{title}</span>
         </div>
       ) : null}
-      <ul ref={listRef} id={listId} role="listbox" aria-label={title} className={cx(!inline && "pcr-panel-body", "pcr-scroll max-h-[min(15rem,calc(100dvh-11rem))] overflow-y-auto p-1")}>
+      <ul ref={listRef} id={listId} role="listbox" aria-label={title} className={cx(!inline && "pcr-panel-body", "pcr-scroll max-h-[min(15rem,var(--menu-room,calc(100dvh-11rem)))] overflow-y-auto p-1")}>
         {sectionLabel && items.length > 0 ? <SuggestionSectionLabel>{sectionLabel}</SuggestionSectionLabel> : null}
         {items.map((item, index) => {
           const { seat, pod, key, label } = item;

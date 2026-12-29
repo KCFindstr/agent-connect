@@ -1582,26 +1582,45 @@ impl SqliteStore {
 
         let repo_path = validate_local_repo_path(&draft.repo_path)?;
         reject_duplicate_repo_path(&mut tx, &repo_path, None).await?;
-        let collaboration_mode = match draft.collaboration_mode {
-            Some(mode) => mode,
-            None => {
-                super::devices::load_guild_settings_from(&mut tx)
-                    .await?
-                    .default_collaboration_mode
+        let guild_settings = super::devices::load_guild_settings_from(&mut tx).await?;
+        let collaboration_mode = draft
+            .collaboration_mode
+            .unwrap_or(guild_settings.default_collaboration_mode);
+        let default_instructions = {
+            let raw = guild_settings.effective_str("newProject.instructions", None);
+            validate_custom_instructions(Some(&raw)).ok().flatten()
+        };
+        let default_worktree_base = guild_settings
+            .effective_opt_str("newProject.worktreeBase", None)
+            .and_then(|raw| validate_worktree_ref(Some(&raw), false).ok().flatten());
+        let default_worktree_prefix = {
+            let raw = guild_settings.effective_str("newProject.worktreePrefix", None);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "acr/" {
+                None
+            } else {
+                validate_worktree_ref(Some(trimmed), true).ok().flatten()
             }
         };
+        let default_max_running = guild_settings
+            .effective_opt_u32("newProject.maxRunning", None)
+            .map(|v| v.clamp(1, 16));
+        let default_max_turns_per_min = guild_settings
+            .effective_opt_u32("collab.maxTurnsPerMinute", None)
+            .map(|v| v.clamp(1, 120));
         let pod = ProjectPod {
             project_settings: Default::default(),
-            custom_instructions_md: None,
-            worktree_base_branch: None,
-            worktree_branch_prefix: None,
-            auto_cleanup_worktrees_on_retire: false,
+            custom_instructions_md: default_instructions,
+            worktree_base_branch: default_worktree_base,
+            worktree_branch_prefix: default_worktree_prefix,
+            auto_cleanup_worktrees_on_retire: guild_settings
+                .effective_bool("newProject.worktreeCleanup", None),
             default_autonomy_mode: None,
             wake_debounce_seconds: None,
-            max_concurrent_turns: None,
-            agent_wakes: true,
-            agent_turns_per_minute: Some(10),
-            use_worktrees: false,
+            max_concurrent_turns: default_max_running,
+            agent_wakes: guild_settings.effective_bool("collab.peerWake", None),
+            agent_turns_per_minute: default_max_turns_per_min,
+            use_worktrees: guild_settings.effective_bool("newProject.worktree", None),
             default_models: Default::default(),
             id: format!("pod-{}", uuid::Uuid::new_v4().simple()),
             name,
@@ -1884,10 +1903,15 @@ impl SqliteStore {
         let next_max_concurrent_turns = req
             .max_concurrent_turns
             .unwrap_or(existing.max_concurrent_turns);
-        if next_wake_debounce_seconds.is_some_and(|seconds| seconds > 300) {
+        if next_wake_debounce_seconds
+            .is_some_and(|seconds| seconds > super::inbox::MAX_PROJECT_WAKE_DEBOUNCE_SECONDS)
+        {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
-                "wakeDebounceSeconds must be between 0 and 300",
+                format!(
+                    "wakeDebounceSeconds must be between 0 and {}",
+                    super::inbox::MAX_PROJECT_WAKE_DEBOUNCE_SECONDS
+                ),
             ));
         }
         if next_max_concurrent_turns.is_some_and(|turns| !(1..=16).contains(&turns)) {

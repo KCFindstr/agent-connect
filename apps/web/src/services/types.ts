@@ -6,7 +6,7 @@ import type { CausalChain, ChainQuery, DaemonEvent, InboxKind, InboxState, Stopp
 import type { AccountQuotaRecord, ActivityPageQuery, AppDiagnostics, ApprovalHistoryQuery, ApprovalHistoryRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, SeatBriefing, TranscriptQuery, TurnQuery, TurnRow, TurnStats, TurnTranscript, UsageQuery, UsageRow } from "@acr/shared-types";
 import type { ApprovalModeOutcome, CreateSeatPresetDraft, ForkSeatRequest, ProjectTrustInspection, SeatDraft, SeatPreset, SeatPresetDraft, UpdateSeatPatch } from "@acr/shared-types";
 import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RestoreSeatRequest, RunProjectAction, SaveProjectAction } from "@acr/shared-types";
-import type { SeatRelocationRequest } from "@acr/shared-types";
+import type { HostPathCompletionResponse, HostPathMode, SeatRelocationRequest } from "@acr/shared-types";
 import type { CampusLayoutExport, CoinState, CollectMintResult, GiveTreatRequest, TreatRecord, UndoTreatRequest } from "@acr/shared-types";
 export type { BtwCancelResult, BtwPhase, BtwStartResult };
 export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-types";
@@ -19,9 +19,21 @@ export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-
  */
 import type {
   ActivityWireEntry,
+  ArtifactVersion,
+  BtwStartRequest,
+  ClientLogEntry,
+  CliEnvVar,
+  DevLogPage,
+  DevLogQuery,
+  PatchSettingsRequest,
+  QuotaResets,
+  SettingSpec,
+  UseQuotaResetRequest,
+  UseQuotaResetResult,
   BtwCancelResult,
   BtwPhase,
   BtwStartResult,
+  BtwUpdatedEvent,
   CoreRejection,
   CustomPersona,
   HarnessKind,
@@ -241,6 +253,12 @@ export interface TransportCapabilities {
   harnessExecutablePath: boolean;
   /** Ephemeral read-only `/btw` side questions that run concurrently with any active turn. */
   btwQuestion: boolean;
+  /** Reading and clearing the developer log (desktop authority). */
+  devLog: boolean;
+  /** Reading and using banked usage-limit resets (desktop authority). */
+  quotaResets: boolean;
+  /** Pinning, unpinning and listing versions of artifacts. */
+  artifactPinning: boolean;
   /**
    * `full`: the snapshot carries all five runtime axes. `summary`: the transport only sends a scoped
    * summary, so transport / binding / operation are unknown and must render as such.
@@ -535,7 +553,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   saveCustomPersona?(persona: CustomPersona, expectedRevision?: number): Promise<CustomPersona>;
   deleteCustomPersona?(personaId: string, expectedRevision?: number): Promise<boolean>;
   /** `null` when the user closes the dialog. */
-  pickDirectory(): Promise<string | null>;
+  pickHostPath(mode: HostPathMode): Promise<string | null>;
   listSeatPresets(): Promise<SeatPreset[]>;
   createSeatPreset(draft: CreateSeatPresetDraft): Promise<SeatPreset>;
   updateSeatPreset(presetId: string, draft: SeatPresetDraft): Promise<SeatPreset>;
@@ -546,9 +564,13 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   /** Whether this stopped turn continues by itself when the usage limit resets. */
   setQuotaResume(seatId: SeatId, operationId: string, enabled: boolean): Promise<SetQuotaResumeResponse>;
   /** Start an ephemeral read-only `/btw` side question without touching chat history or active turns. */
-  startBtwQuestion(seatId: SeatId, prompt: string): Promise<BtwStartResult>;
-  /** Cancel an active `/btw` side question. */
-  cancelBtwQuestion(btwId: string): Promise<BtwCancelResult>;
+  startBtwQuestion(seatId: SeatId, request: Omit<BtwStartRequest, "expectedDaemonEpoch">): Promise<BtwStartResult>;
+  /** Cancel an active `/btw` side question, only question `turn` when given. */
+  cancelBtwQuestion(btwId: string, turn?: number): Promise<BtwCancelResult>;
+  /** The newest question of an open `/btw` side chat with everything answered so far (`NOT_FOUND` once it has ended). */
+  readBtw(btwId: string): Promise<BtwUpdatedEvent>;
+  /** End a `/btw` side chat and remove its fork. */
+  closeBtw(btwId: string): Promise<void>;
   /** The CLIs that can suggest the next prompt (rejects on a daemon without the feature). */
   listPromptPredictionCapabilities(): Promise<PromptPredictionCapability[]>;
   /** A suggested next prompt after this finished turn, or `null`. May take several seconds. */
@@ -567,16 +589,19 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   acceptProjectSettingsChange(args: TauriArgs<"accept_project_settings_change">): Promise<ProjectPod>;
   inspectProjectTrust(projectId: ProjectId): Promise<ProjectTrustInspection>;
   setProjectTrust(projectId: ProjectId, expectedHash: string | null, trusted: boolean): Promise<ProjectPod>;
-  /** Suggest local directory paths matching a typed prefix (optional; host transports only). */
-  completeLocalPath?(prefix: string): Promise<string[]>;
-  completeHostPath?(prefix: string, mode?: "directories" | "files"): Promise<import("@acr/shared-types").HostPathCompletionResponse>;
+  /** Paths on the host that start with what is typed. */
+  completeHostPath(prefix: string, mode: HostPathMode): Promise<HostPathCompletionResponse>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
   getWhiteboardPostsPage(
     projectId: ProjectId,
     options?: { channel?: WhiteboardChannel | null; beforeSeq?: number | null; limit?: number },
   ): Promise<WhiteboardPostsPage>;
-  /** A pinned artifact's bytes, checked against its digest. */
-  readWhiteboardArtifact(projectId: ProjectId, artifactId: string): Promise<{ mime: string; bytes: Uint8Array }>;
+  /** A pinned artifact's bytes, checked against its digest. The newest version, unless `version` names another. */
+  readWhiteboardArtifact(projectId: ProjectId, artifactId: string, version?: number): Promise<{ mime: string; bytes: Uint8Array }>;
+  /** Pins or unpins an artifact; unpinned artifacts stay readable through their links. */
+  setArtifactPinned(projectId: ProjectId, artifactId: string, pinned: boolean): Promise<WhiteboardArtifact>;
+  /** Saved versions of an artifact, newest first. */
+  listArtifactVersions(projectId: ProjectId, artifactId: string): Promise<ArtifactVersion[]>;
   /** Containment-verified read of a workspace file (text or bounded binary). */
   readWorkspaceFile(
     projectId: ProjectId,
@@ -649,6 +674,20 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
   getSettings(): Promise<GuildSettings>;
   updateSettings(settings: GuildSettings): Promise<GuildSettings>;
+  /** Every setting the daemon supports, with its default and limits. */
+  listSettingSpecs(): Promise<SettingSpec[]>;
+  /** Sets and resets single settings, so two devices can edit different ones. */
+  patchSettings(request: PatchSettingsRequest): Promise<GuildSettings>;
+  /** Names of the environment variables passed to one CLI; values are never sent back. */
+  listCliEnv(harness: HarnessKind): Promise<CliEnvVar[]>;
+  setCliEnv(harness: HarnessKind, name: string, value: string): Promise<CliEnvVar[]>;
+  removeCliEnv(harness: HarnessKind, name: string): Promise<CliEnvVar[]>;
+  /** Banked usage-limit resets per CLI; `refresh` asks the CLIs again. */
+  listQuotaResets(refresh: boolean): Promise<QuotaResets[]>;
+  consumeQuotaReset(request: UseQuotaResetRequest): Promise<UseQuotaResetResult>;
+  readDevLog(query: DevLogQuery): Promise<DevLogPage>;
+  clearDevLog(): Promise<void>;
+  reportClientLog(entries: ClientLogEntry[]): Promise<void>;
   listWakePrompts(locale?: string): Promise<WakePromptTemplate[]>;
   listDevices(): Promise<DeviceGrant[]>;
   revokeDevice(deviceId: DeviceId): Promise<void>;

@@ -27,11 +27,12 @@ import {
   systemMessage,
   toDaemonClientError,
 } from "../../services";
-import { assignmentFor } from "../../persona/personaModel";
+import { DEFAULT_STRENGTH, assignmentFor } from "../../persona/personaModel";
 import { usePersonaStore } from "../../persona/personaStore";
 import { DEFAULT_PERSONA_ID } from "../../persona/presets";
 import { canInterrupt, resolveStopTarget } from "../../features/inspector/seatStopTarget";
-import type { PersonaStrength } from "../../persona/types";
+import { PERSONA_STRENGTHS, type PersonaStrength } from "../../persona/types";
+import { guildText } from "../settingSpecsStore";
 import { pushToast } from "../../ui";
 import type { PortraitFamily } from "../../ui/lib/assets";
 import { resolvePortraitFamily, seatVisualFamily } from "../../ui/lib/assets";
@@ -473,6 +474,9 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
     createSeat: async (draft, clientRequestId) => {
       const seat = await manageSeats((client) => client.createSeat(draft, clientRequestId));
       if (seat) {
+        const wanted = guildText(get().settings, "persona.intensity", DEFAULT_STRENGTH);
+        const strength = PERSONA_STRENGTHS.find((value) => value === wanted);
+        if (strength && strength !== DEFAULT_STRENGTH) usePersonaStore.getState().assign(seat.seatId, { strength });
         void get().refreshCommandCatalog(seat.seatId, { silent: true });
         playSound("complete");
       }
@@ -548,11 +552,11 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
         return false;
       }
     },
-    pickDirectory: async () => {
+    pickHostPath: async (mode) => {
       if (!get().capabilities.folderPicker) return null;
       const origin = captureScopeOrigin(get);
       try {
-        const path = await origin.client.pickDirectory();
+        const path = await origin.client.pickHostPath(mode);
         return isScopeOriginActive(get, origin) ? path : null;
       } catch (error) {
         if (isScopeOriginActive(get, origin)) reportError(error);

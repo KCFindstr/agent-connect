@@ -315,7 +315,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_pin_artifact",
-            "Pin an immutable SHA-256 artifact to the project Whiteboard: pass rel_path to snapshot a workspace file, content + filename for UTF-8 text, or content_base64 + filename for binary/image deliverables without touching Git. Put the returned artifactLink on its own line in your reply to show it.",
+            "Save a SHA-256 artifact in this project: pass rel_path to snapshot a workspace file, content + filename for UTF-8 text, or content_base64 + filename for binary/image deliverables without touching Git. Set pin=false to save without pinning to the Whiteboard (links still open it). Pass artifact_id to update an artifact you previously created (same artifactId, version + 1); agents cannot update user-uploaded or another agent's artifacts. Put the returned artifactLink on its own line in your reply to show it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -324,14 +324,16 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                     "content": { "type": "string" },
                     "content_base64": { "type": "string" },
                     "filename": { "type": "string" },
-                    "mime_type": { "type": "string" }
+                    "mime_type": { "type": "string" },
+                    "pin": { "type": "boolean" },
+                    "artifact_id": { "type": "string" }
                 },
                 "required": ["title"]
             }),
         ),
         tool_def(
             "board_list_artifacts",
-            "List pinned artifacts in this Project Pod, newest first.",
+            "List artifacts in this Project Pod (both pinned and unpinned, newest first), including pinned status and latest version.",
             json!({
                 "type": "object",
                 "properties": {
@@ -341,11 +343,12 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_read_artifact",
-            "Read a pinned artifact in this Project Pod by artifact_id. Text/code/markdown/HTML artifacts support 1-based start_line/end_line slicing and max_bytes capping; binary artifacts return metadata.",
+            "Read an artifact in this Project Pod by artifact_id (newest version by default, or pass version). Text/code/markdown/HTML artifacts support 1-based start_line/end_line slicing and max_bytes capping; binary/image artifacts stage a read-only copy and return localPath.",
             json!({
                 "type": "object",
                 "properties": {
                     "artifact_id": { "type": "string" },
+                    "version": { "type": "integer", "minimum": 1 },
                     "start_line": { "type": "integer" },
                     "end_line": { "type": "integer" },
                     "max_bytes": { "type": "integer" }
@@ -529,6 +532,8 @@ pub struct WorldToolHandler {
     dispatch_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     runtime: Option<std::sync::Arc<crate::runtime_manager::RuntimeManager>>,
     coins: Option<std::sync::Arc<CoinEngine>>,
+    attachment_store: Option<std::sync::Arc<crate::prompt_attachments::AttachmentStore>>,
+    peer_read_access: Option<acr_drivers::peer_access::PeerReadAccessRegistry>,
     look_screenshot_rate: Mutex<HashMap<SeatId, Instant>>,
 }
 
@@ -546,6 +551,8 @@ impl WorldToolHandler {
             dispatch_notify: None,
             runtime: None,
             coins: None,
+            attachment_store: None,
+            peer_read_access: None,
             look_screenshot_rate: Mutex::new(HashMap::new()),
         }
     }
@@ -568,6 +575,22 @@ impl WorldToolHandler {
 
     pub(crate) fn with_coins(mut self, coins: std::sync::Arc<CoinEngine>) -> Self {
         self.coins = Some(coins);
+        self
+    }
+
+    pub(crate) fn with_attachment_store(
+        mut self,
+        attachment_store: std::sync::Arc<crate::prompt_attachments::AttachmentStore>,
+    ) -> Self {
+        self.attachment_store = Some(attachment_store);
+        self
+    }
+
+    pub(crate) fn with_peer_read_access(
+        mut self,
+        peer_read_access: acr_drivers::peer_access::PeerReadAccessRegistry,
+    ) -> Self {
+        self.peer_read_access = Some(peer_read_access);
         self
     }
 
@@ -1435,6 +1458,146 @@ mod tests {
             .await
             .unwrap();
         assert!(denied.denied, "invalid base64 must be denied");
+    }
+
+    #[tokio::test]
+    async fn artifact_pin_update_ownership_and_binary_local_path_staging() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let project_id: acr_core::ids::ProjectId = "proj-starter-guild".into();
+        let owner_seat: SeatId = "seat-claude-lead".into();
+        let other_seat: SeatId = "seat-gpt-lead".into();
+
+        // 1. Agent saves an unpinned text artifact (pin = false).
+        let mut save_args = Map::new();
+        save_args.insert("title".into(), json!("Design Draft"));
+        save_args.insert("filename".into(), json!("design.md"));
+        save_args.insert("content".into(), json!("version 1 body"));
+        save_args.insert("pin".into(), json!(false));
+        let created = daemon
+            .tools()
+            .handle_call(&owner_seat, "conn-1", "board_pin_artifact", &save_args)
+            .await
+            .unwrap();
+        assert!(!created.denied, "{created:?}");
+        let art_id = created.structured_content["artifactId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(created.structured_content["pinned"], json!(false));
+        assert_eq!(created.structured_content["version"], json!(1));
+
+        // Unpinned artifact appears in snapshot with pinned = false and stays readable via old link.
+        let snap = daemon.get_whiteboard_snapshot(&project_id).await.unwrap();
+        assert_eq!(snap.artifacts.len(), 1);
+        assert!(!snap.artifacts[0].pinned);
+        let (_, v1_bytes) = daemon
+            .read_whiteboard_artifact(&project_id, &art_id)
+            .await
+            .unwrap();
+        assert_eq!(v1_bytes, b"version 1 body");
+
+        // 2. Owner updates the artifact in place -> same artifactId, version 2, old link reads v2.
+        let mut update_args = Map::new();
+        update_args.insert("artifact_id".into(), json!(art_id));
+        update_args.insert("title".into(), json!("Design Final"));
+        update_args.insert("filename".into(), json!("design.md"));
+        update_args.insert("content".into(), json!("version 2 body"));
+        let updated = daemon
+            .tools()
+            .handle_call(&owner_seat, "conn-1", "board_pin_artifact", &update_args)
+            .await
+            .unwrap();
+        assert!(!updated.denied, "{updated:?}");
+        assert_eq!(updated.structured_content["artifactId"], json!(art_id));
+        assert_eq!(updated.structured_content["version"], json!(2));
+        assert_eq!(updated.structured_content["pinned"], json!(false));
+
+        let snap_after = daemon.get_whiteboard_snapshot(&project_id).await.unwrap();
+        assert_eq!(snap_after.artifacts.len(), 1);
+        assert_eq!(snap_after.artifacts[0].version, 2);
+        let (_, latest_bytes) = daemon
+            .read_whiteboard_artifact(&project_id, &art_id)
+            .await
+            .unwrap();
+        assert_eq!(latest_bytes, b"version 2 body");
+        let (_, explicit_v1) = daemon
+            .read_whiteboard_artifact_version(&project_id, &art_id, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(explicit_v1, b"version 1 body");
+
+        // 3. Another agent cannot update owner's artifact.
+        let hijack = daemon
+            .tools()
+            .handle_call(&other_seat, "conn-2", "board_pin_artifact", &update_args)
+            .await
+            .unwrap();
+        assert!(hijack.denied);
+        assert_eq!(hijack.reason.as_deref(), Some("artifact_update_forbidden"));
+
+        // 4. User-uploaded image artifact cannot be updated by any agent, and board_read_artifact
+        //    stages a read-only copy returning localPath.
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R',
+        ];
+        let uploaded = daemon
+            .pin_uploaded_artifact(
+                &Principal::Desktop,
+                &project_id,
+                "task-screenshot.png",
+                Some("image/png"),
+                png_bytes.clone(),
+                Some("Task Screenshot"),
+            )
+            .await
+            .unwrap();
+        let mut update_upload = Map::new();
+        update_upload.insert("artifact_id".into(), json!(uploaded.artifact_id));
+        update_upload.insert("title".into(), json!("Overwritten"));
+        update_upload.insert("filename".into(), json!("task-screenshot.png"));
+        update_upload.insert("content".into(), json!("nope"));
+        let denied_upload = daemon
+            .tools()
+            .handle_call(&owner_seat, "conn-1", "board_pin_artifact", &update_upload)
+            .await
+            .unwrap();
+        assert!(denied_upload.denied);
+        assert_eq!(
+            denied_upload.reason.as_deref(),
+            Some("artifact_update_forbidden")
+        );
+
+        let mut read_img_args = Map::new();
+        read_img_args.insert("artifact_id".into(), json!(uploaded.artifact_id));
+        let read_img = daemon
+            .tools()
+            .handle_call(&owner_seat, "conn-1", "board_read_artifact", &read_img_args)
+            .await
+            .unwrap();
+        assert!(!read_img.denied, "{read_img:?}");
+        assert_eq!(read_img.structured_content["binary"], json!(true));
+        assert_eq!(read_img.structured_content["readOnly"], json!(true));
+        let local_path = read_img.structured_content["localPath"]
+            .as_str()
+            .expect("binary artifact must stage localPath");
+        let staged = std::path::Path::new(local_path);
+        assert_eq!(std::fs::read(staged).unwrap(), png_bytes);
+        assert!(std::fs::metadata(staged).unwrap().permissions().readonly());
+
+        // 5. Unpinning uploaded artifact keeps old link readable.
+        let unpinned = daemon
+            .set_artifact_pinned(&Principal::Desktop, &project_id, &uploaded.artifact_id, false)
+            .await
+            .unwrap();
+        assert!(!unpinned.pinned);
+        let (_, still_readable) = daemon
+            .read_whiteboard_artifact(&project_id, &uploaded.artifact_id)
+            .await
+            .unwrap();
+        assert_eq!(still_readable, png_bytes);
     }
 
     #[tokio::test]

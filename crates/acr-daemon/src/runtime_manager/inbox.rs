@@ -291,8 +291,14 @@ impl RuntimeManager {
                 consecutive_failures: 0,
             });
         retry.consecutive_failures = retry.consecutive_failures.saturating_add(1);
-        retry.retry_at =
-            now + Duration::seconds((5_i64 << retry.consecutive_failures.min(6)).min(240));
+        let max_backoff_secs = self
+            .auto_wake_max_backoff_secs
+            .load(Ordering::Relaxed)
+            .clamp(60, 1800);
+        retry.retry_at = now
+            + Duration::seconds(
+                (5_i64 << retry.consecutive_failures.min(9)).min(max_backoff_secs),
+            );
     }
 
     pub(super) async fn note_agent_wake_started(&self, seat: &SeatInstance, op: &OperationRecord) {

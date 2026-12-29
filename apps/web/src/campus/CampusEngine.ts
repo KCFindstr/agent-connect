@@ -37,6 +37,7 @@ import { OutingDirector } from "./coins/OutingDirector";
 import { treatPerformance } from "./coins/treatChoreography";
 import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
 import { CameraController, type ScreenPoint } from "./CameraController";
+import { getDevicePref, onDevicePrefChange } from "../stores/devicePrefs";
 import { CharacterLayer, type DropMarker } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
 import {
@@ -47,7 +48,7 @@ import {
   resolveDropTarget,
   type DragLanding,
 } from "./dragLanding";
-import { TYPING_PAUSE_MS, advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
+import { TYPING_PAUSE_MS, advanceFrameDeadline, fpsCapOf, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer } from "./FurnitureLayer";
 import { furnitureActionFor } from "./functionalFurniture";
 import {
@@ -580,7 +581,12 @@ export class CampusEngine {
       document.addEventListener("input", onTextInput, { capture: true, passive: true });
       canvas.addEventListener("pointerdown", onCanvasActivity, { passive: true });
       canvas.addEventListener("wheel", onCanvasActivity, { passive: true });
+      const resync = (): void => {
+        if (!this.destroyed) this.applyScene();
+      };
       this.cleanups.push(
+        onDevicePrefChange("campus.maxSubagents", resync),
+        onDevicePrefChange("campus.showIdleSubagents", resync),
         this.camera.attachKeyboard(window, () => this.status === "ready", () => this.markRenderDirty(true)),
         this.attachHotkeys(),
         this.attachDprWatcher(),
@@ -1756,6 +1762,7 @@ export class CampusEngine {
       this.hoveredPodId,
       this.hoveredSeatId,
       this.unreadBySeat,
+      { max: getDevicePref("campus.maxSubagents"), showIdle: getDevicePref("campus.showIdleSubagents") },
     );
     const bellTag = this.bellTagItem();
     if (bellTag) items.push(bellTag);
@@ -2222,6 +2229,8 @@ export class CampusEngine {
       characterMotion: layers.characters.hasActiveMotion(),
       touchDevice: this.touchDevice,
       typing: this.touchDevice && !handling && nowMonoMs - this.lastTextInputMs < TYPING_PAUSE_MS,
+      fpsCap: fpsCapOf(getDevicePref("graphics.fpsCap")),
+      stopInBackground: getDevicePref("graphics.background") === "stop",
     });
     if (targetFps !== this.renderTargetFps) {
       this.renderTargetFps = targetFps;
@@ -2327,7 +2336,8 @@ export class CampusEngine {
   private tickCoins(elapsedS: number, frameMs: number | null, targetFps: number): void {
     const layers = this.layers;
     if (!layers) return;
-    if (frameMs !== null) this.frameLag.sample(frameMs, targetFps);
+    // Missing a rate above 60 is not lag.
+    if (frameMs !== null) this.frameLag.sample(frameMs, Math.min(targetFps, 60));
     this.mintCheckTimer += elapsedS;
     if (this.mintCheckTimer >= 1) {
       this.mintCheckTimer = 0;

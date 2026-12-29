@@ -30,6 +30,9 @@ pub struct ManagedWorktree {
     pub branch_ref: String,
     pub base_oid: String,
     pub created_at: String,
+    /// True when Agent Connect created `branch_ref` itself so merged cleanup can remove it
+    /// safely regardless of custom `worktree_branch_prefix` without touching user branches.
+    pub branch_created_by_app: bool,
 }
 
 fn row_to_worktree(row: &sqlx::sqlite::SqliteRow) -> ManagedWorktree {
@@ -43,6 +46,7 @@ fn row_to_worktree(row: &sqlx::sqlite::SqliteRow) -> ManagedWorktree {
         branch_ref: row.get("branch_ref"),
         base_oid: row.get("base_oid"),
         created_at: row.get("created_at"),
+        branch_created_by_app: row.get::<i64, _>("branch_created_by_app") != 0,
     }
 }
 
@@ -187,8 +191,9 @@ impl SqliteStore {
             .map_err(storage)?;
         sqlx::query(
             "INSERT INTO managed_worktrees (worktree_id, project_id, seat_id, repo_path,
-                repo_common_dir, worktree_path, branch_ref, base_oid, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                repo_common_dir, worktree_path, branch_ref, base_oid, created_at,
+                branch_created_by_app)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&worktree.worktree_id)
         .bind(&worktree.project_id)
@@ -199,6 +204,7 @@ impl SqliteStore {
         .bind(&worktree.branch_ref)
         .bind(&worktree.base_oid)
         .bind(&worktree.created_at)
+        .bind(i64::from(worktree.branch_created_by_app))
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
@@ -485,5 +491,68 @@ impl SqliteStore {
         .rows_affected();
         tx.commit().await.map_err(storage)?;
         Ok((leases, turns))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{sqlite::SqlitePoolOptions, Row};
+
+    #[tokio::test]
+    async fn migration_0014_backfills_managed_branch_case_sensitively() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE managed_worktrees (
+                worktree_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                seat_id TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                repo_common_dir TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                branch_ref TEXT NOT NULL,
+                base_oid TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                removed_at TEXT
+            );
+            INSERT INTO managed_worktrees VALUES
+                ('wt-lower', 'p1', 's1', '/repo', '/repo/.git', '/wt/1', 'refs/heads/acr/seat-1', 'abc', '2026-01-01T00:00:00Z', NULL),
+                ('wt-upper', 'p1', 's2', '/repo', '/repo/.git', '/wt/2', 'refs/heads/ACR/seat-2', 'abc', '2026-01-01T00:00:00Z', NULL),
+                ('wt-mixed', 'p1', 's3', '/repo', '/repo/.git', '/wt/3', 'refs/heads/Acr/seat-3', 'abc', '2026-01-01T00:00:00Z', NULL),
+                ('wt-other', 'p1', 's4', '/repo', '/repo/.git', '/wt/4', 'refs/heads/feat/seat-4', 'abc', '2026-01-01T00:00:00Z', NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/0014_worktree_managed_branch.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let rows = sqlx::query(
+            "SELECT worktree_id, branch_created_by_app FROM managed_worktrees ORDER BY worktree_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let results: Vec<(String, i64)> = rows
+            .into_iter()
+            .map(|r| (r.get("worktree_id"), r.get("branch_created_by_app")))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                ("wt-lower".into(), 1),
+                ("wt-mixed".into(), 0),
+                ("wt-other".into(), 0),
+                ("wt-upper".into(), 0),
+            ]
+        );
     }
 }

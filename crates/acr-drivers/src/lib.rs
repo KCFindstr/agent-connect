@@ -26,6 +26,7 @@ pub mod process_identity;
 pub mod protocol;
 mod provider_usage;
 pub mod registry;
+pub mod runtime_settings;
 pub mod tool_parser;
 pub mod trait_def;
 pub mod transport;
@@ -52,10 +53,13 @@ pub use protocol::{
     VerifiedLaunchPlan,
 };
 pub use registry::DriverRegistry;
+pub use runtime_settings::{
+    DriverRuntimeSettings, DriverRuntimeSettingsHandle, ProcessEnvPolicy,
+};
 pub use trait_def::{AgentDriver, DriverEventChannels, DriverSession, PromptFile};
 
 pub fn builtin_driver(harness: HarnessKind, executable: Option<PathBuf>) -> Arc<dyn AgentDriver> {
-    builtin_driver_with_peer_access(harness, executable, None)
+    builtin_driver_with_options(harness, executable, None, None)
 }
 
 pub fn builtin_driver_with_peer_access(
@@ -63,11 +67,26 @@ pub fn builtin_driver_with_peer_access(
     executable: Option<PathBuf>,
     peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
 ) -> Arc<dyn AgentDriver> {
+    builtin_driver_with_options(harness, executable, peer_read_access, None)
+}
+
+pub fn builtin_driver_with_options(
+    harness: HarnessKind,
+    executable: Option<PathBuf>,
+    peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
+    runtime_settings: Option<DriverRuntimeSettingsHandle>,
+) -> Arc<dyn AgentDriver> {
     match harness {
-        HarnessKind::Codex => Arc::new(match executable {
-            Some(path) => CodexDriver::new().with_executable_override(path),
-            None => CodexDriver::new(),
-        }),
+        HarnessKind::Codex => {
+            let mut driver = CodexDriver::new();
+            if let Some(path) = executable {
+                driver = driver.with_executable_override(path);
+            }
+            if let Some(settings) = runtime_settings {
+                driver = driver.with_runtime_settings(settings);
+            }
+            Arc::new(driver)
+        }
         HarnessKind::ClaudeCode => {
             let mut driver = ClaudeCodeDriver::new();
             if let Some(path) = executable {
@@ -75,6 +94,9 @@ pub fn builtin_driver_with_peer_access(
             }
             if let Some(registry) = peer_read_access {
                 driver = driver.with_peer_read_access(registry);
+            }
+            if let Some(settings) = runtime_settings {
+                driver = driver.with_runtime_settings(settings);
             }
             Arc::new(driver)
         }
@@ -86,6 +108,9 @@ pub fn builtin_driver_with_peer_access(
             if let Some(registry) = peer_read_access {
                 driver = driver.with_peer_read_access(registry);
             }
+            if let Some(settings) = runtime_settings {
+                driver = driver.with_runtime_settings(settings);
+            }
             Arc::new(driver)
         }
         HarnessKind::Grok => {
@@ -95,6 +120,9 @@ pub fn builtin_driver_with_peer_access(
             }
             if let Some(registry) = peer_read_access {
                 driver = driver.with_peer_read_access(registry);
+            }
+            if let Some(settings) = runtime_settings {
+                driver = driver.with_runtime_settings(settings);
             }
             Arc::new(driver)
         }
@@ -106,12 +134,20 @@ pub fn builtin_driver_with_peer_access(
 /// `ClaudeCodeDriver`, `GenericAcpDriver` for Antigravity ACP, and fail-closed `ByokApiDriver`)
 /// into `registry` (`P2.2`).
 pub fn register_builtin_drivers(registry: &mut DriverRegistry) -> Result<(), CoreError> {
-    register_builtin_drivers_with_peer_access(registry, None)
+    register_builtin_drivers_with_options(registry, None, None)
 }
 
 pub fn register_builtin_drivers_with_peer_access(
     registry: &mut DriverRegistry,
     peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
+) -> Result<(), CoreError> {
+    register_builtin_drivers_with_options(registry, peer_read_access, None)
+}
+
+pub fn register_builtin_drivers_with_options(
+    registry: &mut DriverRegistry,
+    peer_read_access: Option<crate::peer_access::PeerReadAccessRegistry>,
+    runtime_settings: Option<DriverRuntimeSettingsHandle>,
 ) -> Result<(), CoreError> {
     let drivers = [
         HarnessKind::Codex,
@@ -121,7 +157,14 @@ pub fn register_builtin_drivers_with_peer_access(
         HarnessKind::Byok,
     ]
     .into_iter()
-    .map(|harness| builtin_driver_with_peer_access(harness, None, peer_read_access.clone()))
+    .map(|harness| {
+        builtin_driver_with_options(
+            harness,
+            None,
+            peer_read_access.clone(),
+            runtime_settings.clone(),
+        )
+    })
     .collect();
     registry.register_batch(drivers).map_err(CoreError::from)
 }

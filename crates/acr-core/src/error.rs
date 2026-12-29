@@ -27,6 +27,8 @@ pub enum RejectionCode {
     AttachmentTooLarge,
     TooManyAttachments,
     AttachmentUnreadable,
+    /// The upload stopped before all of the file arrived.
+    AttachmentIncomplete,
     AttachmentStoreFull,
     FilesNotSteerable,
     CommandNotSteerable,

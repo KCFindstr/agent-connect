@@ -7,6 +7,7 @@ import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { chatEntryKey, isInactiveTimelineEntry } from "../../services/chatHistory";
+import { useDevicePref } from "../../stores/devicePrefs";
 import { PanelErrorBoundary, cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
@@ -57,6 +58,14 @@ const AWAY_FROM_BOTTOM_PX = 120;
 const TOP_LOAD_THRESHOLD_PX = 80;
 const TOP_LOAD_MIN_OVERFLOW_PX = 40;
 
+export type AutoScrollMode = "near" | "always" | "never";
+
+/** Whether new output pulls the view down: `never` only while a jump to the newest is under way. */
+export function followsNewOutput(mode: AutoScrollMode, nearBottom: boolean, jumpingToBottom: boolean): boolean {
+  if (mode === "always") return true;
+  return mode === "never" ? jumpingToBottom : nearBottom || jumpingToBottom;
+}
+
 export interface ResizeAutoFollowInput {
   prevMaxScrollTop: number;
   scrollHeight: number;
@@ -67,6 +76,8 @@ export interface ResizeAutoFollowInput {
   loadingOlder: boolean;
   nearBottom: boolean;
   jumpingToBottom: boolean;
+  /** Follow rule from settings; `near` when left out. */
+  autoScroll?: AutoScrollMode;
 }
 
 /** Decide whether a timeline/scroller resize should pin the viewport to the new bottom. */
@@ -74,7 +85,7 @@ export function shouldAutoFollowOnResize(input: ResizeAutoFollowInput): boolean 
   const nextMaxScrollTop = Math.max(0, input.scrollHeight - input.clientHeight);
   if (nextMaxScrollTop <= input.prevMaxScrollTop) return false;
   if (!input.hasContent || input.holdScroll || input.loadingOlder) return false;
-  if (!input.nearBottom && !input.jumpingToBottom) return false;
+  if (!followsNewOutput(input.autoScroll ?? "near", input.nearBottom, input.jumpingToBottom)) return false;
   return nextMaxScrollTop - input.scrollTop > 0;
 }
 
@@ -159,7 +170,7 @@ const TimelineRow = memo(
         {quotaResume && !embedsQuotaResume ? (
           <div className="flex max-w-[92%] flex-col gap-1.5 self-start">
             {body}
-            <QuotaResumeNotice quotaResume={quotaResume} onToggle={onSetQuotaResume} />
+            <QuotaResumeNotice quotaResume={quotaResume} seatId={(item.kind === "entry" ? ("seatId" in item.entry ? item.entry.seatId : null) : item.entries[0]?.seatId) ?? richContext?.seatId} onToggle={onSetQuotaResume} />
           </div>
         ) : (
           body
@@ -196,6 +207,9 @@ export function ChatTimeline({
   pendingSince = null,
 }: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
+  const autoScroll = useDevicePref("chat.autoScroll");
+  const autoScrollRef = useRef(autoScroll);
+  autoScrollRef.current = autoScroll;
   const reducedMotion = useReducedMotion();
   const logRef = useRef<HTMLDivElement | null>(null);
   const [logNode, setLogNode] = useState<HTMLDivElement | null>(null);
@@ -353,6 +367,7 @@ export function ChatTimeline({
           loadingOlder: loadingOlderRef.current,
           nearBottom: nearBottomStateRef.current.current,
           jumpingToBottom: jumpingToBottomRef.current,
+          autoScroll: autoScrollRef.current,
         });
         lastMaxScrollTopRef.current = nextMaxScrollTop;
         if (follow) {
@@ -519,7 +534,7 @@ export function ChatTimeline({
       setIsAwayFromBottom(dist > AWAY_FROM_BOTTOM_PX);
       return;
     }
-    if (!isInitial && !nearBottomRef.current && !jumpingToBottomRef.current) {
+    if (!isInitial && !followsNewOutput(autoScroll, nearBottomRef.current, jumpingToBottomRef.current)) {
       lastScrolledIdRef.current = scrollAnchorId;
       return;
     }
@@ -531,14 +546,14 @@ export function ChatTimeline({
       setIsAwayFromBottom(false);
       setUnreadWhileAway(0);
     }
-  }, [scrollAnchorId, holdScroll, reducedMotion, nearBottomRef, scrollToBottom]);
+  }, [scrollAnchorId, holdScroll, reducedMotion, autoScroll, nearBottomRef, scrollToBottom]);
 
   useEffect(() => {
-    if (!pendingSince || holdScroll || (!nearBottomRef.current && !jumpingToBottomRef.current)) return;
+    if (!pendingSince || holdScroll || !followsNewOutput(autoScroll, nearBottomRef.current, jumpingToBottomRef.current)) return;
     const scroller = findScrollContainer(logRef.current);
     if (!scroller) return;
     scrollToBottom(scroller, reducedMotion);
-  }, [pendingSince, holdScroll, reducedMotion, nearBottomRef, scrollToBottom]);
+  }, [pendingSince, holdScroll, reducedMotion, autoScroll, nearBottomRef, scrollToBottom]);
 
   const handleJumpToBottom = useCallback(() => {
     const scroller = findScrollContainer(logRef.current);

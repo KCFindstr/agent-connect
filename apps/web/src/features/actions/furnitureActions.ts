@@ -1,6 +1,6 @@
 import { furnitureActionFor, type FurnitureActionId } from "../../campus/functionalFurniture";
 import { translateCurrent } from "../../i18n";
-import { useUiStore } from "../../stores";
+import { cliSettingsTab, useUiStore } from "../../stores";
 import { LIGHTING_MOODS, pushToast } from "../../ui";
 
 /** What clicking functional decor opens (see `campus/functionalFurniture.ts`). */
@@ -8,6 +8,8 @@ export function runFurnitureAction(action: FurnitureActionId): void {
   const ui = useUiStore.getState();
   switch (action) {
     case "harnesses":
+      ui.setSettingsOpen(true, cliSettingsTab(null));
+      return;
     case "companion":
     case "appearance":
       ui.setSettingsOpen(true, action);

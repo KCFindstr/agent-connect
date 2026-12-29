@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-artifact-versions"
+description = "Enables the list_artifact_versions command without any pre-configured scope."
+commands.allow = ["list_artifact_versions"]
+
+[[permission]]
+identifier = "deny-list-artifact-versions"
+description = "Denies the list_artifact_versions command without any pre-configured scope."
+commands.deny = ["list_artifact_versions"]

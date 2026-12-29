@@ -4,7 +4,7 @@ import { PlugZap } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
-import { healthFor, launchRejectionText, useHarnessHealth, useUiStore } from "../../stores";
+import { cliSettingsTab, healthFor, launchRejectionText, useHarnessHealth, useUiStore } from "../../stores";
 import { GuildButton } from "../../ui";
 import { HarnessSignInControls } from "./HarnessHealthList";
 
@@ -33,7 +33,7 @@ export function LaunchRejectionNote({ seat, action = true }: LaunchRejectionNote
       <div className="flex flex-wrap items-center gap-1.5">
         {signedOut ? <HarnessSignInControls harness={seat.harness} prominent /> : null}
         {action ? (
-          <GuildButton size="xs" variant="sky" leadingIcon={<PlugZap />} onClick={() => useUiStore.getState().setSettingsOpen(true, "harnesses")}>
+          <GuildButton size="xs" variant="sky" leadingIcon={<PlugZap />} onClick={() => useUiStore.getState().setSettingsOpen(true, cliSettingsTab(seat.harness))}>
             {t("harness.launch.openHealth")}
           </GuildButton>
         ) : null}

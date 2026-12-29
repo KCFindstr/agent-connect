@@ -36,7 +36,12 @@ pub(super) fn normalize(
         }
         ClaudeInboundControlBody::CanUseTool {
             tool_name, input, ..
-        } if claude_can_use_tool_attachment_read_allowed(state, &tool_name, &input) => {
+        } if claude_can_use_tool_attachment_read_allowed(
+            state,
+            &fence.seat_id,
+            &tool_name,
+            &input,
+        ) => {
             if !state.record_seen_control_request(native_id) {
                 return Ok(out);
             }

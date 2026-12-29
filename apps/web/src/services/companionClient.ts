@@ -1,4 +1,4 @@
-import { MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
+import { MAX_CLIENT_LOG_ENTRIES, MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
 import type { ActionRun, HistoryPage, ProjectAction } from "@acr/shared-types";
 import { detectExternalHtmlUrls, isActionRun, isActionRunPage, isProjectActionList, isApprovalModeOutcome, isCompanionProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains, isWakePromptTemplateList } from "./wireGuards";
 /**
@@ -56,7 +56,14 @@ import {
   isApprovalHistoryPage,
   isArtifactMentionList,
   isBuildUndoEntry,
+  isArtifactVersionList,
   isBtwCancelResult,
+  isBtwUpdatedEvent,
+  isCliEnvList,
+  isDevLogPage,
+  isQuotaResetsList,
+  isSettingSpecList,
+  isUseQuotaResetResult,
   isBtwStartResult,
   isCompletionCandidateList,
   isCustomPersona,
@@ -246,6 +253,9 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   harnessSignIn: false,
   harnessExecutablePath: false,
   btwQuestion: false,
+  devLog: false,
+  quotaResets: false,
+  artifactPinning: false,
   runtimeDetail: "summary",
 });
 
@@ -355,6 +365,9 @@ export function createCompanionClient(): DaemonClient {
     get settingsEdit() { return desktopAccessAvailable; },
     get harnessSignIn() { return desktopAccessAvailable; },
     get harnessExecutablePath() { return desktopAccessAvailable; },
+    get devLog() { return desktopAccessAvailable; },
+    get quotaResets() { return desktopAccessAvailable; },
+    get artifactPinning() { return desktopAccessAvailable; },
     get windowFullscreen() { return desktopAccessAvailable && browserFullscreenSupported(); },
     get desktopNotifications() { return browserNotificationsSupported(); },
     get keepAwake() { return desktopAccessAvailable && keepAwakeAvailable; },
@@ -431,7 +444,7 @@ export function createCompanionClient(): DaemonClient {
     const basePath = resolvePath(template, params);
     const queryString = query?.toString() ?? "";
     const path = queryString ? `${basePath}?${queryString}` : basePath;
-    return companionRequest({ method, path, body, validate, expectedDaemonEpoch });
+    return companionRequest({ method, path, route: template, body, validate, expectedDaemonEpoch });
   }
 
   const queueEpoch = (): number => {
@@ -955,9 +968,9 @@ export function createCompanionClient(): DaemonClient {
     method: "GET" | "POST", path: string, validate: Guard<T>,
     attachment?: { name: string; bytes: Uint8Array }, attachmentResponse = false,
   ): Promise<T> => {
-    // A stored file cannot change within one daemon run (the response names its run), so reading one goes on
-    // through a dropped socket instead of throwing away a slow download. Writes stay with their scope.
-    const currentScope = (): number => (attachmentResponse ? contentScope : scopeGen);
+    // A stored file cannot change within one daemon run (the response names its run), so a slow download or upload
+    // goes on through a dropped socket instead of being thrown away. Other writes stay with their scope.
+    const currentScope = (): number => (attachmentResponse || attachment ? contentScope : scopeGen);
     const expectedDaemonEpoch =
       lastSnapshotEpoch ?? (attachmentResponse ? acceptedEpochFloor : null) ?? (await fetchGuardedSnapshot()).daemonEpoch;
     const generation = currentScope();
@@ -1218,27 +1231,22 @@ export function createCompanionClient(): DaemonClient {
         { params: { seatId }, body: { operationId, enabled } },
         isSetQuotaResumeResponse,
       ),
-    startBtwQuestion: (seatId, prompt) =>
+    startBtwQuestion: (seatId, request) =>
       send(
         "POST /api/v1/seats/:seatId/btw",
         {
           params: { seatId },
           body: {
-            prompt,
+            ...request,
             expectedDaemonEpoch: lastSnapshotEpoch ?? undefined,
           },
         },
         isBtwStartResult,
       ),
-    cancelBtwQuestion: (btwId) =>
-      send(
-        "POST /api/v1/btw/:btwId/cancel",
-        {
-          params: { btwId },
-          body: {},
-        },
-        isBtwCancelResult,
-      ),
+    readBtw: (btwId) => send("GET /api/v1/btw/:btwId", { params: { btwId } }, isBtwUpdatedEvent),
+    closeBtw: (btwId) => send("POST /api/v1/btw/:btwId/close", { params: { btwId } }, isNoContent),
+    cancelBtwQuestion: (btwId, turn) =>
+      send("POST /api/v1/btw/:btwId/cancel", { params: { btwId }, body: turn === undefined ? {} : { turn } }, isBtwCancelResult),
     listPromptPredictionCapabilities: () => send("GET /api/v1/prompt-predictions", {}, isPromptPredictionCapabilityList),
     predictNextPrompt: (seatId, turnId) =>
       send(
@@ -1362,7 +1370,7 @@ export function createCompanionClient(): DaemonClient {
       );
       return res.deleted;
     },
-    pickDirectory: () => unsupported(TRANSPORT, "Folder dialog"),
+    pickHostPath: () => unsupported(TRANSPORT, "Path dialog"),
     removeWorktree: (request) =>
       desktopAccessAvailable
         ? send(
@@ -1442,11 +1450,11 @@ export function createCompanionClient(): DaemonClient {
       if (options?.limit != null) query.set("limit", String(options.limit));
       return send("GET /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, query }, isWhiteboardPostsPage);
     },
-    readWhiteboardArtifact: (projectId, artifactId) => {
+    readWhiteboardArtifact: (projectId, artifactId, version) => {
       if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Artifact preview");
       return attachmentCall(
         "GET",
-        `/api/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}`,
+        `/api/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}${version === undefined ? "" : `?version=${version}`}`,
         (item): item is { mime: string; bytes: Uint8Array } =>
           isRecord(item) && typeof item.mime === "string" && item.bytes instanceof Uint8Array && item.bytes.length <= 25 * 1024 * 1024,
         undefined,
@@ -1511,6 +1519,20 @@ export function createCompanionClient(): DaemonClient {
       refreshWhiteboard(request.projectId);
       return artifact;
     },
+    setArtifactPinned: async (projectId, artifactId, pinned) => {
+      if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Artifact pinning");
+      const artifact = await send(
+        "POST /api/v1/projects/:projectId/artifacts/:artifactId/pinned",
+        { params: { projectId, artifactId }, body: { pinned } },
+        isWhiteboardArtifact,
+      );
+      refreshWhiteboard(projectId);
+      return artifact;
+    },
+    listArtifactVersions: (projectId, artifactId) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/projects/:projectId/artifacts/:artifactId/versions", { params: { projectId, artifactId } }, isArtifactVersionList)
+        : unsupported(TRANSPORT, "Artifact versions"),
     registerInlineHtmlPreview: (request) => {
       if (UTF8_ENCODER.encode(request.html).length > MAX_INLINE_HTML_BYTES) {
         return Promise.reject(
@@ -1759,16 +1781,10 @@ export function createCompanionClient(): DaemonClient {
             isNoContent,
           )
         : unsupported(TRANSPORT, "Project Pod abandonment"),
-    completeHostPath: (prefix, mode = "directories") => {
+    completeHostPath: (prefix, mode) => {
       if (!desktopAccessAvailable) return Promise.resolve({ separator: "/", homeDir: null, entries: [] });
       const query = new URLSearchParams({ prefix, mode });
       return send("GET /api/v1/fs/complete", { query }, isHostPathCompletion);
-    },
-    completeLocalPath: async (prefix) => {
-      if (!desktopAccessAvailable) return [];
-      const query = new URLSearchParams({ prefix, mode: "directories" });
-      const result = await send("GET /api/v1/fs/complete", { query }, isHostPathCompletion);
-      return result.entries.map((entry) => entry.path);
     },
     relocateSeat: (request) =>
       desktopAccessAvailable
@@ -1807,6 +1823,39 @@ export function createCompanionClient(): DaemonClient {
       desktopAccessAvailable
         ? send("POST /api/v1/settings/desktop", { body: settings }, isGuildSettings)
         : unsupported(TRANSPORT, "Settings changes"),
+    listSettingSpecs: () => send("GET /api/v1/setting-specs", {}, isSettingSpecList),
+    patchSettings: (request) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/settings/patch", { body: request }, isGuildSettings)
+        : unsupported(TRANSPORT, "Settings changes"),
+    listCliEnv: (harness) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/harnesses/:harness/env", { params: { harness } }, isCliEnvList)
+        : unsupported(TRANSPORT, "CLI environment variables"),
+    setCliEnv: (harness, name, value) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/harnesses/:harness/env", { params: { harness }, body: { name, value } }, isCliEnvList)
+        : unsupported(TRANSPORT, "CLI environment variables"),
+    removeCliEnv: (harness, name) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/harnesses/:harness/env/remove", { params: { harness }, body: { name } }, isCliEnvList)
+        : unsupported(TRANSPORT, "CLI environment variables"),
+    listQuotaResets: (refresh) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/quota-resets", { query: historySearch({ refresh }) }, isQuotaResetsList)
+        : unsupported(TRANSPORT, "Usage-limit resets"),
+    consumeQuotaReset: (request) =>
+      desktopAccessAvailable
+        ? send("POST /api/v1/quota-resets/use", { body: request }, isUseQuotaResetResult)
+        : unsupported(TRANSPORT, "Usage-limit resets"),
+    readDevLog: (query) =>
+      desktopAccessAvailable
+        ? send("GET /api/v1/dev-log", { query: historySearch({ ...query }) }, isDevLogPage)
+        : unsupported(TRANSPORT, "Developer log"),
+    clearDevLog: () =>
+      desktopAccessAvailable ? send("POST /api/v1/dev-log/clear", {}, isNoContent) : unsupported(TRANSPORT, "Developer log"),
+    reportClientLog: (entries) =>
+      send("POST /api/v1/dev-log/report", { body: { entries: entries.slice(0, MAX_CLIENT_LOG_ENTRIES) } }, isNoContent),
     listWakePrompts: (locale) =>
       send(
         "GET /api/v1/wake-prompts",

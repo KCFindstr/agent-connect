@@ -323,8 +323,10 @@ function emitDraftsChanged(): void {
   for (const listener of listeners) listener();
 }
 
-/** `surface` keeps the quick prompt apart from the panel of the same agent. */
-export function draftKey(surface: "panel" | "quick", target: DispatchTarget): string {
+export type ComposerSurface = "panel" | "quick" | "btw";
+
+/** `surface` keeps the quick prompt and the side chat apart from the panel of the same agent. */
+export function draftKey(surface: ComposerSurface, target: DispatchTarget): string {
   return `${surface}:${JSON.stringify(target)}`;
 }
 

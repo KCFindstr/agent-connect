@@ -1,4 +1,4 @@
-/** In-app update status, manual check trigger, background download progress, auto-download toggle, and safe restart flow. */
+/** In-app update status, manual check trigger, background download progress, and safe restart flow. */
 import type { UpdateCheckResult, UpdateUnavailableReason } from "@acr/shared-types";
 import { AlertTriangle, ArrowUpCircle, CheckCircle2, CloudOff, Download, ExternalLink, RefreshCw, RotateCcw } from "lucide-react";
 import type { ReactElement } from "react";
@@ -7,16 +7,10 @@ import { useI18n } from "../../i18n";
 import type { Locale, TranslateFn } from "../../i18n";
 import { openExternalUrl } from "../../services/externalLinks";
 import { normalizeTrustedReleaseUrl, resolveReleasePageUrl, resolveUpdateActionUrl } from "../../services/updater";
-import {
-  CHECK_INTERVAL_OPTIONS,
-  DEFAULT_CHECK_INTERVAL_HOURS,
-  parseCheckIntervalHours,
-  useGuildStore,
-  useUpdateStore,
-} from "../../stores";
-import type { UpdateCheckIntervalHours, UpdateInstallPhase } from "../../stores";
+import { useGuildStore, useUpdateStore } from "../../stores";
+import type { UpdateInstallPhase } from "../../stores";
 import type { BadgeVariant, ToneName } from "../../ui";
-import { GuildBadge, GuildButton, GuildMeter, GuildToggle, cx, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, GuildMeter, cx, pushToast } from "../../ui";
 import { SettingsSection } from "./SettingsSection";
 
 function formatShortTimestamp(iso: string | undefined, locale: string): string | null {
@@ -82,9 +76,6 @@ function statusBadgeProps(
 export interface AppUpdateSectionViewProps {
   currentVersion: string;
   canCheckUpdates: boolean;
-  autoCheckEnabled: boolean;
-  autoDownloadEnabled?: boolean;
-  checkIntervalHours?: UpdateCheckIntervalHours;
   checking: boolean;
   result: UpdateCheckResult | null;
   downloadPhase?: UpdateInstallPhase;
@@ -97,9 +88,6 @@ export interface AppUpdateSectionViewProps {
   locale: Locale;
   t: TranslateFn;
   onCheckForUpdates: () => void;
-  onToggleAutoCheck: (enabled: boolean) => void;
-  onToggleAutoDownload?: (enabled: boolean) => void;
-  onChangeCheckInterval?: (hours: UpdateCheckIntervalHours) => void;
   onDownloadUpdate?: () => void;
   onInstallUpdate?: () => void;
   onOpenTrustedUrl: (rawUrl: string | null) => void;
@@ -108,9 +96,6 @@ export interface AppUpdateSectionViewProps {
 export function AppUpdateSectionView({
   currentVersion,
   canCheckUpdates,
-  autoCheckEnabled,
-  autoDownloadEnabled = true,
-  checkIntervalHours = DEFAULT_CHECK_INTERVAL_HOURS,
   checking,
   result,
   downloadPhase = "idle",
@@ -123,9 +108,6 @@ export function AppUpdateSectionView({
   locale,
   t,
   onCheckForUpdates,
-  onToggleAutoCheck,
-  onToggleAutoDownload,
-  onChangeCheckInterval,
   onDownloadUpdate,
   onInstallUpdate,
   onOpenTrustedUrl,
@@ -354,55 +336,6 @@ export function AppUpdateSectionView({
         </div>
       ) : null}
 
-      {canCheckUpdates ? (
-        <div className="flex flex-col gap-2.5 border-t border-dashed border-gold/40 pt-2.5">
-          <GuildToggle
-            tone="mint"
-            size="sm"
-            checked={autoCheckEnabled}
-            onChange={onToggleAutoCheck}
-            label={t("about.updates.autoCheck")}
-            description={t("about.updates.autoCheckDesc")}
-          />
-          {autoCheckEnabled && onChangeCheckInterval ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 pl-0.5">
-              <div className="min-w-0 flex-1">
-                <label
-                  htmlFor="acr-update-check-interval"
-                  className="block text-[12.5px] font-bold text-ink"
-                >
-                  {t("about.updates.checkInterval")}
-                </label>
-                <p className="text-[11.5px] leading-snug text-ink-muted">
-                  {t("about.updates.checkIntervalDesc")}
-                </p>
-              </div>
-              <select
-                id="acr-update-check-interval"
-                value={String(checkIntervalHours)}
-                onChange={(e) => onChangeCheckInterval(parseCheckIntervalHours(e.target.value))}
-                className="shrink-0 rounded-lg border border-gold/55 bg-parchment px-2.5 py-1 text-[12px] font-bold text-ink shadow-xs focus:border-mint focus:outline-none"
-              >
-                {CHECK_INTERVAL_OPTIONS.map((hours) => (
-                  <option key={hours} value={String(hours)}>
-                    {t(`about.updates.checkInterval.${hours}`)}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : null}
-          {onToggleAutoDownload ? (
-            <GuildToggle
-              tone="mint"
-              size="sm"
-              checked={autoDownloadEnabled}
-              onChange={onToggleAutoDownload}
-              label={t("about.updates.autoDownload")}
-              description={t("about.updates.autoDownloadDesc")}
-            />
-          ) : null}
-        </div>
-      ) : null}
     </SettingsSection>
   );
 }
@@ -422,9 +355,6 @@ export function AppUpdateSection({ currentVersion }: AppUpdateSectionProps): Rea
         (rt.backgroundTasks?.some((task) => task.status === "running") ?? false),
     ).length;
   });
-  const autoCheckEnabled = useUpdateStore((state) => state.autoCheckEnabled);
-  const autoDownloadEnabled = useUpdateStore((state) => state.autoDownloadEnabled);
-  const checkIntervalHours = useUpdateStore((state) => state.checkIntervalHours);
   const checking = useUpdateStore((state) => state.checking);
   const result = useUpdateStore((state) => state.result);
   const downloadPhase = useUpdateStore((state) => state.downloadPhase);
@@ -433,9 +363,6 @@ export function AppUpdateSection({ currentVersion }: AppUpdateSectionProps): Rea
   const totalBytes = useUpdateStore((state) => state.totalBytes);
   const downloadError = useUpdateStore((state) => state.downloadError);
   const recheckError = useUpdateStore((state) => state.recheckError);
-  const setAutoCheckEnabled = useUpdateStore((state) => state.setAutoCheckEnabled);
-  const setAutoDownloadEnabled = useUpdateStore((state) => state.setAutoDownloadEnabled);
-  const setCheckIntervalHours = useUpdateStore((state) => state.setCheckIntervalHours);
   const checkForUpdates = useUpdateStore((state) => state.checkForUpdates);
   const downloadUpdate = useUpdateStore((state) => state.downloadUpdate);
   const installUpdate = useUpdateStore((state) => state.installUpdate);
@@ -455,9 +382,6 @@ export function AppUpdateSection({ currentVersion }: AppUpdateSectionProps): Rea
     <AppUpdateSectionView
       currentVersion={currentVersion}
       canCheckUpdates={canCheckUpdates}
-      autoCheckEnabled={autoCheckEnabled}
-      autoDownloadEnabled={autoDownloadEnabled}
-      checkIntervalHours={checkIntervalHours}
       checking={checking}
       result={result}
       downloadPhase={downloadPhase}
@@ -470,9 +394,6 @@ export function AppUpdateSection({ currentVersion }: AppUpdateSectionProps): Rea
       locale={locale}
       t={t}
       onCheckForUpdates={() => void checkForUpdates({ source: "manual" })}
-      onToggleAutoCheck={setAutoCheckEnabled}
-      onToggleAutoDownload={setAutoDownloadEnabled}
-      onChangeCheckInterval={setCheckIntervalHours}
       onDownloadUpdate={() => void downloadUpdate()}
       onInstallUpdate={() => void installUpdate()}
       onOpenTrustedUrl={openTrustedUrl}

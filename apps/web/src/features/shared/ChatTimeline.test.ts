@@ -50,6 +50,24 @@ export function runChatTimelineTests(): { passed: number } {
   );
   passed += 1;
 
+  assert(
+    shouldAutoFollowOnResize(baseInput({ nearBottom: false, scrollTop: 320, autoScroll: "always" })),
+    "Always follows even after the user scrolled away",
+  );
+  assert(
+    !shouldAutoFollowOnResize(baseInput({ autoScroll: "never" })),
+    "Never follows by itself, even near the bottom",
+  );
+  assert(
+    shouldAutoFollowOnResize(baseInput({ autoScroll: "never", jumpingToBottom: true })),
+    "A jump to the newest still carries on when following is off",
+  );
+  assert(
+    !shouldAutoFollowOnResize(baseInput({ autoScroll: "always", holdScroll: true })),
+    "Always still yields to a focused approval",
+  );
+  passed += 1;
+
   // 3. Respects focused inline approvals (`holdScroll`) and older-page loading/anchoring.
   assert(
     !shouldAutoFollowOnResize(baseInput({ holdScroll: true })),

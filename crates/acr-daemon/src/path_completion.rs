@@ -339,41 +339,18 @@ fn complete_rich_inner(
     }
 }
 
-/// Legacy flat string completion (used by Tauri `complete_local_path` and `RepoPathInput`).
-pub fn complete(prefix: &str) -> Vec<String> {
-    if prefix.trim().is_empty() {
-        return Vec::new();
-    }
-    complete_rich(prefix, PathCompleteMode::Directories)
-        .entries
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect()
-}
-
-/// Flat string completion that also supports empty-prefix bootstrap and file mode.
-pub fn complete_with_mode(prefix: &str, mode: PathCompleteMode) -> Vec<String> {
-    let sep = std::path::MAIN_SEPARATOR;
-    complete_rich(prefix, mode)
-        .entries
-        .into_iter()
-        .map(|entry| {
-            if mode == PathCompleteMode::Files
-                && entry.kind == PathEntryKind::Dir
-                && !entry.path.ends_with(sep)
-            {
-                format!("{}{}", entry.path, sep)
-            } else {
-                entry.path
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn complete(prefix: &str) -> Vec<String> {
+        complete_rich(prefix, PathCompleteMode::Directories)
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
+    }
 
     #[test]
     fn lists_only_matching_directories_and_caps_results() {

@@ -42,6 +42,14 @@ fn storage(error: sqlx::Error) -> CoreError {
     CoreError::Storage(error.to_string())
 }
 
+/// [`unreadable`] for the user, with the step and the real cause in the log.
+pub(crate) fn unreadable_at<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> CoreError {
+    move |error| {
+        tracing::warn!(step, %error, "attachment could not be read");
+        unreadable()
+    }
+}
+
 fn is_digest(name: &str) -> bool {
     name.len() == 64
         && name
@@ -56,7 +64,7 @@ fn private_dir(path: &Path) -> CoreResult<()> {
         reject_symlink_or_reparse_ancestors_existing(parent).map_err(|_| unreadable())?;
     }
     if !path.is_dir() {
-        acr_drivers::process::create_owner_only_dir(path).map_err(|_| unreadable())?;
+        acr_drivers::process::create_owner_only_dir(path).map_err(unreadable_at("create folder"))?;
     }
     reject_symlink_or_reparse_ancestors_existing(path).map_err(|_| unreadable())?;
     let meta = fs::symlink_metadata(path).map_err(|_| unreadable())?;
@@ -81,10 +89,10 @@ fn new_private_file(path: &Path, bytes: &[u8], read_only: bool) -> CoreResult<()
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(if read_only { 0o400 } else { 0o600 });
     }
-    let mut file = options.open(path).map_err(|_| unreadable())?;
+    let mut file = options.open(path).map_err(unreadable_at("create file"))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|_| unreadable())?;
+        .map_err(unreadable_at("write file"))?;
     #[cfg(windows)]
     if read_only {
         let mut permissions = file.metadata().map_err(|_| unreadable())?.permissions();
@@ -100,9 +108,10 @@ fn read_blob(root: &Path, sha: &str, size: u64) -> CoreResult<Vec<u8>> {
         return Err(unreadable());
     }
     let path = root.join(sha);
-    let bytes = read_no_follow_bounded(&path, FILE_LIMIT).map_err(|_| unreadable())?;
+    let max_read = FILE_LIMIT.max(usize::try_from(size).unwrap_or(FILE_LIMIT));
+    let bytes = read_no_follow_bounded(&path, max_read).map_err(unreadable_at("read stored file"))?;
     if bytes.len() as u64 != size || hex::encode(Sha256::digest(&bytes)) != sha {
-        return Err(unreadable());
+        return Err(unreadable_at("check stored file")("its content changed"));
     }
     Ok(bytes)
 }
@@ -157,7 +166,7 @@ fn remove_blob(root: &Path, sha: &str) -> CoreResult<()> {
     match result {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(unreadable()),
+        Err(error) => Err(unreadable_at("remove stored file")(error)),
     }
 }
 
@@ -217,6 +226,72 @@ impl AttachmentStore {
         self.root.join("blobs")
     }
 
+    pub(crate) fn artifact_reads_dir(&self) -> PathBuf {
+        self.root.join("artifacts")
+    }
+
+    /// Stages a read-only local copy of a binary whiteboard artifact under
+    /// `<attachment_root>/artifacts/<artifact_id>-v<version>-<sha12>/<staged_name>` so agents can
+    /// inspect images and other binary artifacts without ever receiving access to `blobs_dir` or
+    /// daemon secrets (`0caaaec8`).
+    pub(crate) async fn stage_artifact_copy(
+        &self,
+        store: &SqliteStore,
+        artifact_id: &str,
+        version: u32,
+        sha256: &str,
+        source_rel_path: &str,
+        bytes: Vec<u8>,
+    ) -> CoreResult<PathBuf> {
+        acr_core::ids::validate_single_component_id("artifact_id", artifact_id)
+            .map_err(|_| unreadable())?;
+        if version == 0 || !is_digest(sha256) {
+            return Err(unreadable());
+        }
+        let _guard = self.gate.lock().await;
+        self.ensure_outside_projects(store).await?;
+        let parent = self.artifact_reads_dir();
+        private_dir(&self.root)?;
+        private_dir(&parent)?;
+        let dir_name = format!("{artifact_id}-v{version}-{}", &sha256[..12]);
+        let dir = parent.join(dir_name);
+        let raw_name = source_rel_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("artifact");
+        let clean = cleaned_name(raw_name);
+        let sha_owned = sha256.to_owned();
+        tokio::task::spawn_blocking(move || {
+            private_dir(&dir)?;
+            let file_name = staged_name(&clean, &bytes);
+            let path = dir.join(file_name);
+            let expected_size = bytes.len() as u64;
+            let bound = bytes.len().max(FILE_LIMIT);
+            if path.exists() {
+                let existing = read_no_follow_bounded(&path, bound).map_err(|_| unreadable())?;
+                if existing.len() as u64 != expected_size
+                    || hex::encode(Sha256::digest(&existing)) != sha_owned
+                {
+                    return Err(unreadable());
+                }
+            } else {
+                new_private_file(&path, &bytes, true)?;
+            }
+            let path = acr_core::artifact_fs::normalize_windows_verbatim_prefix(&path)
+                .map_err(|_| unreadable())?;
+            if path.to_str().is_none_or(|path| {
+                path.chars()
+                    .any(|ch| ch.is_control() || acr_core::redaction::is_bidi_override(ch))
+            }) {
+                return Err(unreadable());
+            }
+            Ok(path)
+        })
+        .await
+        .map_err(|_| unreadable())?
+    }
+
     async fn add(
         &self,
         store: &SqliteStore,
@@ -224,14 +299,40 @@ impl AttachmentStore {
         name: &str,
         bytes: Vec<u8>,
     ) -> CoreResult<PromptAttachment> {
+        let settings = store.load_guild_settings().await.ok();
         let cap = if !principal.has_desktop_authority() {
-            REMOTE_FILE_LIMIT
+            settings
+                .as_ref()
+                .map(|s| {
+                    (s.effective_u64("limits.attachmentRemoteMb", None).clamp(5, 250)
+                        * 1024
+                        * 1024) as usize
+                })
+                .unwrap_or(REMOTE_FILE_LIMIT)
         } else {
-            FILE_LIMIT
+            settings
+                .as_ref()
+                .map(|s| {
+                    (s.effective_u64("limits.attachmentLocalMb", None).clamp(5, 250) * 1024 * 1024)
+                        as usize
+                })
+                .unwrap_or(FILE_LIMIT)
         };
         if bytes.len() > cap {
             return Err(too_large());
         }
+        let store_limit = if self.limit == STORE_BYTES_LIMIT {
+            settings
+                .as_ref()
+                .map(|s| {
+                    (s.effective_f64("limits.attachmentTotalGb", None)
+                        .clamp(0.25, 50.0)
+                        * (1024.0 * 1024.0 * 1024.0)) as u64
+                })
+                .unwrap_or(STORE_BYTES_LIMIT)
+        } else {
+            self.limit
+        };
         let _guard = self.gate.lock().await;
         let root = self.blobs();
         self.ensure_outside_projects(store).await?;
@@ -274,7 +375,7 @@ impl AttachmentStore {
         let evictions = if exists {
             Vec::new()
         } else {
-            self.make_room(&mut tx, file.size_bytes).await?
+            self.make_room(&mut tx, file.size_bytes, store_limit).await?
         };
         tx.commit().await.map_err(storage)?;
         for evicted in evictions {
@@ -285,13 +386,16 @@ impl AttachmentStore {
         let worker_sha = sha.clone();
         let size = file.size_bytes;
         tokio::task::spawn_blocking(move || {
-            if read_blob(&worker_root, &worker_sha, size).is_ok() {
+            if destination.exists() && read_blob(&worker_root, &worker_sha, size).is_ok() {
                 return Ok(());
             }
             let staged = worker_root.join(format!("upload-{}", Uuid::new_v4()));
             let result = new_private_file(&staged, &bytes, false)
                 .and_then(|()| remove_blob(&worker_root, &worker_sha))
-                .and_then(|()| acr_core::artifact_fs::publish_file_durable(&staged, &destination))
+                .and_then(|()| {
+                    acr_core::artifact_fs::publish_file_durable(&staged, &destination)
+                        .map_err(unreadable_at("store file"))
+                })
                 .and_then(|_| read_blob(&worker_root, &worker_sha, size).map(|_| ()));
             let _ = fs::remove_file(&staged);
             result.map_err(|_| unreadable())
@@ -323,13 +427,14 @@ impl AttachmentStore {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         incoming: u64,
+        limit: u64,
     ) -> CoreResult<Vec<String>> {
         let total: i64 =
             sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM prompt_attachment_blobs")
                 .fetch_one(&mut **tx)
                 .await
                 .map_err(storage)?;
-        let needed = (total as u64 + incoming).saturating_sub(self.limit);
+        let needed = (total as u64 + incoming).saturating_sub(limit);
         if needed == 0 {
             return Ok(Vec::new());
         }
@@ -456,17 +561,48 @@ impl AttachmentStore {
     pub(crate) async fn retain(&self, store: &SqliteStore) -> CoreResult<()> {
         let _guard = self.gate.lock().await;
         let now = Utc::now();
+        let settings = match store.load_guild_settings().await {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not load guild settings for retention.attachmentDays; skipping attachment cleanup"
+                );
+                return Ok(());
+            }
+        };
+        let retention_days = settings.effective_opt_u32("retention.attachmentDays", None);
+        let cutoff = retention_days.map(|days| now - TimeDelta::days(i64::from(days.clamp(1, 365))));
         let mut tx = store
             .pool()
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let digests: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM prompt_attachments
-             WHERE (used OR created_at_ms < ?) AND NOT EXISTS (
-                 SELECT 1 FROM operation_attachments r WHERE r.attachment_id = prompt_attachments.attachment_id
-             ) RETURNING sha256",
-        ).bind((now - TimeDelta::days(7)).timestamp_millis()).fetch_all(&mut *tx).await.map_err(storage)?;
+        let digests: Vec<String> = match cutoff {
+            Some(cutoff) => {
+                sqlx::query_scalar(
+                    "DELETE FROM prompt_attachments
+                     WHERE (used OR created_at_ms < ?) AND NOT EXISTS (
+                         SELECT 1 FROM operation_attachments r WHERE r.attachment_id = prompt_attachments.attachment_id
+                     ) RETURNING sha256",
+                )
+                .bind(cutoff.timestamp_millis())
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "DELETE FROM prompt_attachments
+                     WHERE used AND NOT EXISTS (
+                         SELECT 1 FROM operation_attachments r WHERE r.attachment_id = prompt_attachments.attachment_id
+                     ) RETURNING sha256",
+                )
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?
+            }
+        };
         let mut orphans = Vec::new();
         for sha in digests {
             if Self::delete_if_orphan(&mut tx, &sha).await? {
@@ -478,7 +614,7 @@ impl AttachmentStore {
             remove_blob(&self.blobs(), &sha)?;
         }
         self.reconcile_blobs(store).await?;
-        self.retain_copies(store, now).await
+        self.retain_copies(store, cutoff).await
     }
 
     async fn reconcile_blobs(&self, store: &SqliteStore) -> CoreResult<()> {
@@ -527,22 +663,39 @@ impl AttachmentStore {
     async fn retain_copies(
         &self,
         store: &SqliteStore,
-        now: chrono::DateTime<Utc>,
+        cutoff: Option<chrono::DateTime<Utc>>,
     ) -> CoreResult<()> {
-        let cutoff = now - TimeDelta::days(7);
+        let Some(cutoff) = cutoff else {
+            return Ok(());
+        };
         let runs = self.root.join("run");
         if runs.exists() {
             reject_symlink_or_reparse_ancestors_existing(&runs).map_err(|_| unreadable())?;
             for entry in fs::read_dir(&runs).map_err(|_| unreadable())? {
                 let entry = entry.map_err(|_| unreadable())?;
                 let file_name = entry.file_name();
-                let Some(id) = file_name.to_str().filter(|id| Uuid::parse_str(id).is_ok()) else {
+                let Some(name) = file_name.to_str() else {
                     continue;
                 };
+                if name.starts_with("btw-") {
+                    let meta = fs::symlink_metadata(entry.path()).map_err(|_| unreadable())?;
+                    if meta.is_dir()
+                        && !is_symlink_or_reparse(&meta)
+                        && meta
+                            .modified()
+                            .is_ok_and(|at| chrono::DateTime::<Utc>::from(at) < cutoff)
+                    {
+                        let _ = remove_transfer(&entry.path());
+                    }
+                    continue;
+                }
+                if Uuid::parse_str(name).is_err() {
+                    continue;
+                }
                 let keep: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM operations WHERE op_id = ? AND
                      (terminal_at_ms IS NULL OR terminal_at_ms >= ? OR (connection_id IS NOT NULL AND process_ended = 0)))"
-                ).bind(id).bind(cutoff.timestamp_millis()).fetch_one(store.pool()).await.map_err(storage)?;
+                ).bind(name).bind(cutoff.timestamp_millis()).fetch_one(store.pool()).await.map_err(storage)?;
                 if !keep {
                     remove_transfer(&entry.path())?;
                 }
@@ -562,6 +715,23 @@ impl AttachmentStore {
                         .is_ok_and(|at| chrono::DateTime::<Utc>::from(at) < cutoff)
                 {
                     let _ = fs::remove_file(path);
+                }
+            }
+        }
+        let artifacts = self.artifact_reads_dir();
+        if artifacts.exists() {
+            reject_symlink_or_reparse_ancestors_existing(&artifacts).map_err(|_| unreadable())?;
+            for entry in fs::read_dir(&artifacts).map_err(|_| unreadable())? {
+                let entry = entry.map_err(|_| unreadable())?;
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).map_err(|_| unreadable())?;
+                if meta.is_dir()
+                    && !is_symlink_or_reparse(&meta)
+                    && meta
+                        .modified()
+                        .is_ok_and(|at| chrono::DateTime::<Utc>::from(at) < cutoff)
+                {
+                    let _ = remove_staged_leaf_dir(&path);
                 }
             }
         }
@@ -626,6 +796,132 @@ impl AttachmentStore {
         .map_err(|_| unreadable())?
     }
 
+    /// Stages already-uploaded prompt attachments into an ephemeral read-only folder
+    /// `run/btw-<run_key>/` for `/btw` side chats without writing to `operations`.
+    /// Validates caller authorization, attachment limits, and plans handover via `support`.
+    pub(crate) async fn stage_ephemeral(
+        &self,
+        store: &SqliteStore,
+        principal: &Principal,
+        run_key: &str,
+        attachment_ids: &[String],
+        harness: acr_core::domain::HarnessKind,
+        support: &acr_core::attachments::AttachmentSupport,
+    ) -> CoreResult<Vec<acr_drivers::PromptFile>> {
+        acr_core::ids::validate_single_component_id("run_key", run_key)?;
+        if attachment_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_files = store
+            .load_guild_settings()
+            .await
+            .ok()
+            .map(|s| {
+                s.effective_u32("limits.attachmentsPerMessage", None)
+                    .clamp(5, 100) as usize
+            })
+            .unwrap_or(PROMPT_FILE_LIMIT);
+        if attachment_ids.len() > max_files {
+            return Err(too_many());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(attachment_ids.len());
+        for id in attachment_ids {
+            if !seen.insert(id.as_str()) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "Duplicate attachment ID",
+                ));
+            }
+        }
+
+        let _guard = self.gate.lock().await;
+        let mut tx = store.pool().begin().await.map_err(storage)?;
+        let mut total: u64 = 0;
+        let mut budget = acr_core::attachments::CLAUDE_NATIVE_BUDGET;
+        let mut planned = Vec::with_capacity(attachment_ids.len());
+        for id in attachment_ids {
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{ATTACHMENT_FIELDS} WHERE a.attachment_id = ?"
+            )))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?
+            .ok_or_else(|| unreadable_at("find side question file")("no such file"))?;
+            let owner: String = row.get("owner");
+            authorize_read(&mut tx, principal, id, &owner).await?;
+            let file = decode_attachment(&row)?;
+            if !file.available {
+                return Err(unreadable_at("find side question file")(
+                    "it was removed from storage",
+                ));
+            }
+            total = total.saturating_add(file.size_bytes);
+            if total > PROMPT_BYTES_LIMIT {
+                return Err(too_large());
+            }
+            let sha: String = row.get("sha256");
+            let handed_over =
+                acr_core::attachments::planned_handover(&file, harness, support, &mut budget);
+            planned.push((file, sha, handed_over));
+        }
+        drop(tx);
+
+        self.ensure_outside_projects(store).await?;
+        let source = self.blobs();
+        let parent = self.root.join("run");
+        let transfer = parent.join(format!("btw-{run_key}"));
+        private_dir(&self.root)?;
+        private_dir(&parent)?;
+        private_dir(&transfer)?;
+        tokio::task::spawn_blocking(move || {
+            planned
+                .into_iter()
+                .enumerate()
+                .map(|(index, (file, sha, handed_over))| {
+                    let bytes = read_blob(&source, &sha, file.size_bytes)?;
+                    let dir = transfer.join(format!(
+                        "{index}-{}",
+                        Uuid::parse_str(&file.attachment_id).map_err(|_| unreadable())?
+                    ));
+                    private_dir(&dir)?;
+                    let path = dir.join(staged_name(&file.name, &bytes));
+                    if path.exists() {
+                        read_blob_copy(&path, &sha, file.size_bytes)?;
+                    } else {
+                        new_private_file(&path, &bytes, true)?;
+                    }
+                    let path = acr_core::artifact_fs::normalize_windows_verbatim_prefix(&path)
+                        .map_err(|_| unreadable())?;
+                    if path.to_str().is_none_or(|path| {
+                        path.chars()
+                            .any(|ch| ch.is_control() || acr_core::redaction::is_bidi_override(ch))
+                    }) {
+                        return Err(unreadable());
+                    }
+                    Ok(acr_drivers::PromptFile {
+                        file,
+                        path,
+                        handed_over,
+                    })
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| unreadable())?
+    }
+
+    /// Removes an ephemeral `/btw` staging folder created by [`stage_ephemeral`].
+    pub(crate) async fn remove_ephemeral_run(&self, run_key: &str) -> CoreResult<()> {
+        acr_core::ids::validate_single_component_id("run_key", run_key)?;
+        let _guard = self.gate.lock().await;
+        let transfer = self.root.join("run").join(format!("btw-{run_key}"));
+        if transfer.exists() {
+            remove_transfer(&transfer)?;
+        }
+        Ok(())
+    }
+
     async fn preview_file(&self, store: &SqliteStore, id: &str) -> CoreResult<PathBuf> {
         let (attachment, bytes) = self.read(store, &Principal::Desktop, id).await?;
         let extension = safe_open_extension(&attachment, &bytes).ok_or_else(unreadable)?;
@@ -640,7 +936,8 @@ impl AttachmentStore {
 }
 
 fn read_blob_copy(path: &Path, sha: &str, size: u64) -> CoreResult<()> {
-    let bytes = read_no_follow_bounded(path, FILE_LIMIT).map_err(|_| unreadable())?;
+    let max_read = FILE_LIMIT.max(usize::try_from(size).unwrap_or(FILE_LIMIT));
+    let bytes = read_no_follow_bounded(path, max_read).map_err(|_| unreadable())?;
     if bytes.len() as u64 == size && hex::encode(Sha256::digest(&bytes)) == sha {
         Ok(())
     } else {
@@ -724,7 +1021,11 @@ enum PickedFile {
     Refused(RefusedPromptFile),
 }
 
-fn prepare_picked_file(path: &Path, folder: Option<&PickMentionFolder>) -> CoreResult<PickedFile> {
+fn prepare_picked_file(
+    path: &Path,
+    folder: Option<&PickMentionFolder>,
+    local_limit: usize,
+) -> CoreResult<PickedFile> {
     if let Some(mention) = folder.and_then(|folder| folder.mention(path)) {
         return Ok(PickedFile::Mention(mention));
     }
@@ -745,10 +1046,10 @@ fn prepare_picked_file(path: &Path, folder: Option<&PickMentionFolder>) -> CoreR
         .and_then(|name| name.to_str())
         .ok_or_else(unreadable)?
         .to_owned();
-    if meta.len() > FILE_LIMIT as u64 {
+    if meta.len() > local_limit as u64 {
         return Err(too_large());
     }
-    let bytes = read_no_follow_bounded(path, FILE_LIMIT).map_err(|_| unreadable())?;
+    let bytes = read_no_follow_bounded(path, local_limit).map_err(|_| unreadable())?;
     Ok(PickedFile::Copy { name, bytes })
 }
 
@@ -761,7 +1062,23 @@ impl DaemonHandle {
         paths: Vec<PathBuf>,
     ) -> CoreResult<PickedPromptFiles> {
         self.require_desktop(principal, Some(epoch))?;
-        if paths.len() > PROMPT_FILE_LIMIT {
+        let settings = self.store().load_guild_settings().await.ok();
+        let max_files = settings
+            .as_ref()
+            .map(|s| {
+                s.effective_u32("limits.attachmentsPerMessage", None)
+                    .clamp(5, 100) as usize
+            })
+            .unwrap_or(PROMPT_FILE_LIMIT);
+        let local_limit = settings
+            .as_ref()
+            .map(|s| {
+                (s.effective_u64("limits.attachmentLocalMb", None).clamp(5, 250) * 1024 * 1024)
+                    as usize
+            })
+            .unwrap_or(FILE_LIMIT);
+        let prompt_bytes_limit = PROMPT_BYTES_LIMIT.max((local_limit as u64).saturating_mul(2));
+        if paths.len() > max_files {
             return Err(too_many());
         }
         let folder = match target.filter(|_| !paths.is_empty()) {
@@ -774,7 +1091,7 @@ impl DaemonHandle {
             for path in paths {
                 let folder = folder.clone();
                 let file = tokio::task::spawn_blocking(move || {
-                    prepare_picked_file(&path, folder.as_deref())
+                    prepare_picked_file(&path, folder.as_deref(), local_limit)
                 })
                 .await
                 .map_err(|_| unreadable())??;
@@ -783,7 +1100,7 @@ impl DaemonHandle {
                     PickedFile::Refused(refused) => result.refused.push(refused),
                     PickedFile::Copy { name, bytes } => {
                         total += bytes.len() as u64;
-                        if total > PROMPT_BYTES_LIMIT {
+                        if total > prompt_bytes_limit {
                             return Err(too_large());
                         }
                         result.attachments.push(
@@ -908,26 +1225,30 @@ pub fn decode_attachment_name(header: &str) -> CoreResult<String> {
     String::from_utf8(decoded).map_err(|_| unreadable())
 }
 
+fn remove_staged_leaf_dir(folder: &Path) -> CoreResult<()> {
+    reject_symlink_or_reparse_ancestors_existing(folder).map_err(|_| unreadable())?;
+    for file in fs::read_dir(folder).map_err(|_| unreadable())? {
+        let file = file.map_err(|_| unreadable())?.path();
+        let meta = fs::symlink_metadata(&file).map_err(|_| unreadable())?;
+        if !meta.is_file() || is_symlink_or_reparse(&meta) {
+            return Err(unreadable());
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&file, permissions).map_err(|_| unreadable())?;
+        }
+        fs::remove_file(file).map_err(|_| unreadable())?;
+    }
+    fs::remove_dir(folder).map_err(|_| unreadable())
+}
+
 fn remove_transfer(path: &Path) -> CoreResult<()> {
     reject_symlink_or_reparse_ancestors_existing(path).map_err(|_| unreadable())?;
     for folder in fs::read_dir(path).map_err(|_| unreadable())? {
         let folder = folder.map_err(|_| unreadable())?.path();
-        reject_symlink_or_reparse_ancestors_existing(&folder).map_err(|_| unreadable())?;
-        for file in fs::read_dir(&folder).map_err(|_| unreadable())? {
-            let file = file.map_err(|_| unreadable())?.path();
-            let meta = fs::symlink_metadata(&file).map_err(|_| unreadable())?;
-            if !meta.is_file() || is_symlink_or_reparse(&meta) {
-                return Err(unreadable());
-            }
-            #[cfg(windows)]
-            {
-                let mut permissions = meta.permissions();
-                permissions.set_readonly(false);
-                fs::set_permissions(&file, permissions).map_err(|_| unreadable())?;
-            }
-            fs::remove_file(file).map_err(|_| unreadable())?;
-        }
-        fs::remove_dir(folder).map_err(|_| unreadable())?;
+        remove_staged_leaf_dir(&folder)?;
     }
     fs::remove_dir(path).map_err(|_| unreadable())
 }
@@ -991,6 +1312,11 @@ mod tests {
                     let _ = remove_transfer(&entry.path());
                 }
             }
+            if let Ok(entries) = fs::read_dir(self.files.artifact_reads_dir()) {
+                for entry in entries.flatten() {
+                    let _ = remove_staged_leaf_dir(&entry.path());
+                }
+            }
             let _ = fs::remove_dir_all(&self.files.root);
         }
     }
@@ -1021,6 +1347,63 @@ mod tests {
             .unwrap();
         assert_eq!(staged[0].file.name, "screenshot");
         assert_eq!(staged[0].path.file_name().unwrap(), "screenshot.png");
+    }
+
+    #[tokio::test]
+    async fn artifact_copy_is_staged_read_only_and_reused() {
+        let fixture = Fixture::new(4096).await;
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x20".to_vec();
+        let sha = hex::encode(Sha256::digest(&png));
+        let path1 = fixture
+            .files
+            .stage_artifact_copy(&fixture.store, "art-1", 1, &sha, "shots/img", png.clone())
+            .await
+            .unwrap();
+        assert_eq!(path1.file_name().unwrap(), "img.png");
+        assert_eq!(fs::read(&path1).unwrap(), png);
+        assert!(fs::metadata(&path1).unwrap().permissions().readonly());
+
+        // Second read of the same version reuses the verified read-only copy.
+        let path2 = fixture
+            .files
+            .stage_artifact_copy(&fixture.store, "art-1", 1, &sha, "shots/img", png)
+            .await
+            .unwrap();
+        assert_eq!(path1, path2);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_btw_run_stages_and_cleans_up() {
+        let fixture = Fixture::new(4096).await;
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x20";
+        let file = fixture.add("diagram", png).await;
+        let support = acr_core::attachments::attachment_support(
+            acr_core::domain::HarnessKind::ClaudeCode,
+            None,
+        );
+        let staged = fixture
+            .files
+            .stage_ephemeral(
+                &fixture.store,
+                &Principal::Desktop,
+                "btw-session-1",
+                &[file.attachment_id.clone()],
+                acr_core::domain::HarnessKind::ClaudeCode,
+                &support,
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].handed_over, HandedOver::Native);
+        assert!(staged[0].path.is_file());
+        assert!(fs::metadata(&staged[0].path).unwrap().permissions().readonly());
+
+        fixture
+            .files
+            .remove_ephemeral_run("btw-session-1")
+            .await
+            .unwrap();
+        assert!(!staged[0].path.exists());
     }
 
     #[tokio::test]
@@ -1529,6 +1912,59 @@ mod tests {
                     .await
             ),
             RejectionCode::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_settings_skips_attachment_retention_and_missing_row_uses_default() {
+        let fixture = Fixture::new(1024).await;
+        let old = fixture.add("old-draft.txt", b"important").await;
+        let old_ms = (Utc::now() - TimeDelta::days(30)).timestamp_millis();
+        sqlx::query("UPDATE prompt_attachments SET created_at_ms = ? WHERE attachment_id = ?")
+            .bind(old_ms)
+            .bind(&old.attachment_id)
+            .execute(fixture.store.pool())
+            .await
+            .unwrap();
+        // Simulate settings read failure via corrupt JSON.
+        sqlx::query(
+            "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
+             VALUES ('guild_settings', '{corrupt', '2026-01-01T00:00:00Z', 0)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+
+        fixture.files.retain(&fixture.store).await.unwrap();
+        let remaining_corrupt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM prompt_attachments WHERE attachment_id = ?",
+        )
+        .bind(&old.attachment_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining_corrupt, 1,
+            "corrupt settings must skip attachment cleanup instead of pruning at 7-day default"
+        );
+
+        // Absent `guild_settings` row still applies the 7-day default.
+        sqlx::query("DELETE FROM daemon_meta WHERE key = 'guild_settings'")
+            .execute(fixture.store.pool())
+            .await
+            .unwrap();
+        fixture.files.retain(&fixture.store).await.unwrap();
+        let remaining_default: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM prompt_attachments WHERE attachment_id = ?",
+        )
+        .bind(&old.attachment_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining_default, 0,
+            "missing guild_settings row must prune expired attachment at default 7-day cutoff"
         );
     }
 }

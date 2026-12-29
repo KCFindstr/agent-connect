@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-btw"
+description = "Enables the read_btw command without any pre-configured scope."
+commands.allow = ["read_btw"]
+
+[[permission]]
+identifier = "deny-read-btw"
+description = "Denies the read_btw command without any pre-configured scope."
+commands.deny = ["read_btw"]

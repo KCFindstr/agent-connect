@@ -14,6 +14,7 @@ import { Component, Suspense, lazy, useEffect, useMemo, useRef } from "react";
 import { ModalLayer } from "./app/ModalLayer";
 import type { CampusCanvasHandle } from "./campus/CampusCanvas";
 import { CompanionUnlockGate } from "./features/companion";
+import { useClientLogReport } from "./features/dev-log/useClientLogReport";
 import { useDesktopNotices } from "./features/notices";
 import type { CanvasActions } from "./features/palette";
 import { useCommandPaletteHotkey, useIdeShortcuts } from "./features/palette";
@@ -24,6 +25,7 @@ import { useAutoUpdateCheck } from "./features/updates/useAutoUpdateCheck";
 import { workbenchRightInsetPx } from "./features/workbench/workbenchChrome";
 import { isDesktopViewport, useViewport } from "./hooks";
 import { usePersonaSync } from "./persona";
+import { recordClientLog } from "./services/clientLog";
 import { INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, useGuildStore, useUiStore } from "./stores";
 import { GuildToastStack, PanelErrorBoundary } from "./ui";
 import { clampRightDrawerWidth } from "./ui/lib/drawerBounds";
@@ -71,6 +73,7 @@ function GuildApp(): ReactElement {
   useIdeShortcuts();
   usePersonaSync();
   useDesktopNotices();
+  useClientLogReport();
   useInterfaceScale();
   useWindowFullscreen();
   useAutoUpdateCheck();
@@ -111,6 +114,7 @@ function GuildApp(): ReactElement {
 }
 
 function reportFrontendLog(level: "info" | "warn" | "error", source: string, message: string): void {
+  recordClientLog({ level, target: `web.${source}`, message });
   const invoke = typeof window !== "undefined" ? window.__TAURI_INTERNALS__?.invoke : undefined;
   if (typeof invoke !== "function") return;
   void invoke("log_frontend_event", { level, source, message: message.slice(0, 1024) }).catch(() => undefined);

@@ -176,7 +176,7 @@ export function FileRow({
   return (
     <li className="min-w-0">
       <div
-        className="group flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10"
+        className="pcr-quiet-host flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10"
         data-touch-menu=""
         onContextMenu={onContextMenu}
       >
@@ -208,7 +208,7 @@ export function FileRow({
             aria-label={t("changes.openInViewer")}
             title={t("changes.openInViewer")}
             onClick={() => openDiffViewer(viewerTarget)}
-            className="flex-none opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-70"
+            className="pcr-quiet flex-none"
           >
             <FileDiffIcon />
           </GuildButton>

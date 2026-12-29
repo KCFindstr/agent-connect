@@ -125,8 +125,9 @@ export type ArtifactProvenance =
   | { kind: "generated"; producer: string; relPath: string };
 
 /**
- * Public immutable SHA-256 content-addressed artifact metadata (P1-9).
+ * Public SHA-256 content-addressed artifact metadata (P1-9).
  * Omits internal host `blobPath`: clients fetch content via authorized `artifactId`.
+ * An update keeps `artifactId` and adds a version, so every link opens the newest one.
  */
 export interface WhiteboardArtifact {
   artifactId: ArtifactId;
@@ -140,6 +141,22 @@ export interface WhiteboardArtifact {
   sourceCommitSha: string | null;
   sourceRelPath: string;
   pinnedBySeatId: SeatId | null;
+  createdAt: IsoTimestamp;
+  /** Missing means pinned. Unpinned artifacts stay readable through their links. */
+  pinned?: boolean;
+  /** Newest version, counted from 1. Missing means 1. */
+  version?: number;
+  /** When the newest version was saved. Missing means `createdAt`. */
+  updatedAt?: IsoTimestamp;
+}
+
+/** One saved version of an artifact. */
+export interface ArtifactVersion {
+  version: number;
+  sha256: string;
+  byteSize: number;
+  mimeType: string;
+  savedBySeatId: SeatId | null;
   createdAt: IsoTimestamp;
 }
 

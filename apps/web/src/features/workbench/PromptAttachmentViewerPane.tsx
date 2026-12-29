@@ -11,7 +11,7 @@ import type { ReactElement } from "react";
 import { useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { toDaemonClientError } from "../../services";
+import { rejectionMessage, toDaemonClientError } from "../../services";
 import { useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { GuildButton, GuildModal, pushToast } from "../../ui";
@@ -70,7 +70,7 @@ function openExternally(attachmentId: string, name: string): void {
   void getClient()
     .openPromptAttachment(attachmentId)
     .catch((error: unknown) =>
-      pushToast({ tone: "warning", title: name, message: toDaemonClientError(error).message }),
+      pushToast({ tone: "warning", title: name, message: rejectionMessage(toDaemonClientError(error)) }),
     );
 }
 

@@ -7,10 +7,6 @@ use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
 use std::collections::VecDeque;
 use tokio::sync::{mpsc, oneshot};
 
-/// Brief grace period after the last background task or subagent finishes so any final autonomous
-/// wake message flushes cleanly before reaping the idle CLI process.
-const PINNED_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// Settled wake ids kept per pinned session; late output arrives within moments.
 const MAX_SETTLED_WAKES: usize = 32;
 
@@ -22,6 +18,7 @@ const MAX_DEFERRED_WAKE_EVENTS: usize = 4096;
 enum DeferredWake {
     Approval(String),
     Chat(FencedDriverEvent),
+    TaskList(acr_core::runtime::LiveTaskList),
 }
 
 /// What a pinned session remembers about its autonomous wakes between driver events.
@@ -444,7 +441,8 @@ impl RuntimeManager {
             if active.is_some() || self.should_keep_pinned(&seat_id).await {
                 idle_deadline = None;
             } else {
-                idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + PINNED_IDLE_GRACE);
+                idle_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + self.idle_grace());
             }
             let deadline = takeover.as_ref().and_then(|request| request.deadline).or(idle_deadline);
             tokio::select! {
@@ -546,6 +544,15 @@ impl RuntimeManager {
                             {
                                 continue;
                             }
+                            if outcome == TurnOutcome::Completed {
+                                if let Some(session) = res
+                                    .conversation
+                                    .as_deref()
+                                    .or(res.fence.harness_session_id.as_deref())
+                                {
+                                    self.arm_wake_prediction(&res, session, &turn_id).await;
+                                }
+                            }
                             self.on_seat_turn_finished(&seat_id, Utc::now()).await;
                             self.update_seat_axes_with_fence(
                                 &seat_id,
@@ -577,7 +584,8 @@ impl RuntimeManager {
                                 )
                                 .await;
                             }
-                            *live_turn_id.write().await = None;
+                            let open = live_turn_id.write().await.take();
+                            self.clear_live_task_list(&seat_id, open.as_deref()).await;
                             self.set_pinned_autonomous_turn(&seat_id, None).await;
                             break;
                         }
@@ -587,6 +595,20 @@ impl RuntimeManager {
                             self.handle_pinned_approval_event(
                                 &res, &live_turn_id, &mut wakes, envelope,
                             ).await;
+                        }
+                        DriverEvent::TaskListUpdated { turn_id, source_label, items } => {
+                            if envelope.thread_scope == ThreadScope::Lead
+                                && envelope.origin == EventOrigin::AutonomousWake
+                            {
+                                let list = acr_core::runtime::LiveTaskList {
+                                    turn_id,
+                                    source_label,
+                                    items,
+                                    updated_at: envelope.emitted_at,
+                                };
+                                self.show_wake_task_list(&res.seat, &live_turn_id, &mut wakes, list)
+                                    .await;
+                            }
                         }
                         _ => {
                             self.ingest_pinned_chat(
@@ -610,7 +632,8 @@ impl RuntimeManager {
             )
             .await;
         }
-        *live_turn_id.write().await = None;
+        let open = live_turn_id.write().await.take();
+        self.clear_live_task_list(&seat_id, open.as_deref()).await;
         self.set_pinned_autonomous_turn(&seat_id, None).await;
         // Remove ourselves from `pinned_sessions` only if still the registered handle.
         {
@@ -682,6 +705,7 @@ impl RuntimeManager {
             return;
         }
         let seat_id = res.seat.seat_id.clone();
+        self.clear_live_task_list(&seat_id, Some(turn_id)).await;
         // A wake that opened before this one's terminal (this one showed nothing) stays open.
         let other_wake_open = origin == EventOrigin::AutonomousWake
             && (wake_chat.as_ref().is_some_and(|(id, _)| id != turn_id)
@@ -733,6 +757,9 @@ impl RuntimeManager {
                 }
                 DeferredWake::Approval(id) => {
                     self.register_approval_wake(&seat_id, live_turn_id, wakes, id).await;
+                }
+                DeferredWake::TaskList(list) => {
+                    self.show_wake_task_list(&res.seat, live_turn_id, wakes, list).await;
                 }
             }
         }
@@ -872,19 +899,47 @@ impl RuntimeManager {
         wakes: &mut WakeLedger,
         id: String,
     ) {
-        if wakes.settled.contains(&id) {
+        if wakes.settled.contains(&id) || self.open_wake(seat_id, live_turn_id, &id).await {
             return;
         }
+        if wakes.deferred.len() < MAX_DEFERRED_WAKE_EVENTS {
+            wakes.deferred.push(DeferredWake::Approval(id));
+        }
+    }
+
+    /// Shows a wake's task list, which can arrive before any of its chat output.
+    async fn show_wake_task_list(
+        &self,
+        seat: &SeatInstance,
+        live_turn_id: &Arc<RwLock<Option<String>>>,
+        wakes: &mut WakeLedger,
+        list: acr_core::runtime::LiveTaskList,
+    ) {
+        if wakes.settled.contains(&list.turn_id) {
+            return;
+        }
+        if self.open_wake(&seat.seat_id, live_turn_id, &list.turn_id).await {
+            self.update_live_task_list(seat, list).await;
+        } else if wakes.deferred.len() < MAX_DEFERRED_WAKE_EVENTS {
+            wakes.deferred.push(DeferredWake::TaskList(list));
+        }
+    }
+
+    /// Opens wake `id` unless another one is open. True when `id` is the open wake.
+    async fn open_wake(
+        &self,
+        seat_id: &str,
+        live_turn_id: &Arc<RwLock<Option<String>>>,
+        id: &str,
+    ) -> bool {
         let mut active = live_turn_id.write().await;
-        if let Some(turn) = active.as_ref() {
-            if turn != &id && wakes.deferred.len() < MAX_DEFERRED_WAKE_EVENTS {
-                wakes.deferred.push(DeferredWake::Approval(id));
-            }
-            return;
+        if let Some(turn) = active.as_deref() {
+            return turn == id;
         }
-        *active = Some(id.clone());
+        *active = Some(id.to_owned());
         drop(active);
-        self.set_pinned_autonomous_turn(seat_id, Some(id)).await;
+        self.set_pinned_autonomous_turn(seat_id, Some(id.to_owned())).await;
+        true
     }
 
     async fn set_pinned_autonomous_turn(&self, seat_id: &str, turn_id: Option<String>) {
@@ -2379,6 +2434,101 @@ mod tests {
                 "pinned session should cleanly reclaim once approval-only wake settles (approval_before_bg_end={approval_before_bg_end})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_wake_shows_its_task_list_until_it_ends() {
+        for faulted in [false, true] {
+            check_wake_task_list(faulted).await;
+        }
+    }
+
+    async fn check_wake_task_list(faulted: bool) {
+        let (daemon, mut res) = parked_fake().await;
+        let (seat, fence) = (res.seat.clone(), res.fence.clone());
+        let runtime = Arc::clone(daemon.runtime());
+        let (control_tx, control_rx) = tokio::sync::mpsc::channel(16);
+        res.channels.control = control_rx;
+        let event = |event| FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::AutonomousWake,
+            emitted_at: Utc::now(),
+            event,
+        };
+        let list = |turn: &str| DriverEvent::TaskListUpdated {
+            turn_id: turn.into(),
+            source_label: "TodoWrite".into(),
+            items: vec![acr_core::runtime::TaskListItem {
+                content: "Check the build".into(),
+                status: acr_core::runtime::TaskListItemStatus::InProgress,
+            }],
+        };
+        let end = |turn: &str| DriverEvent::TurnTerminal {
+            turn_id: turn.into(),
+            outcome: TurnOutcome::Completed,
+        };
+        let shown = || async {
+            let snapshot = runtime.get_snapshot(&seat.seat_id).await.unwrap();
+            snapshot.active_task_list.map(|list| list.turn_id)
+        };
+        let wait_for = |turn: Option<&'static str>| async move {
+            for _ in 0..200 {
+                if shown().await.as_deref() == turn {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("expected the list of {turn:?}, got {:?}", shown().await);
+        };
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        // A running background task keeps the session parked.
+        runtime
+            .apply_background_task_started(
+                &seat.seat_id,
+                "bg-list".into(),
+                BackgroundTaskKind::Timer,
+                "Watcher".into(),
+                None,
+                None,
+                Utc::now(),
+            )
+            .await;
+        runtime.park_pinned_session(res, shutdown_rx).await;
+
+        control_tx.send(event(list("W1"))).await.unwrap();
+        wait_for(Some("W1")).await;
+        control_tx.send(event(end("W1"))).await.unwrap();
+        wait_for(None).await;
+        // A late list of the ended wake stays hidden, the next wake's list shows.
+        control_tx.send(event(list("W1"))).await.unwrap();
+        control_tx.send(event(list("W2"))).await.unwrap();
+        wait_for(Some("W2")).await;
+        // An overlapping wake's list waits for the open wake to end.
+        control_tx.send(event(list("W3"))).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(shown().await.as_deref(), Some("W2"));
+        control_tx.send(event(end("W2"))).await.unwrap();
+        wait_for(Some("W3")).await;
+        // The list alone marks the wake as running, so nothing leaves it behind.
+        if faulted {
+            drop(control_tx);
+            wait_for(None).await;
+            return;
+        }
+        let taker = Arc::clone(&runtime);
+        let owned_seat = seat.seat_id.clone();
+        let mut take = tokio::spawn(async move { taker.take_pinned_session(&owned_seat).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(120), &mut take)
+                .await
+                .is_err(),
+            "a new prompt waits for the open wake"
+        );
+        control_tx.send(event(end("W3"))).await.unwrap();
+        let res = take.await.unwrap().expect("the session is handed over");
+        assert_eq!(shown().await, None);
+        runtime.teardown_pinned_resources(res).await;
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +112,22 @@ pub struct SmartApproval {
     pub reason: Option<SmartUnavailableReason>,
 }
 
+static SMART_FALLBACK_MANUAL: AtomicBool = AtomicBool::new(false);
+
+/// Configures what mode Smart Approval falls back to when unavailable (`false` = `AutoWorkspace`, `true` = `Manual`).
+pub fn set_smart_fallback_manual(manual: bool) {
+    SMART_FALLBACK_MANUAL.store(manual, Ordering::Relaxed);
+}
+
+/// Returns the configured fallback mode when Smart Approval is unavailable.
+pub fn smart_fallback_mode() -> ApprovalMode {
+    if SMART_FALLBACK_MANUAL.load(Ordering::Relaxed) {
+        ApprovalMode::Manual
+    } else {
+        ApprovalMode::AutoWorkspace
+    }
+}
+
 impl SmartApproval {
     pub const AVAILABLE: Self = Self {
         available: true,
@@ -118,8 +135,16 @@ impl SmartApproval {
     };
 
     pub fn resolve_mode(self, mode: ApprovalMode) -> ApprovalMode {
+        self.resolve_mode_with_fallback(mode, smart_fallback_mode())
+    }
+
+    pub fn resolve_mode_with_fallback(
+        self,
+        mode: ApprovalMode,
+        fallback: ApprovalMode,
+    ) -> ApprovalMode {
         if mode == ApprovalMode::Smart && !self.available {
-            ApprovalMode::AutoWorkspace
+            fallback
         } else {
             mode
         }

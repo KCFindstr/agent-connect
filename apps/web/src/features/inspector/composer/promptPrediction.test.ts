@@ -75,19 +75,31 @@ async function requests(): Promise<void> {
     const failed = store().requestPrediction("seat", "t3");
     asked[2]!.reject(new Error("offline"));
     await failed;
+    assert(text() === undefined, "a lost answer does not count as asked");
+    const again = store().requestPrediction("seat", "t3");
+    asked[3]!.resolve(null);
+    await again;
     await store().requestPrediction("seat", "t3");
-    assert(asked.length === 3 && text() === null, "a failed request is not repeated");
+    assert(asked.length === 4 && text() === null, "coming back asks again, and an empty answer is an answer");
+
+    const stale = store().requestPrediction("seat", "t3b");
+    const newer = store().requestPrediction("seat", "t3c");
+    asked[4]!.reject(new Error("offline"));
+    await stale;
+    asked[5]!.resolve("Commit it");
+    await newer;
+    assert(text() === "Commit it", "a lost answer for an older turn leaves the newer one alone");
 
     const undone = store().requestPrediction("seat", "t4");
     store().forgetPrediction("seat");
     void store().requestPrediction("seat", "t4");
-    asked[3]!.resolve("before the undo");
+    asked[6]!.resolve("before the undo");
     await undone;
     assert(text() === null, "an answer from before an undo is dropped, also when the same turn is asked about again");
 
     const old = store().requestPrediction("seat", "t5");
     store().reset();
-    asked[5]!.resolve("other session");
+    asked[8]!.resolve("other session");
     await old;
     assert(text() === undefined, "an answer from before a reset is dropped");
   } finally {

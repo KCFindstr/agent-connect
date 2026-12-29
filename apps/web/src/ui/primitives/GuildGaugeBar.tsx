@@ -18,9 +18,10 @@ export const DEFAULT_GAUGE_THRESHOLDS: GaugeThresholds = { warn: 0.75, danger: 0
 /** For a bar of what is left (a quota): amber at 30% left, rose at 10%, matching the hover card. */
 export const LEFT_GAUGE_THRESHOLDS: GaugeThresholds = { warn: 0.3, danger: 0.1 };
 
-type GaugeLevel = "normal" | "warn" | "danger";
+export type GaugeLevel = "normal" | "warn" | "danger";
 
-function resolveLevel(ratio: number | null, thresholds: GaugeThresholds | null, lowIsBad: boolean): GaugeLevel {
+/** `lowIsBad` is for a gauge of what is left. */
+export function gaugeLevel(ratio: number | null, thresholds: GaugeThresholds | null, lowIsBad: boolean): GaugeLevel {
   if (ratio === null || thresholds === null) return "normal";
   if (lowIsBad) {
     if (ratio <= thresholds.danger) return "danger";
@@ -83,7 +84,7 @@ export function GuildGaugeBar({
   const { t } = useI18n();
   const labelId = useId();
   const ratio = value === null || max <= 0 ? null : Math.min(Math.max(value / max, 0), 1);
-  const level = resolveLevel(
+  const level = gaugeLevel(
     ratio,
     thresholds === undefined ? (lowIsBad ? LEFT_GAUGE_THRESHOLDS : DEFAULT_GAUGE_THRESHOLDS) : thresholds,
     lowIsBad,

@@ -1,8 +1,10 @@
 /** Presentation metadata for the Guild Workbench view openers (Activity Rail buttons and the `+` menu). */
-import { Activity, ClipboardList, FileCode2, Gift, GitCompareArrows, MessageSquare, MessagesSquare, User, Users } from "lucide-react";
+import { Activity, ClipboardList, FileCode2, Gift, GitCompareArrows, MessageSquare, MessagesSquare, ScrollText, User, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
+import { useGuildStore } from "../../stores";
+import { useDevModeOn } from "../dev-log/useClientLogReport";
 import type { WorkbenchTabKind } from "./workbenchTypes";
 import { MAX_WORKBENCH_GROUPS, type WorkbenchMode } from "./workbenchTypes";
 import type { WorkbenchView } from "./workbenchOpeners";
@@ -24,6 +26,16 @@ export const WORKBENCH_VIEW_META: readonly WorkbenchViewMeta[] = [
   { view: "activity", labelKey: "workbench.rail.activity", icon: Activity, kinds: ["activity"] },
   { view: "roster", labelKey: "workbench.rail.roster", icon: Users, kinds: ["roster"] },
 ];
+
+const DEV_LOG_VIEW: WorkbenchViewMeta = { view: "dev_log", labelKey: "workbench.rail.devLog", icon: ScrollText, kinds: ["dev_log"] };
+const VIEWS_WITH_DEV_LOG: readonly WorkbenchViewMeta[] = [...WORKBENCH_VIEW_META, DEV_LOG_VIEW];
+
+/** The view openers of the rail and the `+` menu: the log only in developer mode, on a device that may read it. */
+export function useWorkbenchViews(): readonly WorkbenchViewMeta[] {
+  const canRead = useGuildStore((state) => state.capabilities.devLog);
+  const on = useDevModeOn();
+  return canRead && on ? VIEWS_WITH_DEV_LOG : WORKBENCH_VIEW_META;
+}
 
 /** Seat-scoped inspector views offered in the tab-bar `+` menu without crowding the Activity Rail. */
 export const WORKBENCH_EXTRA_TAB_VIEWS: readonly WorkbenchViewMeta[] = [
@@ -54,7 +66,7 @@ export function railControlState(input: { mode: WorkbenchMode; groupCount: numbe
 /** Whether a view opener has a live target to open right now (shared by the Activity Rail and the `+` menu). */
 export function isWorkbenchViewAvailable(view: WorkbenchView, availability: { hasSeat: boolean; hasPod: boolean }): boolean {
   if (view === "chat" || view === "seat_changes" || view === "profile" || view === "subagents" || view === "treats") return availability.hasSeat;
-  if (view === "activity" || view === "roster") return true;
+  if (view === "activity" || view === "roster" || view === "dev_log") return true;
   return availability.hasPod;
 }
 

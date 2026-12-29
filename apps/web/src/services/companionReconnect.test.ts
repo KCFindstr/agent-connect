@@ -1,5 +1,6 @@
 import type { CompanionCampusSnapshot } from "@acr/shared-types";
 
+import { clearCompanionSession, verifyCompanionSession } from "./companionBridge";
 import { createCompanionClient } from "./companionClient";
 import type { DaemonClientEvent } from "./types";
 
@@ -48,12 +49,20 @@ export async function runCompanionReconnectTests(): Promise<{ passed: number }> 
   const names = ["window", "WebSocket", "fetch"] as const;
   const before = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
   let releaseArtifact = (): void => undefined;
+  let releaseUpload = (): void => undefined;
   const reply = (body: BodyInit, headers: Record<string, string>): Response =>
     new Response(body, { status: 200, headers: { "x-acr-daemon-epoch": String(EPOCH), ...headers } });
   const values: Record<(typeof names)[number], unknown> = {
     window: { location: { protocol: "https:", hostname: "guild.example", origin: "https://guild.example" }, addEventListener: () => undefined, removeEventListener: () => undefined },
     WebSocket: FakeSocket,
     fetch: async (url: string) => {
+      if (url.endsWith("/auth/session")) return reply(JSON.stringify({ deviceId: "ipad", csrfToken: "key", expiresAt: "2026-12-11T00:00:00Z" }), {});
+      if (url.endsWith("/attachments")) {
+        await new Promise<void>((resolve) => {
+          releaseUpload = resolve;
+        });
+        return reply(JSON.stringify({ attachmentId: "file-1", name: "big.png", mime: "image/png", kind: "image", sizeBytes: 2, available: true, createdAt: "2026-12-10T00:00:00Z" }), {});
+      }
       if (!url.includes("/artifacts/")) return reply(JSON.stringify(SNAPSHOT), { "content-type": "application/json" });
       await new Promise<void>((resolve) => {
         releaseArtifact = resolve;
@@ -100,6 +109,27 @@ export async function runCompanionReconnectTests(): Promise<{ passed: number }> 
       const outcome = await read;
       assert(outcome === 2, `the bytes arrive although the socket dropped (${outcome})`);
       client.dispose();
+      passed += 1;
+    }
+
+    // 3. So does a file being uploaded.
+    {
+      FakeSocket.opened = [];
+      await verifyCompanionSession();
+      const client = createCompanionClient();
+      client.subscribe(() => undefined);
+      FakeSocket.opened[0]?.greet();
+      await client.getCampusSnapshot();
+      await tick();
+      const upload = client.addPromptAttachment({ name: "big.png", bytes: new Uint8Array([1, 2]) }).then((file) => file.attachmentId, (error: unknown) => String(error));
+      await tick();
+      FakeSocket.opened[0]?.onclose?.();
+      await tick();
+      releaseUpload();
+      const outcome = await upload;
+      assert(outcome === "file-1", `the file is added although the socket dropped (${outcome})`);
+      client.dispose();
+      clearCompanionSession();
       passed += 1;
     }
   } finally {

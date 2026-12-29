@@ -93,6 +93,13 @@ pub struct GuildSettings {
     /// `None` = always awake unless manually put to sleep).
     #[serde(default = "default_stay_awake_minutes")]
     pub stay_awake_minutes: Option<u32>,
+    /// Changed Guild-wide settings by `SettingSpec.key`; written with `patch_settings`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: crate::setting_specs::SettingValues,
+    /// Changed settings of each CLI by `SettingSpec.key`; written with `patch_settings`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cli_options:
+        std::collections::BTreeMap<HarnessKind, crate::setting_specs::SettingValues>,
     /// Monotonically incremented optimistic concurrency revision so stale clients cannot overwrite
     /// newer settings saved elsewhere.
     #[serde(default)]
@@ -120,6 +127,8 @@ impl Default for GuildSettings {
             prompt_predictions: Default::default(),
             preferred_user_name: String::new(),
             stay_awake_minutes: Some(DEFAULT_STAY_AWAKE_MINUTES),
+            options: Default::default(),
+            cli_options: Default::default(),
             revision: 0,
         }
     }

@@ -1167,6 +1167,11 @@
   }
 
   /* Primary tabs: transparent bar, hairline divider, rounded 3px active indicator */
+  :root[data-guild-theme="modern"] .pcr-tabs--rail {
+    padding: 0;
+    background: none;
+    border-radius: 0;
+  }
   :root[data-guild-theme="modern"] .pcr-tabs--ribbon {
     border-radius: 0;
     border-bottom: 1px solid var(--m3-outline-variant);
@@ -1358,6 +1363,136 @@
     background: transparent;
     color: var(--m3-on-surface-variant);
     box-shadow: none;
+  }
+
+  /* Segments: connected button group, tonal when chosen */
+  :root[data-guild-theme="modern"] .pcr-segments {
+    gap: 0;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--m3-outline);
+    border-radius: 999px;
+    background: var(--m3-card);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .pcr-segment {
+    min-height: 30px;
+    padding-inline: 13px;
+    border: 0;
+    border-radius: 0;
+    color: var(--m3-on-surface-variant);
+    font-weight: 600;
+  }
+  :root[data-guild-theme="modern"] .pcr-segment + .pcr-segment {
+    box-shadow: inset 1px 0 0 var(--m3-outline-variant);
+  }
+  :root[data-guild-theme="modern"] .pcr-segment:hover:not(:disabled, [aria-checked="true"]) {
+    background: var(--m3-state-hover);
+  }
+  :root[data-guild-theme="modern"] .pcr-segment[aria-checked="true"] {
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
+    font-weight: 700;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .pcr-segment:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: -3px;
+    border-radius: 999px;
+  }
+
+  :root[data-guild-theme="modern"] .pcr-stepper {
+    border: 1px solid var(--m3-outline);
+    border-radius: 999px;
+    background: var(--m3-card);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .pcr-stepper:has(input:focus-visible) {
+    border-color: var(--m3-primary);
+    box-shadow: inset 0 0 0 1px var(--m3-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-stepper-btn {
+    width: 32px;
+    background: transparent;
+    color: var(--m3-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-stepper-btn:hover:not(:disabled) {
+    background: var(--m3-state-hover);
+  }
+  :root[data-guild-theme="modern"] .pcr-stepper-btn:disabled {
+    color: color-mix(in srgb, var(--m3-on-surface) 34%, transparent);
+  }
+
+  :root[data-guild-theme="modern"] .pcr-zones {
+    --zone-thumb: 6px;
+  }
+  :root[data-guild-theme="modern"] .pcr-zones-bar {
+    border: 0;
+    border-radius: 999px;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="modern"] .pcr-zones-part {
+    background: var(--tone-track, var(--tone));
+    opacity: 1;
+  }
+  :root[data-guild-theme="modern"] .pcr-zones-handle::-webkit-slider-thumb {
+    border: 0;
+    border-radius: 3px;
+    background: var(--m3-on-surface);
+    box-shadow: 0 0 0 3px var(--m3-card);
+  }
+  :root[data-guild-theme="modern"] .pcr-zones-handle::-moz-range-thumb {
+    border: 0;
+    border-radius: 3px;
+    background: var(--m3-on-surface);
+    box-shadow: 0 0 0 3px var(--m3-card);
+  }
+
+  /* Switch tiles: filled cards that take the primary container while on */
+  :root[data-guild-theme="modern"] .pcr-tile {
+    border: 1px solid var(--m3-outline-variant);
+    background: transparent;
+  }
+  :root[data-guild-theme="modern"] .pcr-tile:hover:not([data-disabled]) {
+    border-color: var(--m3-outline);
+  }
+  :root[data-guild-theme="modern"] .pcr-tile-icon {
+    border-radius: 999px;
+    background: var(--m3-surface-container-highest);
+    color: var(--m3-on-surface-variant);
+  }
+  :root[data-guild-theme="modern"] .pcr-tile[data-on] {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--m3-primary-container) 38%, var(--m3-card));
+  }
+  :root[data-guild-theme="modern"] .pcr-tile[data-on] .pcr-tile-icon {
+    background: var(--m3-primary);
+    color: var(--m3-on-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-setting-note {
+    background: var(--m3-amber-container);
+    color: var(--m3-on-amber-container);
+  }
+
+  :root[data-guild-theme="modern"] .pcr-tags {
+    border: 1px solid var(--m3-outline);
+    background: var(--m3-card);
+  }
+  :root[data-guild-theme="modern"] .pcr-tags:focus-within {
+    border-color: var(--m3-primary);
+    box-shadow: inset 0 0 0 1px var(--m3-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-tag {
+    border-color: transparent;
+    background: var(--m3-secondary-container);
+    color: var(--m3-on-secondary-container);
+  }
+  :root[data-guild-theme="modern"] .pcr-folders {
+    border: 0;
+    background: var(--m3-surface-container);
+  }
+  :root[data-guild-theme="modern"] .pcr-folders > li + li {
+    border-color: var(--m3-outline-variant);
   }
 
   /* Plain tooltip: inverse surface */

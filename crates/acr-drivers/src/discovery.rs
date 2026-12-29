@@ -238,59 +238,182 @@ pub fn validate_executable(path: &Path) -> DriverResult<ResolvedBinary> {
     })
 }
 
+/// User-configurable discovery order and extra absolute search directories (`cli.discoveryOrder`,
+/// `cli.searchDirs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveryOptions {
+    pub order: crate::runtime_settings::DiscoveryOrder,
+    pub search_dirs: Vec<PathBuf>,
+}
+
+fn search_dirs_for_binary(dirs: &[PathBuf], name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "EXE"] {
+                let candidate = if name.to_ascii_lowercase().ends_with(".exe") {
+                    dir.join(name)
+                } else {
+                    dir.join(format!("{name}.{ext}"))
+                };
+                if candidate.is_file() {
+                    out.push(candidate);
+                    break;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+fn order_discovered_candidates(
+    order: crate::runtime_settings::DiscoveryOrder,
+    search_dir_hits: Vec<PathBuf>,
+    installer_hits: Vec<PathBuf>,
+    path_hits: Vec<PathBuf>,
+    default_ordered: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    use crate::runtime_settings::DiscoveryOrder;
+    let mut out = search_dir_hits;
+    match order {
+        DiscoveryOrder::Default => out.extend(default_ordered),
+        DiscoveryOrder::PathFirst => {
+            out.extend(path_hits);
+            out.extend(installer_hits);
+        }
+        DiscoveryOrder::InstallerFirst => {
+            out.extend(installer_hits);
+            out.extend(path_hits);
+        }
+        DiscoveryOrder::NewestFirst => {
+            let mut combined = installer_hits;
+            combined.extend(path_hits);
+            out.extend(sort_codex_candidates_newest_first(combined));
+        }
+    }
+    out
+}
+
 /// Resolves the executable for `harness` from known vendor install paths and absolute `PATH`
 /// entries, rejecting relative paths and Windows script shims.
 pub fn discover_binary(
     harness: HarnessKind,
     extra_candidates: &[String],
 ) -> DriverResult<ResolvedBinary> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    discover_binary_with_options(harness, extra_candidates, &DiscoveryOptions::default())
+}
+
+pub fn discover_binary_with_options(
+    harness: HarnessKind,
+    extra_candidates: &[String],
+    options: &DiscoveryOptions,
+) -> DriverResult<ResolvedBinary> {
+    let mut explicit_candidates: Vec<PathBuf> = Vec::new();
 
     for raw in extra_candidates {
         if let Some(expanded) = expand_candidate(raw) {
-            candidates.push(expanded);
+            explicit_candidates.push(expanded);
         }
     }
 
-    match harness {
+    let (search_dir_hits, installer_hits, path_hits, default_ordered) = match harness {
         HarnessKind::Codex => {
+            let sd = search_dirs_for_binary(&options.search_dirs, "codex");
+            let path_hits: Vec<PathBuf> = search_path("codex").into_iter().collect();
             #[cfg(windows)]
-            candidates.extend(discover_windows_codex_candidates());
+            let (installer_hits, default_ordered) = {
+                let mut installer = discover_windows_codex_appx_exes();
+                if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+                    let bin_root = PathBuf::from(local_app_data)
+                        .join("OpenAI")
+                        .join("Codex")
+                        .join("bin");
+                    let direct = bin_root.join("codex.exe");
+                    if direct.is_file() {
+                        installer.push(direct);
+                    }
+                    if let Ok(entries) = std::fs::read_dir(bin_root) {
+                        for entry in entries.flatten() {
+                            let exe = entry.path().join("codex.exe");
+                            if exe.is_file() {
+                                installer.push(exe);
+                            }
+                        }
+                    }
+                }
+                let mut combined = installer.clone();
+                combined.extend(path_hits.iter().cloned());
+                (installer, sort_codex_candidates_newest_first(combined))
+            };
             #[cfg(not(windows))]
-            if let Some(found) = search_path("codex") {
-                candidates.push(found);
-            }
+            let (installer_hits, default_ordered) = (Vec::new(), path_hits.clone());
+            (sd, installer_hits, path_hits, default_ordered)
         }
         HarnessKind::ClaudeCode => {
+            let sd = search_dirs_for_binary(&options.search_dirs, "claude");
             #[cfg(windows)]
-            candidates.extend(discover_windows_claude_candidates());
-            if let Some(found) = search_path("claude") {
-                candidates.push(found);
-            }
+            let installer_hits = discover_windows_claude_candidates();
+            #[cfg(not(windows))]
+            let installer_hits = Vec::new();
+            let path_hits: Vec<PathBuf> = search_path("claude").into_iter().collect();
+            let mut default_ordered = installer_hits.clone();
+            default_ordered.extend(path_hits.iter().cloned());
+            (sd, installer_hits, path_hits, default_ordered)
         }
         HarnessKind::Acp => {
+            let mut sd = Vec::new();
+            for bin in ["agy", "gemini", "opencode"] {
+                sd.extend(search_dirs_for_binary(&options.search_dirs, bin));
+            }
             #[cfg(windows)]
-            candidates.extend(discover_windows_agy_candidates());
+            let installer_hits = discover_windows_agy_candidates();
+            #[cfg(not(windows))]
+            let installer_hits = Vec::new();
+            let mut path_hits = Vec::new();
             for bin in ["agy", "gemini", "opencode"] {
                 if let Some(found) = search_path(bin) {
-                    candidates.push(found);
+                    path_hits.push(found);
                 }
             }
+            let mut default_ordered = installer_hits.clone();
+            default_ordered.extend(path_hits.iter().cloned());
+            (sd, installer_hits, path_hits, default_ordered)
         }
         HarnessKind::Grok => {
-            if let Some(found) = search_path("grok") {
-                candidates.push(found);
-            }
-            candidates.extend(discover_grok_home_candidates());
+            let sd = search_dirs_for_binary(&options.search_dirs, "grok");
+            let installer_hits = discover_grok_home_candidates();
+            let path_hits: Vec<PathBuf> = search_path("grok").into_iter().collect();
+            let mut default_ordered = path_hits.clone();
+            default_ordered.extend(installer_hits.iter().cloned());
+            (sd, installer_hits, path_hits, default_ordered)
         }
         HarnessKind::Byok => {
             return Err(DriverError::Unsupported(
                 "BYOK driver uses direct HTTPS REST and has no local CLI binary".into(),
             ));
         }
-    }
+    };
 
-    resolve_candidates(candidates, Some(harness), name_for_harness(harness))
+    explicit_candidates.extend(order_discovered_candidates(
+        options.order,
+        search_dir_hits,
+        installer_hits,
+        path_hits,
+        default_ordered,
+    ));
+
+    resolve_candidates(explicit_candidates, Some(harness), name_for_harness(harness))
 }
 
 fn discover_grok_home_candidates() -> Vec<PathBuf> {
@@ -320,20 +443,44 @@ fn name_for_harness(harness: HarnessKind) -> &'static str {
 
 /// Resolves a specific ACP vendor binary from known vendor install paths and absolute `PATH` entries.
 pub fn discover_acp_vendor_binary(vendor_binary: &str) -> DriverResult<ResolvedBinary> {
-    let mut candidates = Vec::new();
+    discover_acp_vendor_binary_with_options(vendor_binary, &DiscoveryOptions::default())
+}
+
+pub fn discover_acp_vendor_binary_with_options(
+    vendor_binary: &str,
+    options: &DiscoveryOptions,
+) -> DriverResult<ResolvedBinary> {
+    let search_dir_hits = search_dirs_for_binary(&options.search_dirs, vendor_binary);
+    let mut installer_hits = Vec::new();
     if vendor_binary.eq_ignore_ascii_case("agy") {
         #[cfg(windows)]
-        candidates.extend(discover_windows_agy_candidates());
-    }
-    if let Some(p) = expand_candidate(vendor_binary) {
-        candidates.push(p);
-    }
-    if let Some(p) = search_path(vendor_binary) {
-        candidates.push(p);
+        installer_hits.extend(discover_windows_agy_candidates());
     }
     if vendor_binary.eq_ignore_ascii_case("grok") {
-        candidates.extend(discover_grok_home_candidates());
+        installer_hits.extend(discover_grok_home_candidates());
     }
+    let mut path_hits = Vec::new();
+    if let Some(p) = expand_candidate(vendor_binary) {
+        path_hits.push(p);
+    }
+    if let Some(p) = search_path(vendor_binary) {
+        path_hits.push(p);
+    }
+    let mut default_ordered = Vec::new();
+    if vendor_binary.eq_ignore_ascii_case("grok") {
+        default_ordered.extend(path_hits.iter().cloned());
+        default_ordered.extend(installer_hits.iter().cloned());
+    } else {
+        default_ordered.extend(installer_hits.iter().cloned());
+        default_ordered.extend(path_hits.iter().cloned());
+    }
+    let candidates = order_discovered_candidates(
+        options.order,
+        search_dir_hits,
+        installer_hits,
+        path_hits,
+        default_ordered,
+    );
     resolve_candidates(candidates, None, vendor_binary)
 }
 
@@ -1051,6 +1198,66 @@ mod tests {
             newer.clone(),
         ]);
         assert_eq!(ranked, vec![newer, older]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_options_respect_search_dirs_and_candidate_order() {
+        use crate::runtime_settings::DiscoveryOrder;
+
+        let dir = env::temp_dir().join(format!("acr-disc-order-{}", uuid::Uuid::new_v4()));
+        let search_dir = dir.join("search");
+        let installer_dir = dir.join("installer");
+        let path_dir = dir.join("path");
+        std::fs::create_dir_all(&search_dir).unwrap();
+        std::fs::create_dir_all(&installer_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let search_bin = search_dir.join("codex.exe");
+        let installer_bin = installer_dir.join("codex.exe");
+        let path_bin = path_dir.join("codex.exe");
+        std::fs::write(&search_bin, b"search").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&installer_bin, b"installer").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&path_bin, b"path").unwrap();
+
+        let path_first = order_discovered_candidates(
+            DiscoveryOrder::PathFirst,
+            vec![search_bin.clone()],
+            vec![installer_bin.clone()],
+            vec![path_bin.clone()],
+            vec![installer_bin.clone(), path_bin.clone()],
+        );
+        assert_eq!(
+            path_first,
+            vec![search_bin.clone(), path_bin.clone(), installer_bin.clone()]
+        );
+
+        let installer_first = order_discovered_candidates(
+            DiscoveryOrder::InstallerFirst,
+            vec![search_bin.clone()],
+            vec![installer_bin.clone()],
+            vec![path_bin.clone()],
+            vec![path_bin.clone(), installer_bin.clone()],
+        );
+        assert_eq!(
+            installer_first,
+            vec![search_bin.clone(), installer_bin.clone(), path_bin.clone()]
+        );
+
+        let newest_first = order_discovered_candidates(
+            DiscoveryOrder::NewestFirst,
+            vec![search_bin.clone()],
+            vec![installer_bin.clone()],
+            vec![path_bin.clone()],
+            vec![installer_bin.clone(), path_bin.clone()],
+        );
+        assert_eq!(
+            newest_first,
+            vec![search_bin, path_bin, installer_bin]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,14 +3,16 @@
  * turn when the CLI stored the quota error as a failed assistant reply). Pure display + on/off
  * intent: the daemon owns scheduling and recovery, so reaching 0 never triggers anything locally.
  */
-import type { QuotaResume } from "@acr/shared-types";
+import type { QuotaResume, SeatId } from "@acr/shared-types";
 import { Clock } from "lucide-react";
 import type { ReactElement } from "react";
 
 import type { Locale, TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import type { ChatEntry } from "../../services";
+import { findSeat, useGuildStore } from "../../stores";
 import { GuildToggle, cx } from "../../ui";
+import { QuotaResetButton } from "../quota/QuotaResets";
 import { formatDuration } from "./format";
 import { useNow } from "./useNow";
 import type { TimelineItem } from "./workSummary";
@@ -141,6 +143,8 @@ function QuotaResumeLabel({ copy }: { copy: QuotaResumeCopy }): ReactElement {
 
 export interface QuotaResumeNoticeProps {
   quotaResume: QuotaResume;
+  /** The stopped agent, whose CLI may have limit resets to use. */
+  seatId?: SeatId | null;
   /** Omit on read-only transports (e.g. Companion without control scope) so no dead switch renders. */
   onToggle?: (operationId: string, enabled: boolean) => Promise<void>;
   /** Render inside the parent `turn-error-*` alert card rather than as a standalone attached strip. */
@@ -151,11 +155,13 @@ export interface QuotaResumeNoticeProps {
 
 export function QuotaResumeNotice({
   quotaResume,
+  seatId,
   onToggle,
   embedded = false,
   nowMs,
 }: QuotaResumeNoticeProps): ReactElement {
   const { t, locale } = useI18n();
+  const harness = useGuildStore((state) => (!seatId ? undefined : findSeat(state.snapshot, seatId)?.harness));
   const enabled = quotaResume.enabled !== false;
   const useLiveClock =
     enabled && nowMs === undefined && Boolean(quotaResume.resumeAt) && !Number.isNaN(Date.parse(quotaResume.resumeAt!));
@@ -179,6 +185,7 @@ export function QuotaResumeNotice({
           <QuotaResumeLabel copy={describeQuotaResume(quotaResume, locale, t, nowMs)} />
         )}
       </span>
+      {harness ? <QuotaResetButton harness={harness} /> : null}
       {onToggle ? (
         <GuildToggle
           size="sm"

@@ -327,7 +327,7 @@ export function CommitRow({ projectId, seatId, commit, hasUpstream, last }: { pr
     <li className="relative min-w-0 ps-[18px]" data-commit-sha={commit.shortSha}>
       <span aria-hidden="true" className={cx("absolute start-[8px] w-[2px] bg-gold-deep/25", last ? "top-0 h-[14px]" : "inset-y-0")} />
       <TimelineDot marker={marker} />
-      <div className="group flex w-full min-w-0 items-start gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
+      <div className="pcr-quiet-host flex w-full min-w-0 items-start gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
         <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 flex-col gap-0.5 text-left outline-none">
           <span className={cx("w-full min-w-0 truncate text-[12px]", hasSubject ? "text-ink" : "italic text-ink-muted", commit.isHead ? "font-extrabold" : "font-bold")} title={subjectLabel}>
             {subjectLabel}
@@ -346,7 +346,7 @@ export function CommitRow({ projectId, seatId, commit, hasUpstream, last }: { pr
           aria-label={t("git.commits.copySha")}
           title={t("git.commits.copySha")}
           onClick={() => void copy()}
-          className="flex-none opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-70"
+          className="pcr-quiet flex-none"
         >
           <Copy />
         </GuildButton>

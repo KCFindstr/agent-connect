@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-quota-resets"
+description = "Enables the list_quota_resets command without any pre-configured scope."
+commands.allow = ["list_quota_resets"]
+
+[[permission]]
+identifier = "deny-list-quota-resets"
+description = "Denies the list_quota_resets command without any pre-configured scope."
+commands.deny = ["list_quota_resets"]

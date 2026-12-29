@@ -11,6 +11,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { isCanvasHotkeyAllowed } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useMentionDirectory, useUiStore } from "../../stores";
+import { getDevicePref } from "../../stores/devicePrefs";
 import { GuildButton, GuildPanel } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { seatSupportsBtw } from "../inspector/composer/composerModel";
@@ -180,7 +181,9 @@ export function QuickPromptPill(): ReactElement {
         starters={starters}
         compact
         autoFocus
-        onSubmitted={() => setExpanded(false)}
+        onSubmitted={() => {
+          if (getDevicePref("chat.quickPromptCloses")) setExpanded(false);
+        }}
         // The composer already opened the seat's `/btw` workbench tab: just get out of the way.
         onBtw={activeOption.seat && seatSupportsBtw(activeOption.seat.harness) ? () => setExpanded(false) : undefined}
         onEscape={() => {

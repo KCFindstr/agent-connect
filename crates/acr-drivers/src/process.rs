@@ -147,13 +147,61 @@ pub(crate) fn set_child_env_var(env: &mut BTreeMap<String, String>, key: &str, v
     env.insert(key.to_string(), value);
 }
 
+/// Wildcard glob matching (`*` matches any sequence) used for append-only `runtime.hiddenEnv`.
+pub(crate) fn env_name_matches_pattern(key: &str, pattern: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    let pat = pattern.trim().to_ascii_uppercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if !pat.contains('*') {
+        return key == pat;
+    }
+    let parts: Vec<&str> = pat.split('*').collect();
+    let mut pos = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if !key.starts_with(part) {
+                return false;
+            }
+            pos = part.len();
+        } else if idx == parts.len() - 1 {
+            if !key[pos..].ends_with(part) {
+                return false;
+            }
+            pos = key.len();
+        } else if let Some(found) = key[pos..].find(part) {
+            pos += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// Builds a child environment from the daemon's own environment (`P0.7`, Gate `G8`).
 /// See [`build_sanitized_env_from`] for the policy.
 pub fn build_sanitized_env(
     port_base: u16,
     overrides: &BTreeMap<String, RedactedSecret>,
 ) -> BTreeMap<String, String> {
-    build_sanitized_env_from(std::env::vars_os(), port_base, overrides)
+    build_sanitized_env_from_with_policy(
+        std::env::vars_os(),
+        port_base,
+        overrides,
+        &crate::runtime_settings::ProcessEnvPolicy::default(),
+    )
+}
+
+pub fn build_sanitized_env_with_policy(
+    port_base: u16,
+    overrides: &BTreeMap<String, RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> BTreeMap<String, String> {
+    build_sanitized_env_from_with_policy(std::env::vars_os(), port_base, overrides, policy)
 }
 
 /// Builds a default-inherit child environment from `host` (`P0.7`, Gate `G8`):
@@ -170,6 +218,20 @@ pub fn build_sanitized_env_from(
     port_base: u16,
     overrides: &BTreeMap<String, RedactedSecret>,
 ) -> BTreeMap<String, String> {
+    build_sanitized_env_from_with_policy(
+        host,
+        port_base,
+        overrides,
+        &crate::runtime_settings::ProcessEnvPolicy::default(),
+    )
+}
+
+pub fn build_sanitized_env_from_with_policy(
+    host: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    port_base: u16,
+    overrides: &BTreeMap<String, RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     #[cfg(windows)]
     let mut seen_upper = std::collections::HashSet::<String>::new();
@@ -178,7 +240,13 @@ pub fn build_sanitized_env_from(
         let (Ok(key), Ok(val)) = (key.into_string(), val.into_string()) else {
             continue;
         };
-        if is_blocked_env_key(&key) || is_unsafe_env_value(&key, &val) {
+        if is_blocked_env_key(&key)
+            || is_unsafe_env_value(&key, &val)
+            || policy
+                .extra_hidden_env
+                .iter()
+                .any(|pat| env_name_matches_pattern(&key, pat))
+        {
             continue;
         }
         #[cfg(windows)]
@@ -213,7 +281,9 @@ pub fn build_sanitized_env_from(
     }
 
     set_child_env_var(&mut env, "PORT_BASE", port_base.to_string());
-    set_child_env_var(&mut env, "PYTHONUTF8", "1".to_string());
+    if policy.python_utf8 {
+        set_child_env_var(&mut env, "PYTHONUTF8", "1".to_string());
+    }
     let (agy_key, agy_value) = AGY_DISABLE_AUTO_UPDATE_ENV;
     set_child_env_var(&mut env, agy_key, agy_value.to_string());
     env
@@ -262,12 +332,27 @@ pub(crate) fn is_valid_env_var_name(key: &str) -> bool {
 
 /// Builds the default-inherit child environment plus validated harness-scoped extras that the
 /// owning driver forces (they win over inherited values and per-seat overrides).
+#[cfg(test)]
 pub(crate) fn build_sanitized_env_with_harness_extras(
     port_base: u16,
     overrides: &BTreeMap<String, RedactedSecret>,
     harness_extras: &BTreeMap<String, RedactedSecret>,
 ) -> BTreeMap<String, String> {
-    let mut env = build_sanitized_env(port_base, overrides);
+    build_sanitized_env_with_harness_extras_and_policy(
+        port_base,
+        overrides,
+        harness_extras,
+        &crate::runtime_settings::ProcessEnvPolicy::default(),
+    )
+}
+
+pub(crate) fn build_sanitized_env_with_harness_extras_and_policy(
+    port_base: u16,
+    overrides: &BTreeMap<String, RedactedSecret>,
+    harness_extras: &BTreeMap<String, RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> BTreeMap<String, String> {
+    let mut env = build_sanitized_env_with_policy(port_base, overrides, policy);
     for (key, secret) in harness_extras {
         let value = secret.expose_secret();
         if !is_valid_env_var_name(key) || is_unsafe_env_value(key, value) {
@@ -282,14 +367,13 @@ pub(crate) fn build_sanitized_env_with_harness_extras(
     env
 }
 
-/// Names (never values) of the environment `spawn_supervised_stdio_with_harness_env` would hand
-/// the child, for launch previews. Sorted, since they come from a `BTreeMap`.
-pub(crate) fn sanitized_env_names_with_harness_extras(
+pub(crate) fn sanitized_env_names_with_harness_extras_and_policy(
     port_base: u16,
     overrides: &BTreeMap<String, RedactedSecret>,
     harness_extras: &BTreeMap<String, RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
 ) -> Vec<String> {
-    build_sanitized_env_with_harness_extras(port_base, overrides, harness_extras)
+    build_sanitized_env_with_harness_extras_and_policy(port_base, overrides, harness_extras, policy)
         .into_keys()
         .collect()
 }
@@ -414,6 +498,13 @@ where
 
 /// Platform-abstracted async stdin writer.
 pub struct ChildStdinPipe(Pin<Box<dyn AsyncWrite + Send + 'static>>);
+
+#[cfg(test)]
+impl ChildStdinPipe {
+    pub(crate) fn from_async_write(writer: impl AsyncWrite + Send + 'static) -> Self {
+        Self(Box::pin(writer))
+    }
+}
 
 impl AsyncWrite for ChildStdinPipe {
     fn poll_write(
@@ -1898,8 +1989,35 @@ pub(crate) fn spawn_supervised_stdio_with_harness_env(
     env_allowlist: &BTreeMap<String, RedactedSecret>,
     harness_extras: &BTreeMap<String, RedactedSecret>,
 ) -> DriverResult<SupervisedStdioProcess> {
-    let sanitized_env =
-        build_sanitized_env_with_harness_extras(port_base, env_allowlist, harness_extras);
+    spawn_supervised_stdio_with_policy(
+        connection_id,
+        executable,
+        args,
+        cwd,
+        port_base,
+        env_allowlist,
+        harness_extras,
+        &crate::runtime_settings::ProcessEnvPolicy::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_supervised_stdio_with_policy(
+    connection_id: ConnectionId,
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    port_base: u16,
+    env_allowlist: &BTreeMap<String, RedactedSecret>,
+    harness_extras: &BTreeMap<String, RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> DriverResult<SupervisedStdioProcess> {
+    let sanitized_env = build_sanitized_env_with_harness_extras_and_policy(
+        port_base,
+        env_allowlist,
+        harness_extras,
+        policy,
+    );
     let names = sanitized_env.keys().cloned().collect();
     let mut process = spawn_with_env(connection_id, executable, args, cwd, sanitized_env)?;
     process.environment_names = names;
@@ -3800,5 +3918,50 @@ mod tests {
             zombies.is_empty(),
             "repeated Unix tree cycles must not accumulate zombie children: {zombies:?}"
         );
+    }
+
+    #[test]
+    fn sanitized_env_policy_hides_extra_patterns_and_toggles_python_utf8() {
+        use crate::runtime_settings::ProcessEnvPolicy;
+        use std::ffi::OsString;
+
+        let host: Vec<(OsString, OsString)> = vec![
+            ("SAFE_KEEP".into(), "ok".into()),
+            ("CORPORATE_SECRET_KEY".into(), "hidden-1".into()),
+            ("EXACT_HIDE".into(), "hidden-2".into()),
+            ("ACR_DAEMON_TOKEN".into(), "builtin-blocked".into()),
+        ];
+
+        // Default policy preserves PYTHONUTF8=1 and keeps non-blocked vars.
+        let default_env = build_sanitized_env_from_with_policy(
+            host.clone(),
+            4310,
+            &BTreeMap::new(),
+            &ProcessEnvPolicy::default(),
+        );
+        assert_eq!(default_env.get("PYTHONUTF8").map(String::as_str), Some("1"));
+        assert_eq!(default_env.get("SAFE_KEEP").map(String::as_str), Some("ok"));
+        assert_eq!(
+            default_env.get("CORPORATE_SECRET_KEY").map(String::as_str),
+            Some("hidden-1")
+        );
+        assert!(!default_env.contains_key("ACR_DAEMON_TOKEN"));
+
+        // Custom policy strips matching wildcards/exact names and can disable PYTHONUTF8.
+        let custom_policy = ProcessEnvPolicy {
+            extra_hidden_env: vec!["*_SECRET_*".into(), "EXACT_HIDE".into()],
+            python_utf8: false,
+        };
+        let custom_env = build_sanitized_env_from_with_policy(
+            host,
+            4310,
+            &BTreeMap::new(),
+            &custom_policy,
+        );
+        assert_eq!(custom_env.get("SAFE_KEEP").map(String::as_str), Some("ok"));
+        assert!(!custom_env.contains_key("CORPORATE_SECRET_KEY"));
+        assert!(!custom_env.contains_key("EXACT_HIDE"));
+        assert!(!custom_env.contains_key("ACR_DAEMON_TOKEN"));
+        assert!(!custom_env.contains_key("PYTHONUTF8"));
     }
 }

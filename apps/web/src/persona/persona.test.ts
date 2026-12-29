@@ -6,6 +6,7 @@ import { seedProjects, seedSeats } from "../services/demo/seedCampus";
 import { createSnapshotRefresher } from "../services/snapshotRefresher";
 import { patchRuntime } from "../services/snapshotPatch";
 import { useAgentPresence } from "../stores/agentPresenceStore";
+import { resetDevicePref, setDevicePref } from "../stores/devicePrefs";
 import {
   CustomPersonaSyncController,
   LEGACY_PERSONA_SYNC_V1_KEY,
@@ -238,6 +239,15 @@ function testAgentPresence(): void {
   assert(useAgentPresence.getState().queue.length === 32, "the queue is capped");
   store.reset();
   assert(useAgentPresence.getState().queue.length === 0, "reset empties everything");
+  try {
+    setDevicePref("campus.bubbleTime", "long");
+    store.speak("b", "hi", null);
+    const stay = (useAgentPresence.getState().speech.b?.until ?? 0) - Date.now();
+    assert(stay > SPEECH_MIN_MS * 1.5, "a long bubble time keeps the line up longer");
+  } finally {
+    resetDevicePref("campus.bubbleTime");
+    store.reset();
+  }
 }
 
 function testPersonaSync(): void {

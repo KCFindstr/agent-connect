@@ -1,5 +1,5 @@
 /**
- * Unified pinned artifact display card and list, shared across the Seat Inspector and Whiteboard.
+ * Unified artifact display card and list, shared across the Seat Inspector and Whiteboard.
  * The card shows provenance and a preview button; full screen, details and the path actions sit in
  * its `⋯` menu. The inline preview and the full screen view share one lazy artifact fetch.
  */
@@ -12,6 +12,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useUserName } from "../../stores";
 import type { GuildMenuItem } from "../../ui";
 import { CharacterPortraitFrame, GuildButton, cx, seatVisualFamily } from "../../ui";
+import { ArtifactPinButton } from "./artifactPin";
 import { resolveArtifactProvenance } from "./artifactProvenance";
 import type { HtmlViewMode } from "./artifactPreview";
 import {
@@ -69,9 +70,9 @@ export function shouldLoadArtifactContent(state: ArtifactViewState): boolean {
   return state.previewOpen || state.fullscreenOpen;
 }
 
-/** Returns pinned artifacts sorted newest-first without mutating the input array. */
+/** Returns artifacts sorted by their last update, newest first, without mutating the input array. */
 export function sortArtifactsNewestFirst(artifacts: readonly WhiteboardArtifact[]): WhiteboardArtifact[] {
-  return [...artifacts].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return [...artifacts].sort((a, b) => (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt));
 }
 
 function BreakablePath({ path }: { path: string }): ReactElement {
@@ -134,6 +135,7 @@ export function ArtifactCard({
   const active = canPreview && shouldLoadArtifactContent(view);
   const content = useArtifactContent(artifact, active);
   const { branch, commit, relPath, producer } = resolveArtifactProvenance(artifact);
+  const version = artifact.version ?? 1;
   const allowFullscreen = canPreview && canOpenArtifactFullscreen(artifact, active ? content : undefined);
   const menuTarget: RichMenuTarget = { kind: "artifact", artifactId: artifact.artifactId, projectId: artifact.projectId, artifact };
   const menuLead: GuildMenuItem[] = [];
@@ -158,6 +160,7 @@ export function ArtifactCard({
         <FileKindIcon mime={artifact.mimeType} name={artifact.sourceRelPath} size={16} className="mt-0.5" />
         <h4 className="pcr-display min-w-0 flex-1 break-words text-[13.5px] leading-snug text-ink">{artifact.title}</h4>
         <span className="mt-0.5 flex-none text-[11px] text-ink-muted" title={artifact.mimeType}>{formatBytes(locale, artifact.byteSize)}</span>
+        <ArtifactPinButton artifact={artifact} />
         <RichMenuButton target={menuTarget} omit={["openPreview"]} lead={menuLead} />
       </header>
       <p className="flex min-w-0 items-start gap-1.5 text-[11.5px] text-ink-soft" title={relPath}>
@@ -184,12 +187,15 @@ export function ArtifactCard({
               showCrown={false}
               framed={false}
             />
-            <span className="min-w-0 truncate text-ink-soft">{t("whiteboard.artifacts.pinnedBy", { name: pinnedBy.displayName })}</span>
+            <span className="min-w-0 truncate text-ink-soft">{t("whiteboard.artifacts.from", { name: pinnedBy.displayName })}</span>
           </>
         ) : (
-          <span className="min-w-0 truncate text-ink-muted">{t("whiteboard.artifacts.pinnedBy", { name: userName })}</span>
+          <span className="min-w-0 truncate text-ink-muted">{t("whiteboard.artifacts.from", { name: userName })}</span>
         )}
-        <span className="flex-none text-[11px] text-ink-muted">{relative(artifact.createdAt)}</span>
+        <span className="flex-none text-[11px] text-ink-muted">
+          {version > 1 ? `${t("whiteboard.artifacts.version", { version })} · ` : ""}
+          {relative(artifact.updatedAt ?? artifact.createdAt)}
+        </span>
         {canPreview ? (
           <GuildButton
             size="xs"
@@ -232,6 +238,11 @@ export function ArtifactCard({
           <MetaRow label={t("whiteboard.artifacts.createdAt")} mono={false}>
             {new Date(artifact.createdAt).toLocaleString(locale)}
           </MetaRow>
+          {version > 1 && artifact.updatedAt ? (
+            <MetaRow label={t("whiteboard.artifacts.updatedAt")} mono={false}>
+              {new Date(artifact.updatedAt).toLocaleString(locale)}
+            </MetaRow>
+          ) : null}
         </dl>
       ) : null}
       {canPreview && view.fullscreenMounted ? (

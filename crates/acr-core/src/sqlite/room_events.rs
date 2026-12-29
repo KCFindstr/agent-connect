@@ -98,6 +98,22 @@ impl SqliteStore {
         project_id: &str,
         deed: NewRoomEvent,
     ) -> CoreResult<RoomEventRecord> {
+        self.record_room_event_reporting_prune_error(seat_id, display_name, project_id, deed)
+            .await
+            .map(|(record, _)| record)
+    }
+
+    /// Persists one room presence event and runs retention pruning when guild settings can be read.
+    /// If reading guild settings fails, the event still commits and pruning is skipped so room
+    /// history is never deleted under an assumed shorter default; the settings error is returned
+    /// so callers with logging can warn.
+    pub async fn record_room_event_reporting_prune_error(
+        &self,
+        seat_id: &str,
+        display_name: &str,
+        project_id: &str,
+        deed: NewRoomEvent,
+    ) -> CoreResult<(RoomEventRecord, Option<CoreError>)> {
         let now = Utc::now();
         let display_name = crate::redaction::redact_sensitive_text(display_name);
         let (kind, text, emotion, emote, target) = match deed {
@@ -138,33 +154,47 @@ impl SqliteStore {
         .await
         .map_err(storage_error)?;
 
-        sqlx::query(
-            "DELETE FROM room_events WHERE seq IN (
-                SELECT seq FROM room_events WHERE seq <= (
-                    SELECT seq FROM room_events ORDER BY seq DESC LIMIT 1 OFFSET ?
-                ) ORDER BY seq LIMIT ?
-             )",
-        )
-        .bind(ROOM_EVENTS_MAX_ENTRIES)
-        .bind(RETENTION_BATCH)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
+        let prune_error = match super::devices::load_guild_settings_from(&mut tx).await {
+            Ok(settings) => {
+                let max_entries = i64::from(
+                    settings
+                        .effective_u32("retention.worldEvents", None)
+                        .clamp(500, 100_000),
+                );
+                sqlx::query(
+                    "DELETE FROM room_events WHERE seq IN (
+                        SELECT seq FROM room_events WHERE seq <= (
+                            SELECT seq FROM room_events ORDER BY seq DESC LIMIT 1 OFFSET ?
+                        ) ORDER BY seq LIMIT ?
+                     )",
+                )
+                .bind(max_entries)
+                .bind(RETENTION_BATCH)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_error)?;
+                None
+            }
+            Err(err) => Some(err),
+        };
 
         tx.commit().await.map_err(storage_error)?;
 
-        Ok(RoomEventRecord {
-            seq: u64::try_from(seq_i64).unwrap_or(0),
-            at: now,
-            kind,
-            seat_id: seat_id.to_owned(),
-            display_name,
-            project_id: project_id.to_owned(),
-            text,
-            emotion,
-            emote,
-            target,
-        })
+        Ok((
+            RoomEventRecord {
+                seq: u64::try_from(seq_i64).unwrap_or(0),
+                at: now,
+                kind,
+                seat_id: seat_id.to_owned(),
+                display_name,
+                project_id: project_id.to_owned(),
+                text,
+                emotion,
+                emote,
+                target,
+            },
+            prune_error,
+        ))
     }
 
     /// Reads matching room events, returning the newest `limit` matching rows in oldest-first order
@@ -375,5 +405,81 @@ mod tests {
             .unwrap();
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.events[0].text.as_deref(), Some("One"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_settings_skips_room_event_pruning_and_missing_row_uses_default() {
+        let store = SqliteStore::open(Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        // Pre-populate 5,005 room events (exceeding default 5,000 cap).
+        let mut tx = store.pool().begin().await.unwrap();
+        for i in 1..=5_005_i64 {
+            sqlx::query(
+                "INSERT INTO room_events (created_at, created_at_ms, kind, seat_id, display_name, project_id, text)
+                 VALUES ('2026-01-01T00:00:00Z', ?, 'speak', 'seat-a', 'Claude', 'proj-1', ?)",
+            )
+            .bind(i)
+            .bind(format!("msg-{i}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
+             VALUES ('guild_settings', '{corrupt', '2026-01-01T00:00:00Z', 0)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (rec, warn) = store
+            .record_room_event_reporting_prune_error(
+                "seat-a",
+                "Claude",
+                "proj-1",
+                NewRoomEvent::Speak {
+                    text: "fresh-while-corrupt".into(),
+                    emotion: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.text.as_deref(), Some("fresh-while-corrupt"));
+        assert!(warn.is_some(), "corrupt settings must report a prune warning");
+        let count_corrupt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM room_events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            count_corrupt, 5_006,
+            "corrupt settings must commit new event and skip pruning"
+        );
+
+        // Missing settings row falls back to the default (5,000 entries).
+        sqlx::query("DELETE FROM daemon_meta WHERE key = 'guild_settings'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let (_rec2, warn2) = store
+            .record_room_event_reporting_prune_error(
+                "seat-a",
+                "Claude",
+                "proj-1",
+                NewRoomEvent::Speak {
+                    text: "fresh-default".into(),
+                    emotion: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(warn2.is_none());
+        let count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM room_events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count_after, ROOM_EVENTS_MAX_ENTRIES);
     }
 }

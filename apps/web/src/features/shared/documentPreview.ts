@@ -50,8 +50,8 @@ export function previewCanFullscreen(kind: DocumentPreviewKind): boolean {
  * Starting view for a kind with a Rendered / Source toggle: a link to a line (`focusLine`) opens the
  * source so the line can be shown; anything else opens rendered.
  */
-export function defaultPreviewMode(focusLine?: number): PreviewMode {
-  return focusLine !== undefined ? "source" : "rendered";
+export function defaultPreviewMode(focusLine?: number, preferred: PreviewMode = "rendered"): PreviewMode {
+  return focusLine !== undefined ? "source" : preferred;
 }
 
 /** Source lines of a passage picked from rendered Markdown, matching verbatim or by its first line. */

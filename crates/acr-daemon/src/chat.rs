@@ -718,10 +718,22 @@ impl ChatCapture {
             let summary = changes.summary();
             match self
                 .review_store
-                .store_turn_changes(&self.operation_id, &turn_id, &changes.into_files())
+                .store_turn_changes_reporting_prune_error(
+                    &self.operation_id,
+                    &turn_id,
+                    &changes.into_files(),
+                )
                 .await
             {
-                Ok(()) => {
+                Ok(prune_warn) => {
+                    if let Some(error) = prune_warn {
+                        tracing::warn!(
+                            operation_id = %self.operation_id,
+                            turn_id = %turn_id,
+                            %error,
+                            "could not read guild settings for retention.changeTurns; skipped turn-change pruning"
+                        );
+                    }
                     for captured in self
                         .transcript
                         .entries

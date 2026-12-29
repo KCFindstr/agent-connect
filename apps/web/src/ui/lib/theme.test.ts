@@ -321,6 +321,8 @@ export function runThemeTests(): { passed: number } {
     assert(loadPersistedUi().lightingAuto && useUiStore.getState().lightingMood === moodForTime(), "Auto follows the clock again");
     const at = (hour: number) => moodForTime(new Date(2026, 0, 1, hour));
     assert(at(5) === "lantern-evening" && at(6) === "morning" && at(12) === "afternoon" && at(18) === "lantern-evening", "the clock picks morning from 6, afternoon from 12, evening from 18");
+    const moved = (hour: number) => moodForTime(new Date(2026, 0, 1, hour), [8, 13, 20]);
+    assert(moved(7) === "lantern-evening" && moved(8) === "morning" && moved(13) === "afternoon" && moved(19) === "afternoon" && moved(20) === "lantern-evening", "the starting hours can be moved");
 
     // Corrupted JSON falls back cleanly and subsequent writes recover the key.
     persistStorage.setItem(UI_STORAGE_KEY, "{not-valid-json");

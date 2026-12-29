@@ -10,20 +10,24 @@ export interface SettingsSectionProps {
   actions?: ReactNode;
   children?: ReactNode;
   className?: string;
+  /** The body is a list of `SettingRow`s, which bring their own spacing and lines. */
+  rows?: boolean;
+  /** Only the heading shows. */
+  folded?: boolean;
 }
 
-export function SettingsSection({ title, description, icon, actions, children, className }: SettingsSectionProps): ReactElement {
+export function SettingsSection({ title, description, icon, actions, children, className, rows = false, folded = false }: SettingsSectionProps): ReactElement {
   return (
     <GuildPanel
       variant="vellum"
-      padding="sm"
+      padding={folded ? "none" : "sm"}
       flourishes={false}
       title={title}
       headerIcon={icon}
       headerActions={actions}
       headingLevel={3}
       className={className}
-      bodyClassName={cx("flex flex-col gap-3")}
+      bodyClassName={cx("flex flex-col", folded ? "hidden" : rows ? "!py-1" : "gap-3")}
     >
       {description ? <p className="text-[12.5px] leading-snug text-ink-soft">{description}</p> : null}
       {children}

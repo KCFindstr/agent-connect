@@ -10,11 +10,12 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::validate_single_component_id;
+use acr_core::settings::GuildSettings;
 use acr_core::sqlite::ManagedWorktree;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -22,9 +23,14 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::repository_inspection::{git_binary, resolve, run_git, Scratch};
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_OUTPUT: u64 = 1024 * 1024;
 const MAX_BRANCH_SUFFIX: u32 = 99;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WorktreeCheckoutOptions {
+    allow_lfs: bool,
+    allow_submodules: bool,
+}
 
 /// A repository that can be split into worktrees.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +54,11 @@ pub(crate) struct WorktreeContents {
 }
 
 pub struct WorktreeManager {
-    root_dir: PathBuf,
+    default_root_dir: PathBuf,
+    root_dir: RwLock<PathBuf>,
     workspaces_dir: PathBuf,
+    worktree_lfs: AtomicBool,
+    worktree_submodules: AtomicBool,
     repo_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     project_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -107,15 +116,58 @@ impl WorktreeManager {
             ));
         }
         Ok(Self {
-            root_dir,
+            default_root_dir: root_dir.clone(),
+            root_dir: RwLock::new(root_dir),
             workspaces_dir,
+            worktree_lfs: AtomicBool::new(false),
+            worktree_submodules: AtomicBool::new(false),
             repo_locks: Mutex::new(HashMap::new()),
             project_locks: Mutex::new(HashMap::new()),
         })
     }
 
-    pub fn root_dir(&self) -> &Path {
-        &self.root_dir
+    pub fn root_dir(&self) -> PathBuf {
+        self.root_dir
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| self.default_root_dir.clone())
+    }
+
+    /// Synchronizes worktree root (`git.worktreeDir`) and trusted checkout switches
+    /// (`git.worktreeLfs`, `git.worktreeSubmodules`) from `GuildSettings`.
+    pub fn sync_settings(&self, settings: &GuildSettings) {
+        self.worktree_lfs.store(
+            settings.effective_bool("git.worktreeLfs", None),
+            Ordering::Relaxed,
+        );
+        self.worktree_submodules.store(
+            settings.effective_bool("git.worktreeSubmodules", None),
+            Ordering::Relaxed,
+        );
+        let next_root = match settings
+            .effective_opt_str("git.worktreeDir", None)
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+        {
+            Some(raw) => match validate_custom_worktree_root(&raw) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    tracing::warn!(%err, "ignoring invalid git.worktreeDir setting; falling back to default");
+                    self.default_root_dir.clone()
+                }
+            },
+            None => self.default_root_dir.clone(),
+        };
+        if let Ok(mut guard) = self.root_dir.write() {
+            *guard = next_root;
+        }
+    }
+
+    fn checkout_options(&self, trusted: bool) -> WorktreeCheckoutOptions {
+        WorktreeCheckoutOptions {
+            allow_lfs: trusted && self.worktree_lfs.load(Ordering::Relaxed),
+            allow_submodules: trusted && self.worktree_submodules.load(Ordering::Relaxed),
+        }
     }
 
     /// The folder of a project without one of its own.
@@ -149,7 +201,7 @@ impl WorktreeManager {
     pub fn seat_worktree_path(&self, repo_hash: &str, name: &str) -> CoreResult<PathBuf> {
         let repo_hash = validate_single_component_id("repo_hash", repo_hash)?;
         let name = validate_single_component_id("worktree name", name)?;
-        Ok(self.root_dir.join(repo_hash).join(name))
+        Ok(self.root_dir().join(repo_hash).join(name))
     }
 
     /// One Git ref change at a time per repository.
@@ -177,10 +229,21 @@ impl WorktreeManager {
     }
 
     /// The repository of a folder, or `None` when it cannot be split into worktrees.
+    #[cfg(test)]
     pub(crate) async fn split_repo(&self, repo: &str) -> Option<SplitRepo> {
+        self.split_repo_for_project(repo, false).await
+    }
+
+    /// The repository of a folder for a project with trust state `trusted`.
+    pub(crate) async fn split_repo_for_project(
+        &self,
+        repo: &str,
+        trusted: bool,
+    ) -> Option<SplitRepo> {
         let path = PathBuf::from(repo);
         let common_dir = path.join(".git");
-        if !has_expected_common_dir(&path, &common_dir).await {
+        let allow_lfs = self.checkout_options(trusted).allow_lfs;
+        if !has_expected_common_dir_for(&path, &common_dir, allow_lfs).await {
             return None;
         }
         let top = git(&path, &[arg("rev-parse"), arg("--show-toplevel")])
@@ -209,6 +272,7 @@ impl WorktreeManager {
     }
 
     /// Creates a worktree for a seat on a new branch. Nothing is recorded yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn create(
         &self,
         repo: &SplitRepo,
@@ -216,6 +280,20 @@ impl WorktreeManager {
         seat_id: &str,
         base_branch: Option<&str>,
         branch_prefix: Option<&str>,
+    ) -> CoreResult<ManagedWorktree> {
+        self.create_for_project(repo, project_id, seat_id, base_branch, branch_prefix, false)
+            .await
+    }
+
+    /// Creates a worktree for a seat on a new branch, honoring trusted-only LFS/submodule settings.
+    pub(crate) async fn create_for_project(
+        &self,
+        repo: &SplitRepo,
+        project_id: &str,
+        seat_id: &str,
+        base_branch: Option<&str>,
+        branch_prefix: Option<&str>,
+        trusted: bool,
     ) -> CoreResult<ManagedWorktree> {
         let head_oid = match base_branch {
             Some(branch) => {
@@ -230,13 +308,14 @@ impl WorktreeManager {
             }
             None => repo.head_oid.clone(),
         };
-        self.create_at(repo, project_id, seat_id, head_oid, branch_prefix)
+        self.create_at(repo, project_id, seat_id, head_oid, branch_prefix, trusted)
             .await
     }
 
     /// Creates a worktree for a forked seat holding the source folder's current files: the
     /// source's commit, plus its uncommitted edits and new (not ignored) files left uncommitted.
     /// The source folder is read through a temporary index, so nothing in it changes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn create_fork(
         &self,
         repo: &SplitRepo,
@@ -245,9 +324,30 @@ impl WorktreeManager {
         source_dir: &Path,
         branch_prefix: Option<&str>,
     ) -> CoreResult<ManagedWorktree> {
+        self.create_fork_for_project(repo, project_id, seat_id, source_dir, branch_prefix, false)
+            .await
+    }
+
+    /// Creates a forked worktree honoring trusted-only LFS/submodule settings.
+    pub(crate) async fn create_fork_for_project(
+        &self,
+        repo: &SplitRepo,
+        project_id: &str,
+        seat_id: &str,
+        source_dir: &Path,
+        branch_prefix: Option<&str>,
+        trusted: bool,
+    ) -> CoreResult<ManagedWorktree> {
         let (head_oid, tree) = snapshot_tree(source_dir).await?;
         let worktree = self
-            .create_at(repo, project_id, seat_id, head_oid.clone(), branch_prefix)
+            .create_at(
+                repo,
+                project_id,
+                seat_id,
+                head_oid.clone(),
+                branch_prefix,
+                trusted,
+            )
             .await?;
         let target = PathBuf::from(&worktree.worktree_path);
         if let Err(err) = overlay_tree(&target, &tree).await {
@@ -266,9 +366,11 @@ impl WorktreeManager {
         seat_id: &str,
         head_oid: String,
         branch_prefix: Option<&str>,
+        trusted: bool,
     ) -> CoreResult<ManagedWorktree> {
         let _guard = self.lock_repo(&repo.path).await;
-        if !has_expected_common_dir(&repo.path, &repo.common_dir).await {
+        let opts = self.checkout_options(trusted);
+        if !has_expected_common_dir_for(&repo.path, &repo.common_dir, opts.allow_lfs).await {
             return Err(failed("use the original repository Git directory"));
         }
         let short = short_seat_id(seat_id);
@@ -278,10 +380,11 @@ impl WorktreeManager {
         let worktree_id = format!("wt-{}", uuid::Uuid::new_v4().simple());
         let hash = Self::repo_hash(&repo.path);
         let name = format!("{short}-{}", &worktree_id[3..11]);
+        let root = self.root_dir();
         let path = self.seat_worktree_path(&hash, &name)?;
-        ensure_private_dir(&self.root_dir)?;
-        ensure_private_dir(&self.root_dir.join(&hash))?;
-        let added = git(
+        ensure_private_dir(&root)?;
+        ensure_private_dir(&root.join(&hash))?;
+        let added = git_env_with_options(
             &repo.path,
             &[
                 arg("worktree"),
@@ -292,6 +395,8 @@ impl WorktreeManager {
                 path.as_os_str(),
                 arg(&head_oid),
             ],
+            &[],
+            opts,
         )
         .await;
         let branch_ref = format!("refs/heads/{branch}");
@@ -299,6 +404,18 @@ impl WorktreeManager {
             // No agent has used this folder or branch, so nothing can be lost.
             discard_new_worktree(&repo.path, &path, &branch_ref, &head_oid).await;
             return Err(err);
+        }
+        if opts.allow_submodules && path.join(".gitmodules").is_file() {
+            if let Err(err) = git_env_with_options(
+                &path,
+                &[arg("submodule"), arg("update"), arg("--init"), arg("--recursive")],
+                &[("GIT_ALLOW_PROTOCOL", arg("file:https:http:ssh"))],
+                opts,
+            )
+            .await
+            {
+                tracing::warn!(%err, path = %path.display(), "trusted worktree submodule initialization failed");
+            }
         }
         Ok(ManagedWorktree {
             worktree_id,
@@ -310,6 +427,7 @@ impl WorktreeManager {
             branch_ref,
             base_oid: head_oid,
             created_at: Utc::now().to_rfc3339(),
+            branch_created_by_app: true,
         })
     }
 
@@ -360,22 +478,33 @@ impl WorktreeManager {
     }
 
     /// Makes a deleted worktree folder again from its branch. Returns false when the branch is gone.
-    pub(crate) async fn restore(&self, worktree: &ManagedWorktree) -> CoreResult<bool> {
+    pub(crate) async fn restore_for_project(
+        &self,
+        worktree: &ManagedWorktree,
+        trusted: bool,
+    ) -> CoreResult<bool> {
         let repo = PathBuf::from(&worktree.repo_path);
         let _guard = self.lock_repo(&repo).await;
-        if !config_is_plain(Path::new(&worktree.repo_common_dir)).await {
+        let opts = self.checkout_options(trusted);
+        if !config_is_plain_for(Path::new(&worktree.repo_common_dir), opts.allow_lfs).await {
             return Err(failed("use a repository with its own filter programs"));
         }
         if self.ref_oid(&repo, &worktree.branch_ref).await.is_none() {
             return Ok(false);
         }
         let path = Path::new(&worktree.worktree_path);
-        let parent = path.parent().filter(|p| p.parent() == Some(&self.root_dir));
-        let parent = parent.ok_or_else(|| failed("recreate a folder outside the app's own"))?;
-        ensure_private_dir(&self.root_dir)?;
+        let current_root = self.root_dir();
+        let matched_root = [current_root, self.default_root_dir.clone()]
+            .into_iter()
+            .find(|root| path.parent().and_then(|p| p.parent()) == Some(root.as_path()))
+            .ok_or_else(|| failed("recreate a folder outside the app's own"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| failed("recreate a folder outside the app's own"))?;
+        ensure_private_dir(&matched_root)?;
         ensure_private_dir(parent)?;
         let branch = short_branch(&worktree.branch_ref);
-        git(
+        git_env_with_options(
             &repo,
             &[
                 arg("worktree"),
@@ -384,6 +513,8 @@ impl WorktreeManager {
                 path.as_os_str(),
                 arg(branch),
             ],
+            &[],
+            opts,
         )
         .await?;
         Ok(true)
@@ -523,6 +654,33 @@ impl WorktreeManager {
         }
     }
 
+    /// Checks which branch ref `worktree` currently has checked out BEFORE `git worktree remove`
+    /// runs, so cleanup never deletes a user-created branch reusing an externally renamed name.
+    /// For a deleted folder (`missing == true`), reads `git worktree list --porcelain -z` so
+    /// normal deleted-folder cleanup still confirms the app branch.
+    async fn worktree_checked_out_branch(
+        &self,
+        repo: &Path,
+        worktree: &ManagedWorktree,
+        missing: bool,
+    ) -> Option<String> {
+        let path = Path::new(&worktree.worktree_path);
+        if !missing && self.is_intact(worktree) {
+            return git(path, &[arg("symbolic-ref"), arg("--quiet"), arg("HEAD")])
+                .await
+                .ok()
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty());
+        }
+        let list = git(
+            repo,
+            &[arg("worktree"), arg("list"), arg("--porcelain"), arg("-z")],
+        )
+        .await
+        .ok()?;
+        porcelain_worktree_branch(&list, path)
+    }
+
     /// Removes a worktree whose contents still match what was agreed to. Returns whether its branch
     /// was kept because it holds commits nothing else does.
     pub(crate) async fn remove(
@@ -546,6 +704,10 @@ impl WorktreeManager {
                 "the worktree changed; look at it again before removing it",
             ));
         }
+        let checked_out_expected_branch = self
+            .worktree_checked_out_branch(&repo, worktree, current.missing)
+            .await
+            .is_some_and(|branch| branch == worktree.branch_ref);
         let path = Path::new(&worktree.worktree_path);
         let mut args = vec![arg("worktree"), arg("remove")];
         if force || expected.missing {
@@ -574,8 +736,10 @@ impl WorktreeManager {
             list.split('\0').any(|entry| entry == line)
         })
         .unwrap_or(true);
-        if in_use
-            || !worktree.branch_ref.starts_with("refs/heads/acr/")
+        if !checked_out_expected_branch
+            || in_use
+            || !worktree.branch_created_by_app
+            || !worktree.branch_ref.starts_with("refs/heads/")
             || self.unmerged(&repo, &tip, &worktree.branch_ref).await != Some(0)
         {
             return Ok(true);
@@ -592,6 +756,98 @@ impl WorktreeManager {
         .await;
         Ok(deleted.is_err())
     }
+}
+
+/// Parses `git worktree list --porcelain -z` and returns the checked-out `branch` ref for the
+/// stanza matching `target_path` (even when `target_path` has already been removed from disk).
+fn porcelain_worktree_branch(list: &str, target_path: &Path) -> Option<String> {
+    let target_key = normalize_worktree_path_for_match(target_path);
+    let mut current_path: Option<&str> = None;
+    let mut current_branch: Option<&str> = None;
+
+    let check_stanza = |wt_path: Option<&str>, wt_branch: Option<&str>| -> Option<String> {
+        let wt_path = wt_path?;
+        let candidate_key = normalize_worktree_path_for_match(Path::new(wt_path));
+        let matches = {
+            #[cfg(windows)]
+            {
+                candidate_key.eq_ignore_ascii_case(&target_key)
+            }
+            #[cfg(not(windows))]
+            {
+                candidate_key == target_key
+            }
+        };
+        if matches {
+            wt_branch
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    };
+
+    for entry in list.split('\0') {
+        if entry.is_empty() {
+            if let Some(branch) = check_stanza(current_path, current_branch) {
+                return Some(branch);
+            }
+            current_path = None;
+            current_branch = None;
+            continue;
+        }
+        if let Some(p) = entry.strip_prefix("worktree ") {
+            current_path = Some(p);
+        } else if let Some(b) = entry.strip_prefix("branch ") {
+            current_branch = Some(b);
+        }
+    }
+    check_stanza(current_path, current_branch)
+}
+
+/// Canonicalizes `path` (or its nearest existing ancestor when the worktree folder was already
+/// deleted) and strips Windows verbatim prefixes & separator differences for reliable path match.
+fn normalize_worktree_path_for_match(path: &Path) -> String {
+    let resolved = resolve_with_existing_ancestor(path);
+    let raw = resolved.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(norm) = raw.strip_prefix(r"\\?\") {
+        norm.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(windows)]
+    let normalized = stripped.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = stripped;
+    normalized.trim_end_matches('/').to_owned()
+}
+
+fn resolve_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for comp in suffix.into_iter().rev() {
+                base.push(comp);
+            }
+            return base;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
 }
 
 fn short_branch(branch_ref: &str) -> &str {
@@ -625,13 +881,39 @@ fn short_seat_id(seat_id: &str) -> String {
     hex::encode(Sha256::digest(seat_id.as_bytes()))[..8].to_string()
 }
 
-async fn has_expected_common_dir(checkout: &Path, expected: &Path) -> bool {
+fn validate_custom_worktree_root(raw: &str) -> CoreResult<PathBuf> {
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "worktree directory contains invalid characters",
+        ));
+    }
+    let dir = PathBuf::from(raw);
+    if !dir.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "worktree directory must be an absolute path",
+        ));
+    }
+    acr_core::artifact_fs::reject_symlink_or_reparse_ancestors(&dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if !meta.is_dir() || acr_core::artifact_fs::is_symlink_or_reparse(&meta) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "worktree directory must be a real directory, not a file or symlink",
+            ));
+        }
+    }
+    Ok(dir)
+}
+
+async fn has_expected_common_dir_for(checkout: &Path, expected: &Path, allow_lfs: bool) -> bool {
     use acr_core::sqlite::world::{canonical_repo_path, repo_paths_equal};
 
     if !expected
         .symlink_metadata()
         .is_ok_and(|meta| meta.is_dir() && !acr_core::artifact_fs::is_symlink_or_reparse(&meta))
-        || !config_is_plain(expected).await
+        || !config_is_plain_for(expected, allow_lfs).await
     {
         return false;
     }
@@ -648,8 +930,9 @@ async fn has_expected_common_dir(checkout: &Path, expected: &Path) -> bool {
     }
 }
 
-/// The repository's own configuration runs no program during a checkout and reads no other file.
-async fn config_is_plain(common_dir: &Path) -> bool {
+/// The repository's own configuration runs no program during a checkout and reads no other file
+/// (except `filter.lfs.*` when `allow_lfs` is enabled for a user-trusted project).
+async fn config_is_plain_for(common_dir: &Path, allow_lfs: bool) -> bool {
     for name in ["config", "config.worktree"] {
         let file = common_dir.join(name);
         match fs::symlink_metadata(&file) {
@@ -675,7 +958,9 @@ async fn config_is_plain(common_dir: &Path) -> bool {
         };
         let special = keys.split('\0').any(|key| {
             let key = key.to_ascii_lowercase();
-            key.starts_with("filter.")
+            let disallowed_filter =
+                key.starts_with("filter.") && !(allow_lfs && key.starts_with("filter.lfs."));
+            disallowed_filter
                 || key.starts_with("include.")
                 || key.starts_with("includeif.")
                 || key.starts_with("remote.") && key.ends_with(".promisor")
@@ -785,6 +1070,15 @@ async fn git(dir: &Path, args: &[&OsStr]) -> CoreResult<String> {
 
 /// `git`, plus a few Git variables of our own (such as a temporary index).
 async fn git_env(dir: &Path, args: &[&OsStr], env: &[(&str, &OsStr)]) -> CoreResult<String> {
+    git_env_with_options(dir, args, env, WorktreeCheckoutOptions::default()).await
+}
+
+async fn git_env_with_options(
+    dir: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &OsStr)],
+    opts: WorktreeCheckoutOptions,
+) -> CoreResult<String> {
     let exe = git_binary()?;
     let scratch = Scratch::new()?;
     let hooks = scratch.path().join("no-hooks");
@@ -804,17 +1098,24 @@ async fn git_env(dir: &Path, args: &[&OsStr], env: &[(&str, &OsStr)]) -> CoreRes
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("LC_ALL", "C");
+    if !opts.allow_lfs {
+        command.env("GIT_LFS_SKIP_SMUDGE", "1");
+    }
     for (name, value) in env {
         command.env(name, value);
     }
+    let submodule_setting = if opts.allow_submodules {
+        "submodule.recurse=true"
+    } else {
+        "submodule.recurse=false"
+    };
     for setting in [
         "core.fsmonitor=false",
         "core.untrackedCache=false",
         "gc.auto=0",
         "maintenance.auto=false",
-        "submodule.recurse=false",
+        submodule_setting,
         #[cfg(windows)]
         "core.longpaths=true",
     ] {
@@ -836,7 +1137,8 @@ async fn git_env(dir: &Path, args: &[&OsStr], env: &[(&str, &OsStr)]) -> CoreRes
         .map(|part| part.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
-    match tokio::time::timeout(GIT_TIMEOUT, run_git(command, GIT_OUTPUT)).await {
+    let timeout = crate::git_actions::git_long_timeout();
+    match tokio::time::timeout(timeout, run_git(command, GIT_OUTPUT)).await {
         Ok(Ok((true, out))) => String::from_utf8(out).map_err(|_| failed(&what)),
         _ => Err(failed(&what)),
     }
@@ -1082,5 +1384,139 @@ mod tests {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric()));
         assert_eq!(glob_literal("a*b[c"), "a\\*b\\[c");
+    }
+
+    #[tokio::test]
+    async fn custom_prefix_merged_app_branch_is_deleted_but_user_branch_is_kept() {
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
+
+        // 1. Worktree with custom branch prefix created by the app -> merged branch gets deleted.
+        let custom = manager
+            .create(&split, "project", "seat-a", None, Some("team/"))
+            .await
+            .unwrap();
+        assert!(custom.branch_created_by_app);
+        assert!(custom.branch_ref.starts_with("refs/heads/team/"));
+        let confirmed = manager.contents(&custom).await;
+        let branch_kept = manager.remove(&custom, &confirmed, false).await.unwrap();
+        assert!(!branch_kept, "merged app-created custom-prefix branch should be deleted");
+        assert!(
+            manager.ref_oid(&repo, &custom.branch_ref).await.is_none(),
+            "custom-prefix app branch ref should no longer exist"
+        );
+
+        // 2. Non-app-created branch (even with matching prefix) -> merged branch is NEVER deleted.
+        let mut user_owned = manager
+            .create(&split, "project", "seat-b", None, Some("acr/"))
+            .await
+            .unwrap();
+        user_owned.branch_created_by_app = false;
+        let confirmed_user = manager.contents(&user_owned).await;
+        let user_branch_kept = manager
+            .remove(&user_owned, &confirmed_user, false)
+            .await
+            .unwrap();
+        assert!(user_branch_kept, "user-created branch must not be deleted");
+        assert!(
+            manager.ref_oid(&repo, &user_owned.branch_ref).await.is_some(),
+            "user-created branch ref must remain intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn renamed_branch_worktree_cleanup_keeps_user_branch_with_old_name() {
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
+
+        let worktree = manager
+            .create(&split, "project", "seat-a", None, None)
+            .await
+            .unwrap();
+        let old_short = short_branch(&worktree.branch_ref).to_owned();
+        // User renames the managed branch externally and creates a new merged branch with the old name.
+        test_git(&repo, &["branch", "-m", &old_short, "renamed-work"]);
+        test_git(&repo, &["branch", &old_short]);
+
+        let confirmed = manager.contents(&worktree).await;
+        let branch_kept = manager.remove(&worktree, &confirmed, false).await.unwrap();
+        assert!(
+            branch_kept,
+            "user-created branch reusing an externally renamed worktree branch name must be kept"
+        );
+        assert!(
+            manager.ref_oid(&repo, &worktree.branch_ref).await.is_some(),
+            "recreated user branch must still exist after worktree cleanup"
+        );
+        assert!(
+            manager
+                .ref_oid(&repo, "refs/heads/renamed-work")
+                .await
+                .is_some(),
+            "externally renamed branch must still exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_worktree_folder_cleans_confirmed_app_branch_and_keeps_renamed_replacement() {
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
+
+        // 1. Folder deleted externally while git still tracks the worktree on `worktree.branch_ref`
+        //    -> normal cleanup still deletes the merged app branch.
+        let normal = manager
+            .create(&split, "project", "seat-a", None, None)
+            .await
+            .unwrap();
+        fs::remove_dir_all(&normal.worktree_path).unwrap();
+        let confirmed_normal = manager.contents(&normal).await;
+        assert!(confirmed_normal.missing);
+        let kept_normal = manager
+            .remove(&normal, &confirmed_normal, false)
+            .await
+            .unwrap();
+        assert!(
+            !kept_normal,
+            "deleted worktree folder whose branch still matches in git porcelain should clean app branch"
+        );
+        assert!(
+            manager.ref_oid(&repo, &normal.branch_ref).await.is_none(),
+            "confirmed app branch should be removed after deleted-folder cleanup"
+        );
+
+        // 2. Branch renamed externally, user recreates old name, AND folder deleted externally
+        //    -> porcelain shows the renamed branch, NOT `worktree.branch_ref`, so user branch is kept.
+        let renamed = manager
+            .create(&split, "project", "seat-b", None, None)
+            .await
+            .unwrap();
+        let old_short = short_branch(&renamed.branch_ref).to_owned();
+        test_git(&repo, &["branch", "-m", &old_short, "user-renamed-2"]);
+        test_git(&repo, &["branch", &old_short]);
+        fs::remove_dir_all(&renamed.worktree_path).unwrap();
+
+        let confirmed_renamed = manager.contents(&renamed).await;
+        assert!(confirmed_renamed.missing);
+        let kept_renamed = manager
+            .remove(&renamed, &confirmed_renamed, false)
+            .await
+            .unwrap();
+        assert!(
+            kept_renamed,
+            "deleted worktree folder after external branch rename must keep recreated user branch"
+        );
+        assert!(
+            manager.ref_oid(&repo, &renamed.branch_ref).await.is_some(),
+            "recreated user branch must survive deleted-folder cleanup"
+        );
     }
 }

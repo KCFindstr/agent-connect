@@ -47,6 +47,10 @@
     .pcr-modal--fixed-height .pcr-modal-scroll {
       overflow-y: visible;
     }
+    .pcr-modal--fixed-height .pcr-modal-flush {
+      flex: none;
+      height: calc(100dvh - 1.5rem);
+    }
     .pcr-modal--fixed-height .pcr-modal-overflow-fade {
       display: none;
     }

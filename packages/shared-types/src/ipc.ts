@@ -17,9 +17,12 @@ import type {
 import type { HarnessKind, ModelDefaults } from "./domain";
 import type { CompanionSeatPersona, CustomPersona, HealthProblem, SeatPersona, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
 import type { ModelChange, OperationKind, PromptOptions, QuotaResume } from "./runtime";
-import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
+import type { PickedPromptFiles, PromptAttachment, PromptExtras, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
 import type { ActivityWireEntry } from "./activity";
 import type { WakePromptTemplate } from "./autoWake";
+import type { ClientLogEntry, DevLogPage, DevLogQuery } from "./devLog";
+import type { QuotaResets, UseQuotaResetRequest, UseQuotaResetResult } from "./quotaResets";
+import type { CliEnvVar, PatchSettingsRequest, SettingSpec, SettingValues } from "./settingSpecs";
 import type { ChatHistoryPage, ChatHistoryRequest, ChatWireEntry } from "./chat";
 import type { CausalChain, ChainQuery, InboxKind, InboxState, StoppedChains, DebouncePolicy } from "./causal";
 import type {
@@ -108,6 +111,7 @@ import type {
   InlineHtmlPreviewHandle,
   SendWhiteboardTasksResult,
   UpdateWhiteboardTaskRequest,
+  ArtifactVersion,
   WhiteboardArtifact,
   WhiteboardChannel,
   WhiteboardPost,
@@ -235,6 +239,9 @@ export interface DaemonConfigSummary {
   companion: CompanionAuthConfig;
 }
 
+/** Folders only, or files and the folders on the way to them. */
+export type HostPathMode = "directories" | "files";
+
 export interface HostPathCompletionEntry {
   path: string;
   kind: "dir" | "file";
@@ -315,17 +322,29 @@ export interface CompanionHealthResponse {
 }
 
 /** Live daemon event union emitted on Tauri `acr://event` and Companion `/api/v1/ws` (P1-02). */
-export type BtwPhase = "starting" | "streaming" | "completed" | "cancelled" | "failed";
+/** `ended`: the side chat was closed or idle for too long, so it takes no more questions. */
+export type BtwPhase = "starting" | "streaming" | "completed" | "cancelled" | "failed" | "ended";
 
 export interface BtwStartResult {
   btwId: string;
   seatId: SeatId;
   forkedFromSession: boolean;
+  /** Which question of the side chat this is, counted from 1. */
+  turn?: number;
+}
+
+/** Starts a side chat, or asks a follow-up in the one named by `btwId`. */
+export interface BtwStartRequest extends PromptExtras {
+  prompt: string;
+  btwId?: string;
+  expectedDaemonEpoch?: DaemonEpoch;
 }
 
 export interface BtwCancelResult {
   cancelled: boolean;
 }
+
+export type BtwUpdatedEvent = Extract<DaemonEvent, { kind: "btw_updated" }>;
 
 export type SeatNoticeCode = "smart_unavailable" | "project_settings_changed" | "codex_read_only_sandbox";
 
@@ -359,6 +378,7 @@ export type DaemonEvent =
       btwId: string;
       seatId: SeatId;
       phase: BtwPhase;
+      turn?: number;
       entries?: ChatWireEntry[];
       deltaText?: string;
       finalText?: string;
@@ -454,6 +474,10 @@ export interface GuildSettings {
   preferredUserName?: string;
   /** Minutes a character stays visually awake after finishing work (0 = right away, null = always). */
   stayAwakeMinutes?: number | null;
+  /** Changed Guild-wide settings by `SettingSpec.key`; written with `patch_settings`. */
+  options?: SettingValues;
+  /** Changed settings of each CLI by `SettingSpec.key`; written with `patch_settings`. */
+  cliOptions?: Partial<Record<HarnessKind, SettingValues>>;
   /** Server-managed optimistic concurrency revision incremented on every settings write. */
   revision?: number;
 }
@@ -696,7 +720,7 @@ export interface TauriIpcContract {
   save_custom_persona: { args: { persona: CustomPersona; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; result: CustomPersona };
   delete_custom_persona: { args: { personaId: string; expectedDaemonEpoch: DaemonEpoch; expectedRevision?: number }; result: boolean };
   log_frontend_event: { args: { level: string; message: string; context?: string | null }; result: void };
-  pick_directory: { args: Record<string, never>; result: string | null };
+  pick_host_path: { args: { mode: HostPathMode }; result: string | null };
   list_seat_presets: { args: Record<string, never>; result: SeatPreset[] };
   create_seat_preset: { args: { draft: CreateSeatPresetDraft; expectedDaemonEpoch: DaemonEpoch }; result: SeatPreset };
   update_seat_preset: { args: { presetId: string; draft: SeatPresetDraft; expectedDaemonEpoch: DaemonEpoch }; result: SeatPreset };
@@ -711,7 +735,8 @@ export interface TauriIpcContract {
   add_prompt_attachment: { args: Uint8Array; result: PromptAttachment };
   remove_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: void };
   read_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: ArrayBuffer };
-  read_whiteboard_artifact: { args: { projectId: ProjectId; artifactId: string }; result: ArrayBuffer };
+  /** The newest version, unless `version` names another. */
+  read_whiteboard_artifact: { args: { projectId: ProjectId; artifactId: string; version?: number }; result: ArrayBuffer };
   read_workspace_file: {
     args: { projectId: ProjectId; seatId?: SeatId; relPath: string; maxBytes?: number };
     result: WorkspaceFileView;
@@ -750,7 +775,7 @@ export interface TauriIpcContract {
   set_project_approval_mode: { args: SetProjectApprovalModeRequest; result: ProjectApprovalModeOutcome };
   create_project_pod: { args: { request: CreateProjectPodRequest }; result: ProjectPod };
   abandon_project_pod: { args: { projectId: ProjectId; expectedDaemonEpoch: DaemonEpoch }; result: void };
-  complete_local_path: { args: { prefix: string }; result: string[] };
+  complete_host_path: { args: { prefix: string; mode: HostPathMode }; result: HostPathCompletionResponse };
   get_campus_snapshot: {
     args: Record<string, never>;
     result: CampusSnapshot;
@@ -962,13 +987,33 @@ export interface TauriIpcContract {
     result: InterruptTurnResponse;
   };
   start_btw_question: {
-    args: { seatId: SeatId; prompt: string; expectedDaemonEpoch?: DaemonEpoch };
+    args: { seatId: SeatId } & BtwStartRequest;
     result: BtwStartResult;
   };
+  /** Stops the running answer, only that of question `turn` when given. The side chat stays open for a follow-up. */
   cancel_btw_question: {
-    args: { btwId: string };
+    args: { btwId: string; turn?: number };
     result: BtwCancelResult;
   };
+  /** The newest question of an open side chat, for a client that missed its events. */
+  read_btw: { args: { btwId: string }; result: BtwUpdatedEvent };
+  /** Ends the side chat and removes its fork. */
+  close_btw: { args: { btwId: string }; result: void };
+  list_setting_specs: { args: Record<string, never>; result: SettingSpec[] };
+  patch_settings: { args: { request: PatchSettingsRequest }; result: GuildSettings };
+  list_cli_env: { args: { harness: HarnessKind }; result: CliEnvVar[] };
+  set_cli_env: { args: { harness: HarnessKind; name: string; value: string }; result: CliEnvVar[] };
+  remove_cli_env: { args: { harness: HarnessKind; name: string }; result: CliEnvVar[] };
+  /** One entry per CLI whose resets could be read, also when it has none left. A CLI left out could not be read. `refresh` asks the CLIs again. */
+  list_quota_resets: { args: { refresh: boolean }; result: QuotaResets[] };
+  use_quota_reset: { args: { request: UseQuotaResetRequest }; result: UseQuotaResetResult };
+  read_dev_log: { args: { query: DevLogQuery }; result: DevLogPage };
+  clear_dev_log: { args: Record<string, never>; result: void };
+  /** Ignored while developer mode is off. */
+  report_client_log: { args: { entries: ClientLogEntry[] }; result: void };
+  set_artifact_pinned: { args: { projectId: ProjectId; artifactId: string; pinned: boolean }; result: WhiteboardArtifact };
+  /** Newest first. */
+  list_artifact_versions: { args: { projectId: ProjectId; artifactId: string }; result: ArtifactVersion[] };
   list_prompt_prediction_capabilities: { args: Record<string, never>; result: PromptPredictionCapability[] };
   /** `null` when there is nothing to suggest for this turn. */
   predict_next_prompt: {
@@ -1063,16 +1108,15 @@ export interface CompanionHttpContract {
     response: InterruptTurnResponse;
   };
   "POST /api/v1/seats/:seatId/btw": {
-    request: {
-      prompt: string;
-      expectedDaemonEpoch?: DaemonEpoch;
-    };
+    request: BtwStartRequest;
     response: BtwStartResult;
   };
   "POST /api/v1/btw/:btwId/cancel": {
-    request: Record<string, never>;
+    request: { turn?: number };
     response: BtwCancelResult;
   };
+  "GET /api/v1/btw/:btwId": { response: BtwUpdatedEvent };
+  "POST /api/v1/btw/:btwId/close": { response: void };
   "GET /api/v1/prompt-predictions": { response: PromptPredictionCapability[] };
   "POST /api/v1/seats/:seatId/prompt-prediction": {
     request: {
@@ -1135,6 +1179,8 @@ export interface CompanionHttpContract {
   "GET /api/v1/settings": {
     response: GuildSettings;
   };
+  /** Any signed-in device may report; reading the log needs full desktop authority. */
+  "POST /api/v1/dev-log/report": { request: { entries: ClientLogEntry[] }; response: void };
   "GET /api/v1/devices": {
     response: DeviceGrant[];
   };
@@ -1207,6 +1253,7 @@ export interface CompanionHttpContract {
   "POST /api/v1/projects/:projectId/git/diff-contents": { request: DiffFileContentsQuery; response: DiffFileContents };
   "POST /api/v1/projects/:projectId/git/action": { request: GitActionRequest; response: GitActionResult };
   // ── Phase 3: Artifacts, actions CRUD, history, harnesses, setup & settings ──
+  /** Optional query param: `version`. */
   "GET /api/v1/projects/:projectId/artifacts/:artifactId": { response: { mime: string; bytes: Uint8Array } };
   "POST /api/v1/projects/:projectId/artifacts/pin": {
     request: { seatId?: SeatId; title: string; content: string; filename: string; mimeType?: string };
@@ -1217,6 +1264,8 @@ export interface CompanionHttpContract {
     response: WhiteboardArtifact;
   };
   "POST /api/v1/projects/:projectId/artifacts/:artifactId/allow-external": { response: void };
+  "POST /api/v1/projects/:projectId/artifacts/:artifactId/pinned": { request: { pinned: boolean }; response: WhiteboardArtifact };
+  "GET /api/v1/projects/:projectId/artifacts/:artifactId/versions": { response: ArtifactVersion[] };
   "POST /api/v1/inline-html-preview": {
     request: { projectId: ProjectId; seatId?: SeatId; html: string; allowExternal?: boolean };
     response: InlineHtmlPreviewHandle;
@@ -1257,5 +1306,16 @@ export interface CompanionHttpContract {
   "GET /api/v1/setup-state": { response: SetupState };
   "POST /api/v1/setup-state": { request: { patch: SetupStatePatch; expectedDaemonEpoch: DaemonEpoch }; response: SetupState };
   "POST /api/v1/settings/desktop": { request: GuildSettings; response: GuildSettings };
+  "GET /api/v1/setting-specs": { response: SettingSpec[] };
+  "POST /api/v1/settings/patch": { request: PatchSettingsRequest; response: GuildSettings };
+  "GET /api/v1/harnesses/:harness/env": { response: CliEnvVar[] };
+  "POST /api/v1/harnesses/:harness/env": { request: { name: string; value: string }; response: CliEnvVar[] };
+  "POST /api/v1/harnesses/:harness/env/remove": { request: { name: string }; response: CliEnvVar[] };
+  /** Query param: `refresh`. */
+  "GET /api/v1/quota-resets": { response: QuotaResets[] };
+  "POST /api/v1/quota-resets/use": { request: UseQuotaResetRequest; response: UseQuotaResetResult };
+  // ── Developer mode: full desktop authority only ──
+  "GET /api/v1/dev-log": { query: DevLogQuery; response: DevLogPage };
+  "POST /api/v1/dev-log/clear": { response: void };
   "GET /api/v1/wake-prompts": { response: WakePromptTemplate[] };
 }

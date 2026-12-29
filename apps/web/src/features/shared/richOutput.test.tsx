@@ -92,7 +92,7 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert(html.includes("Render preview: Demo Card"), "disclosure uses the document title");
     const withoutTabs = html.replace(/<div role="tablist".*?<\/div>/g, "");
     assert(!html.includes("lucide-chevron") && !html.includes("bg-white") && !withoutTabs.includes("ring-1"), "inline markup has no gutter or preview card");
-    assert(count(html, 'role="toolbar"') === 2 && html.includes("group-focus-within/html:opacity-100"), "expanded embed tools reveal on interaction");
+    assert(count(html, 'role="toolbar"') === 2 && html.includes('class="pcr-quiet-host ') && count(html, 'class="pcr-quiet ') === 2, "expanded embed tools reveal on interaction");
     const toolbar = /role="toolbar".*?<\/div><\/div>/.exec(html)?.[0] ?? "";
     assert(count(toolbar, 'role="tab"') === 2 && count(toolbar, 'aria-haspopup="menu"') === 1 && count(toolbar, "<button") === 3, "an embed shows only the view tabs and one menu");
 
@@ -339,6 +339,9 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert((await load("out/notes")) === null && reads.slice(3).join() === "out/notes:512", "any other file only gives its type and size");
     assert((await load("big.png")) === null, "media over the limit stays a card");
     assert((await load("map.svg")) === "image" && reads.at(-1) === `map.svg:${wholeDocumentBytes("map.svg")}`, "an SVG is read to the same limit as its viewer");
+    const loaded = await loadWorkspaceFile(client, { projectId: "pod-core", seatId: undefined, relPath: "big.png" }, 20 * 1024 * 1024);
+    assert(loaded.media?.kind === "image" && reads.at(-1) === `big.png:${20 * 1024 * 1024}`, "a higher limit loads media that would stay a card");
+    if (loaded.media) URL.revokeObjectURL(loaded.media.url);
     assert((await load("huge.svg")) === null, "an SVG its viewer cannot render whole stays a card");
     assert((await load("out/huge-map")) === null && reads.at(-1) === "out/huge-map:512", "with or without an extension");
     passed += 1;

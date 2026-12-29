@@ -23,6 +23,7 @@ import type {
   CampusLayoutExport,
   DerivedAnimationState,
   HarnessHealth,
+  HostPathCompletionEntry,
   OperationAdmissionAck,
   QueuedPrompt,
   FileMention,
@@ -37,6 +38,7 @@ import type {
   ThreadScope,
   UpdateCheckResult,
   UpdateProjectRequest,
+  ArtifactVersion,
   WhiteboardArtifact,
   WorkspaceFileView,
 } from "@acr/shared-types";
@@ -51,6 +53,9 @@ import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { pushToast } from "../ui";
 import { humanMessage, systemMessage } from "./chatFactory";
 import { DemoBtw } from "./demo/btw";
+import { DemoDevLog } from "./demo/devLog";
+import { DemoQuotaResets } from "./demo/quotaResets";
+import { applyDemoSettingsPatch, DEMO_SETTING_SPECS } from "./demo/settingSpecs";
 import { DEMO_PREDICTION_MS, demoPredictionCapabilities } from "./demo/predictions";
 import { queryDemoActivity, recordDemoActivity, type RecordDemoActivityInput } from "./demo/activity";
 import {
@@ -79,7 +84,7 @@ import {
   settleDemoFurniture,
   undoDemoTreat,
 } from "./demo/coins";
-import { DEMO_EPOCH, POD_CORE, SEAT_ARCHIVIST, SEAT_GEMINI, SEAT_GPT, nowIso, pseudoSha256 } from "./demo/constants";
+import { DEMO_EPOCH, POD_CORE, SEAT_ARCHIVIST, SEAT_GEMINI, SEAT_GPT, MINUTE_MS, isoAgo, nowIso, pseudoSha256 } from "./demo/constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
 import { demoChatHistoryAround, searchDemoHistory } from "./demo/search";
 import { createDemoAttachments, demoAttachmentSupport } from "./demo/attachments";
@@ -168,6 +173,9 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   harnessSignIn: true,
   harnessExecutablePath: false,
   btwQuestion: true,
+  devLog: true,
+  quotaResets: true,
+  artifactPinning: true,
   runtimeDetail: "full",
 });
 
@@ -607,6 +615,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     workspaceFileRead: false,
   };
   const generatedArtifacts = new Map<string, { projectId: ProjectId; mime: string; bytes: Uint8Array }>();
+  const findArtifact = (projectId: ProjectId, artifactId: string): WhiteboardArtifact | undefined =>
+    world.whiteboards[projectId]?.artifacts.find((item) => item.artifactId === artifactId);
   const customPersonaTombstones = new Set<string>();
   const checkQuestWrite = (desktopOnly = false): void => {
     if (preview === "read" || (desktopOnly && preview === "write")) {
@@ -657,6 +667,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
   let ambientTick = 0;
   let settingsChangedAgain = false;
   const btw = new DemoBtw(emitter, () => world.snapshot.daemonEpoch);
+  const quotaResets = new DemoQuotaResets();
+  const devLog = new DemoDevLog();
+  const cliEnv = new Map<string, string[]>();
 
   // Blocked agents get no bubble, as in the app: the seal over them and the "Blocked" state say it.
   const emitSeedHints = (locale: Locale): void => {
@@ -1518,7 +1531,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       scheduler.emitSnapshot();
       return true;
     }),
-    pickDirectory: () => unsupported("Demo Sandbox", "Folder dialog"),
+    pickHostPath: () => unsupported("Demo Sandbox", "Path dialog"),
     listSeatPresets: () => respond(management.listPresets),
     createSeatPreset: (draft) => respond(() => management.savePreset(null, draft)),
     updateSeatPreset: (presetId, draft) => respond(() => management.savePreset(presetId, draft)),
@@ -1558,19 +1571,21 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         }
         return { updated };
       }),
-    startBtwQuestion: (seatId, prompt) =>
+    startBtwQuestion: (seatId, request) =>
       respond(() => {
         const seat = requireSeat(ctx, seatId);
-        const trimmed = prompt.trim();
+        const trimmed = request.prompt.trim();
         if (!trimmed) {
           throw new DaemonClientError("INVALID_INPUT", "Side question prompt cannot be empty");
         }
-        if (seat.harness !== "codex" && seat.harness !== "claude_code" && seat.harness !== "acp") {
+        if (seat.harness !== "codex" && seat.harness !== "claude_code" && seat.harness !== "acp" && seat.harness !== "grok") {
           throw new DaemonClientError("INVALID_INPUT", "Ephemeral /btw side questions are not supported for this harness");
         }
-        return btw.start(seat, trimmed);
+        return btw.start(seat, trimmed, request.btwId);
       }),
-    cancelBtwQuestion: (btwId) => respond(() => ({ cancelled: btw.cancel(btwId) })),
+    cancelBtwQuestion: (btwId, turn) => respond(() => ({ cancelled: btw.cancel(btwId, turn) })),
+    readBtw: (btwId) => respond(() => btw.read(btwId)),
+    closeBtw: (btwId) => respond(() => btw.close(btwId)),
     listPromptPredictionCapabilities: () => respond(() => demoPredictionCapabilities(world.settings)),
     predictNextPrompt: async (seatId) => {
       const { harness } = requireSeat(ctx, seatId);
@@ -1602,7 +1617,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         scheduler.emitSnapshot();
         return updated;
       }),
-    completeLocalPath: (prefix) =>
+    completeHostPath: (prefix, mode) =>
       respond(() => {
         const seeded = [
           ...world.snapshot.projects.map((pod) => pod.repoPath).filter((value): value is string => Boolean(value)),
@@ -1615,7 +1630,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           "C:/Projects/my-app",
           "~/Projects/agent-connect",
         ];
-        return buildLocalPathSuggestions(prefix, seeded, [], 6);
+        const folders = buildLocalPathSuggestions(prefix, seeded, [], 6).map((path): HostPathCompletionEntry => ({ path, kind: "dir" }));
+        const files = mode === "files" ? buildLocalPathSuggestions(prefix, ["C:/Tools/editor.exe", "C:/Program Files/Terminal/terminal.exe"], [], 6).filter((path) => path.endsWith(".exe")).map((path): HostPathCompletionEntry => ({ path, kind: "file" })) : [];
+        return { separator: "/", homeDir: null, entries: [...folders, ...files] };
       }),
     getWhiteboardSnapshot: (projectId) => respond(() => demoWhiteboard(ctx, projectId)),
     getWhiteboardPostsPage: (projectId, options) =>
@@ -1643,7 +1660,13 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           hasMore,
         };
       }),
-    readWhiteboardArtifact: (projectId, artifactId) => {
+    readWhiteboardArtifact: (projectId, artifactId, version) => {
+      if (version !== undefined) {
+        const latest = findArtifact(projectId, artifactId)?.version ?? 1;
+        if (!Number.isInteger(version) || version < 1 || version > latest) {
+          return Promise.reject(new DaemonClientError("NOT_FOUND", `Artifact \`${artifactId}\` has no version ${version}`));
+        }
+      }
       const generated = generatedArtifacts.get(artifactId);
       if (generated) {
         if (generated.projectId !== projectId) {
@@ -1787,6 +1810,34 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           detail: cleanFilename,
         });
         return artifact;
+      }),
+    setArtifactPinned: (projectId, artifactId, pinned) =>
+      respond(() => {
+        const board = demoWhiteboard(ctx, projectId);
+        const current = board.artifacts.find((item) => item.artifactId === artifactId);
+        if (!current) throw new DaemonClientError("NOT_FOUND", `Unknown artifact ${artifactId}`);
+        const artifact: WhiteboardArtifact = { ...current, pinned };
+        const nextBoard = { ...board, artifacts: board.artifacts.map((item) => (item.artifactId === artifactId ? artifact : item)) };
+        world.whiteboards[projectId] = nextBoard;
+        emitter.emit({ kind: "whiteboard", snapshot: cloneOut(nextBoard) });
+        return artifact;
+      }),
+    listArtifactVersions: (projectId, artifactId) =>
+      respond((): ArtifactVersion[] => {
+        const current = findArtifact(projectId, artifactId);
+        if (!current) throw new DaemonClientError("NOT_FOUND", `Unknown artifact ${artifactId}`);
+        const latest = current.version ?? 1;
+        return Array.from({ length: latest }, (_, index): ArtifactVersion => {
+          const version = latest - index;
+          return {
+            version,
+            sha256: version === latest ? current.sha256 : pseudoSha256(`${current.sha256}:v${version}`),
+            byteSize: Math.max(1, current.byteSize - (latest - version) * 211),
+            mimeType: current.mimeType,
+            savedBySeatId: current.pinnedBySeatId,
+            createdAt: version === 1 ? current.createdAt : isoAgo(index * 19 * MINUTE_MS + MINUTE_MS),
+          };
+        });
       }),
     pinUploadedArtifact: (request) =>
       respond(() => {
@@ -2152,6 +2203,30 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         world.activity = world.activity.slice(0, settings.activityRetention);
         return { ...world.settings };
       }),
+    listSettingSpecs: () => respond(() => DEMO_SETTING_SPECS.map((item) => ({ ...item }))),
+    patchSettings: (request) =>
+      respond(() => {
+        world.settings = applyDemoSettingsPatch(world.settings, request);
+        return cloneOut(world.settings);
+      }),
+    listCliEnv: (harness) => respond(() => (cliEnv.get(harness) ?? []).map((name) => ({ name }))),
+    setCliEnv: (harness, name, value) =>
+      respond(() => {
+        const key = name.trim();
+        if (!key || /[=\s]/.test(key) || value === "") throw new DaemonClientError("INVALID_INPUT", "Enter a variable name and a value");
+        cliEnv.set(harness, [...new Set([...(cliEnv.get(harness) ?? []), key])]);
+        return (cliEnv.get(harness) ?? []).map((item) => ({ name: item }));
+      }),
+    removeCliEnv: (harness, name) =>
+      respond(() => {
+        cliEnv.set(harness, (cliEnv.get(harness) ?? []).filter((item) => item !== name));
+        return (cliEnv.get(harness) ?? []).map((item) => ({ name: item }));
+      }),
+    listQuotaResets: () => respond(() => quotaResets.list()),
+    consumeQuotaReset: (request) => quotaResets.use(request),
+    readDevLog: (query) => respond(() => devLog.read(query)),
+    clearDevLog: () => respond(() => devLog.clear()),
+    reportClientLog: (entries) => respond(() => devLog.report(entries)),
     listWakePrompts: (locale) =>
       respond(() => {
         const zh = (locale ?? world.settings.locale).toLowerCase().startsWith("zh");

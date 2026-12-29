@@ -20,11 +20,14 @@ import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { dedupeUsage, totalUsageTokens, usageTotals, type FourLedgersSnapshot } from "../../services";
 import { useGuildStore } from "../../stores/guildStore";
+import { useQuotaRead } from "../../stores/quotaReads";
 import { liveSessionContextFor, quotaForSeat, seatQuotaWindows } from "../../stores/selectors";
-import { CliLogo, GuildAssetIcon, GuildMeter, ShapeGlyph, cx, parseShapeGlyph } from "../../ui";
+import type { GaugeLevel } from "../../ui";
+import { CliLogo, GuildAssetIcon, GuildMeter, ShapeGlyph, cx, gaugeLevel, parseShapeGlyph } from "../../ui";
 import { formatQuotaPercent, windowName } from "../stats/quotaMath";
 import { formatCompact, formatUsd } from "./format";
 import { splitCountdownDays, useNow } from "./useNow";
+import { useContextWarnLevels, useQuotaWarnLevels } from "./warnLevels";
 
 export const AGENT_STATE_DOT: Readonly<Record<OverlayStateTone, string>> = {
   sleeping: "bg-lavender",
@@ -268,18 +271,31 @@ function localizeQuotaBucket(t: TranslateFn, bucket: string): string {
   return formatQuotaBucketShort(bucket);
 }
 
-function quotaBarToneClass(remaining: number | null): string {
-  if (remaining === null) return "bg-vellum";
-  if (remaining <= 0.1) return "bg-rose";
-  if (remaining <= 0.3) return "bg-amber";
-  return "bg-mint";
+const QUOTA_BAR_TONE: Readonly<Record<GaugeLevel, string>> = { normal: "bg-mint", warn: "bg-amber", danger: "bg-rose" };
+const QUOTA_VALUE_TONE: Readonly<Record<GaugeLevel, string>> = { normal: "text-mint-deep", warn: "text-amber-deep", danger: "text-rose-deep" };
+const CONTEXT_BAR_TONE: Readonly<Record<GaugeLevel, string>> = { normal: "bg-lavender", warn: "bg-amber", danger: "bg-rose" };
+
+/** How much of a limit is left, in its warning colour. */
+export function QuotaValue({ remaining, className, children }: { remaining: number | null; className?: string; children: string }): ReactElement {
+  const level = gaugeLevel(remaining, useQuotaWarnLevels(), true);
+  return <span className={cx(remaining === null ? "text-ink-muted" : QUOTA_VALUE_TONE[level], className)}>{children}</span>;
 }
 
-export function quotaValueToneClass(remaining: number | null): string {
-  if (remaining === null) return "text-ink-muted";
-  if (remaining <= 0.1) return "text-rose-deep";
-  if (remaining <= 0.3) return "text-amber-deep";
-  return "text-mint-deep";
+/** How full the context window is: tokens in words, and a bar. */
+export function ContextRow({ fillPct, used, limit }: { fillPct: number; used: number; limit: number }): ReactElement {
+  const { t, locale } = useI18n();
+  const level = gaugeLevel(fillPct / 100, useContextWarnLevels(), false);
+  return (
+    <span className="flex flex-col gap-1">
+      <span className="flex items-center gap-1.5">
+        <Cpu aria-hidden="true" size={11} className="flex-none text-lavender-deep" />
+        <span className="pcr-tabular min-w-0 flex-1 truncate">
+          {t("campus.nameplate.context", { pct: fillPct, used: formatCompact(locale, used), limit: formatCompact(locale, limit) })}
+        </span>
+      </span>
+      <GuildMeter percent={fillPct} fillClassName={cx("transition-[width]", CONTEXT_BAR_TONE[level])} className="ms-[17px] h-1.5 bg-vellum ring-1 ring-gold/40" />
+    </span>
+  );
 }
 
 function resolveQuotaRows(stats: NameplateHoverStats): readonly NameplateQuotaRow[] {
@@ -342,6 +358,7 @@ export function useSeatQuota(seat: SeatInstance | null): DescribedQuotaRow[] {
 
 /** One labelled bar per limit. */
 export function QuotaRows({ rows, className }: { rows: readonly DescribedQuotaRow[]; className?: string }): ReactElement {
+  const levels = useQuotaWarnLevels();
   return (
     <span className={cx("flex flex-col gap-1.5", className)}>
       {rows.map(({ row, label, reset, confidenceTag, valueText }, index) => (
@@ -361,13 +378,13 @@ export function QuotaRows({ rows, className }: { rows: readonly DescribedQuotaRo
                 {confidenceTag}
               </span>
             ) : null}
-            <span className={cx("pcr-tabular ms-auto flex-none font-extrabold", quotaValueToneClass(row.remaining))}>
+            <QuotaValue remaining={row.remaining} className="pcr-tabular ms-auto flex-none font-extrabold">
               {valueText}
-            </span>
+            </QuotaValue>
           </span>
           <GuildMeter
             percent={(row.remaining ?? 0) * 100}
-            fillClassName={cx("transition-[width]", quotaBarToneClass(row.remaining))}
+            fillClassName={cx("transition-[width]", row.remaining === null ? "bg-vellum" : QUOTA_BAR_TONE[gaugeLevel(row.remaining, levels, true)])}
             className="ms-[17px] h-1.5 bg-vellum ring-1 ring-gold/40"
           />
         </span>
@@ -406,6 +423,7 @@ export function AgentHoverCardContent({
 }: AgentHoverCardContentProps): ReactElement {
   const { t, locale } = useI18n();
   const now = useNow(15_000);
+  useQuotaRead(harness);
   const shape = podShapeGlyph ? (parseShapeGlyph(podShapeGlyph) ?? "circle") : null;
   const stateLabel = stats.paused ? t("seat.paused") : t(`campus.state.${overlayStateKey(stateTone)}`);
   const duration = formatDurationCompact(t, stats.sinceIso, now);
@@ -420,13 +438,6 @@ export function AgentHoverCardContent({
         limit: formatCompact(locale, stats.context.limit),
       })
     : null;
-
-  const contextBarTone =
-    stats.context && stats.context.fillPct >= 90
-      ? "bg-rose"
-      : stats.context && stats.context.fillPct >= 75
-        ? "bg-amber"
-        : "bg-lavender";
 
   const usageLine = !stats.usage
     ? null
@@ -508,15 +519,7 @@ export function AgentHoverCardContent({
         ) : null}
 
         {/* Context Window (Ledger 3) */}
-        {stats.context && contextLine ? (
-          <span className="flex flex-col gap-1">
-            <span className="flex items-center gap-1.5">
-              <Cpu aria-hidden="true" size={11} className="flex-none text-lavender-deep" />
-              <span className="pcr-tabular min-w-0 flex-1 truncate">{contextLine}</span>
-            </span>
-            <GuildMeter percent={stats.context.fillPct} fillClassName={cx("transition-[width]", contextBarTone)} className="ms-[17px] h-1.5 bg-vellum ring-1 ring-gold/40" />
-          </span>
-        ) : null}
+        {stats.context ? <ContextRow {...stats.context} /> : null}
 
         {/* Usage & Subagents (Ledger 2 + Runtime) */}
         {hasUsageOrCrew ? (

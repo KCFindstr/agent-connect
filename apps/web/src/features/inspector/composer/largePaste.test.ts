@@ -32,6 +32,9 @@ export function runLargePasteTests(): number {
   check(shouldConvertPasteToFile(atLines), "150 LF lines converts to file");
   check(shouldConvertPasteToFile(atCrLfLines), "150 CRLF lines converts to file");
 
+  check(shouldConvertPasteToFile(underLines, 100) && !shouldConvertPasteToFile(underLines, 200), "the line threshold can be moved");
+  check(!shouldConvertPasteToFile(atLines, null) && !shouldConvertPasteToFile(atBytes, null), "null never converts, not even by size");
+
   check(nextPastedFilename([]) === "pasted-text.txt", "first pasted file uses base name");
   check(nextPastedFilename(["notes.txt"]) === "pasted-text.txt", "unrelated files keep base name");
   check(nextPastedFilename(["pasted-text.txt"]) === "pasted-text-2.txt", "first collision increments to -2");
@@ -41,5 +44,5 @@ export function runLargePasteTests(): number {
   const file = createPastedTextFile(atLines, ["pasted-text.txt"]);
   check(file.name === "pasted-text-2.txt" && file.type === "text/plain" && file.size > 0, "creates text/plain File with next available name");
 
-  return 5;
+  return 6;
 }

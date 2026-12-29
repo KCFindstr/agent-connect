@@ -49,6 +49,8 @@ export function diffTargetReviewKey({ projectId, seatId, relPath, source }: Diff
 export interface DiffLoadOptions {
   /** `git diff -w`; only working-tree and commit diffs support it. */
   ignoreWhitespace?: boolean;
+  /** Unchanged lines around each change, for the same sources. */
+  contextLines?: number;
 }
 
 /** Turn diffs come from the agent's own snapshots, so only git-backed sources can re-diff or read both files. */
@@ -58,16 +60,19 @@ export function diffSourceIsGit(source: WorkbenchDiffSource): boolean {
 
 export function loadDiffTarget(client: DaemonClient, { projectId, seatId, relPath, source }: DiffTarget, options: DiffLoadOptions = {}): Promise<FileDiff> {
   const seat = seatId ? { seatId } : {};
-  const ws = options.ignoreWhitespace && diffSourceIsGit(source) ? { ignoreWhitespace: true } : {};
+  const git = {
+    ...(options.ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+    ...(options.contextLines === undefined ? {} : { contextLines: options.contextLines }),
+  };
   switch (source.kind) {
     case "worktree":
-      return client.getWorkingTreeFileDiff({ projectId, ...seat, path: relPath, scope: source.scope, ...ws });
+      return client.getWorkingTreeFileDiff({ projectId, ...seat, path: relPath, scope: source.scope, ...git });
     case "turn":
       return seatId
         ? client.getTurnFileDiff({ seatId, turnId: source.turnId, path: relPath })
         : Promise.reject(new Error("turn diff without a seat"));
     case "commit":
-      return client.getGitCommitFileDiff({ projectId, ...seat, sha: source.sha, path: relPath, ...ws });
+      return client.getGitCommitFileDiff({ projectId, ...seat, sha: source.sha, path: relPath, ...git });
   }
 }
 

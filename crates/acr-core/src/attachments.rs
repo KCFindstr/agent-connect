@@ -159,6 +159,13 @@ pub fn unreadable() -> CoreError {
     )
 }
 
+pub fn incomplete() -> CoreError {
+    CoreError::rejected(
+        RejectionCode::AttachmentIncomplete,
+        "The upload stopped before all of the file arrived",
+    )
+}
+
 pub fn cleaned_name(name: &str) -> String {
     let name = name.rsplit(['/', '\\', ':']).next().unwrap_or_default();
     let cleaned: String = crate::redaction::strip_bidi_overrides(name).chars()

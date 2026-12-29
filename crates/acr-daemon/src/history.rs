@@ -94,15 +94,34 @@ impl DaemonHandle {
         query: &ProviderUsageQuery,
     ) -> CoreResult<ProviderUsage> {
         self.require_desktop(principal, None)?;
-        self.read_cached_provider_usage(query, || async {
+        self.read_cached_provider_usage_with_quota(query, || async {
             self.runtime()
-                .read_native_provider_usage(query.harness)
+                .read_native_provider_usage_with_quota(query.harness)
                 .await
         })
         .await
     }
 
+    #[cfg(test)]
     async fn read_cached_provider_usage<F: std::future::Future<Output = ProviderUsage>>(
+        &self,
+        query: &ProviderUsageQuery,
+        read_native: impl FnOnce() -> F,
+    ) -> CoreResult<ProviderUsage> {
+        self.read_cached_provider_usage_with_quota(query, || async {
+            (read_native().await, Vec::new())
+        })
+        .await
+    }
+
+    async fn read_cached_provider_usage_with_quota<
+        F: std::future::Future<
+            Output = (
+                ProviderUsage,
+                Vec<acr_core::harness_health::HarnessQuotaWindow>,
+            ),
+        >,
+    >(
         &self,
         query: &ProviderUsageQuery,
         read_native: impl FnOnce() -> F,
@@ -113,20 +132,41 @@ impl DaemonHandle {
             cache.entry(harness).or_default().clone()
         };
         let mut cached = cache.lock().await;
-        let interval = std::time::Duration::from_secs(if query.refresh { 30 } else { 1800 });
+        // Active UI view (`refresh=false`) shares results for `quota.usageCacheMinutes` (default
+        // 1 min); explicit refresh (`refresh=true`) enforces a 15s cooldown. Failed/unavailable
+        // snapshots occupy the same interval.
+        let interval = if query.refresh {
+            std::time::Duration::from_secs(15)
+        } else {
+            let mins = self
+                .store()
+                .load_guild_settings()
+                .await
+                .ok()
+                .map(|s| s.effective_u64("quota.usageCacheMinutes", None).clamp(1, 120))
+                .unwrap_or(1);
+            std::time::Duration::from_secs(mins.saturating_mul(60))
+        };
         let read = match cached.as_mut() {
             Some(read) if read.completed_at.elapsed() < interval => read,
-            _ => cached.insert(CachedProviderUsage {
-                snapshot: read_native().await,
-                completed_at: std::time::Instant::now(),
-                quota_recorded: false,
-            }),
+            _ => {
+                let (snapshot, quota) = read_native().await;
+                cached.insert(CachedProviderUsage {
+                    snapshot,
+                    quota,
+                    completed_at: std::time::Instant::now(),
+                    quota_recorded: false,
+                })
+            }
         };
         let snapshot = &read.snapshot;
         if read.quota_recorded {
             return Ok(snapshot.clone());
         }
         record_provider_usage_windows(self.store(), &self.events_tx, harness, snapshot).await?;
+        self.runtime()
+            .apply_active_usage_recovery(harness, snapshot, &read.quota)
+            .await;
         read.quota_recorded = true;
         Ok(snapshot.clone())
     }
@@ -195,6 +235,7 @@ pub(crate) async fn record_provider_usage_windows(
 pub(crate) struct CachedProviderUsage {
     completed_at: std::time::Instant,
     snapshot: ProviderUsage,
+    quota: Vec<acr_core::harness_health::HarnessQuotaWindow>,
     quota_recorded: bool,
 }
 
@@ -253,6 +294,7 @@ mod tests {
                 harness,
                 std::sync::Arc::new(tokio::sync::Mutex::new(Some(CachedProviderUsage {
                     snapshot,
+                    quota: Vec::new(),
                     completed_at: std::time::Instant::now(),
                     quota_recorded: false,
                 }))),
@@ -298,7 +340,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ten_minute_reads_share_a_cli_call_and_refresh_after_31_seconds_reads_again() {
+    async fn active_usage_cooldown_is_60s_for_view_15s_for_refresh_and_caches_failures() {
         use std::cell::Cell;
         use std::time::{Duration, Instant};
 
@@ -309,7 +351,8 @@ mod tests {
         let calls = Cell::new(0);
         let read_native = || async {
             calls.set(calls.get() + 1);
-            ProviderUsage::empty(harness, None)
+            // Return an unavailable/failed snapshot to prove failures also occupy the cooldown.
+            ProviderUsage::empty(harness, Some("PROVIDER_USAGE_UNAVAILABLE".into()))
         };
         let mut query = ProviderUsageQuery {
             harness,
@@ -319,23 +362,161 @@ mod tests {
             .read_cached_provider_usage(&query, read_native)
             .await
             .unwrap();
+        assert_eq!(calls.get(), 1);
+
+        // Within 60s, opening the hover tip / settings reuses the cached (even failed) result.
         let entry = daemon.provider_usage_cache.lock().await[&harness].clone();
         entry.lock().await.as_mut().unwrap().completed_at =
-            Instant::now() - Duration::from_secs(600);
+            Instant::now() - Duration::from_secs(59);
         daemon
             .read_cached_provider_usage(&query, read_native)
             .await
             .unwrap();
         assert_eq!(calls.get(), 1);
 
+        // Past 60s, opening the view reads again.
         entry.lock().await.as_mut().unwrap().completed_at =
-            Instant::now() - Duration::from_secs(31);
-        query.refresh = true;
+            Instant::now() - Duration::from_secs(61);
         daemon
             .read_cached_provider_usage(&query, read_native)
             .await
             .unwrap();
         assert_eq!(calls.get(), 2);
+
+        // Explicit refresh within 15s shares the cached result; past 15s reads again.
+        query.refresh = true;
+        entry.lock().await.as_mut().unwrap().completed_at =
+            Instant::now() - Duration::from_secs(14);
+        daemon
+            .read_cached_provider_usage(&query, read_native)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 2);
+
+        entry.lock().await.as_mut().unwrap().completed_at =
+            Instant::now() - Duration::from_secs(16);
+        daemon
+            .read_cached_provider_usage(&query, read_native)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 3);
+
+        // Changing `quota.usageCacheMinutes` updates the `refresh=false` cache window immediately.
+        daemon
+            .patch_settings(
+                &Principal::Desktop,
+                acr_core::setting_specs::PatchSettingsRequest {
+                    harness: None,
+                    set: [(
+                        "quota.usageCacheMinutes".into(),
+                        acr_core::setting_specs::SettingValue::int(5),
+                    )]
+                    .into(),
+                    reset: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        query.refresh = false;
+        entry.lock().await.as_mut().unwrap().completed_at =
+            Instant::now() - Duration::from_secs(120);
+        daemon
+            .read_cached_provider_usage(&query, read_native)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 3, "120s is still within 5-minute usage cache");
+        entry.lock().await.as_mut().unwrap().completed_at =
+            Instant::now() - Duration::from_secs(301);
+        daemon
+            .read_cached_provider_usage(&query, read_native)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 4, "301s exceeds 5-minute usage cache");
+    }
+
+    #[tokio::test]
+    async fn active_usage_read_lifts_recovered_seat_without_resetting_background_timer() {
+        use acr_core::ledgers::QuotaConfidence;
+        use acr_core::runtime::AuthState;
+        use chrono::{Duration, Utc};
+
+        let mut config = DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let runtime = daemon.runtime();
+        let seat_id = "seat-gpt-lead";
+        let now = Utc::now();
+        let limited = AuthState::QuotaExhausted {
+            bucket: "five_hour".into(),
+            reset_at: Some(now + Duration::hours(3)),
+        };
+        runtime.reflect_auth_state(seat_id, &limited).await;
+        let original_anchor = now - Duration::minutes(25);
+        runtime
+            .set_test_quota_anchor(HarnessKind::Codex, Some(original_anchor))
+            .await;
+
+        // Active read still at 100%: seat stays held AND background quota_anchor is untouched.
+        let mut still_full = ProviderUsage::empty(HarnessKind::Codex, None);
+        still_full.read_at = now;
+        still_full.windows.push(ProviderUsageWindow {
+            bucket: "five_hour".into(),
+            utilization: Some(1.0),
+            resets_at: Some(now + Duration::hours(3)),
+            window_minutes: Some(300),
+            confidence: QuotaConfidence::Authoritative,
+        });
+        daemon
+            .read_cached_provider_usage(
+                &ProviderUsageQuery {
+                    harness: HarnessKind::Codex,
+                    refresh: true,
+                },
+                || async { still_full },
+            )
+            .await
+            .unwrap();
+        assert!(runtime.is_seat_quota_held(seat_id).await);
+        assert_eq!(
+            runtime.test_quota_anchor(HarnessKind::Codex).await,
+            Some(original_anchor),
+            "active usage read while still limited must not reset background quota timer"
+        );
+
+        // Expire the 15s refresh cooldown and return a recovered window (below 100%).
+        let entry = daemon.provider_usage_cache.lock().await[&HarnessKind::Codex].clone();
+        entry.lock().await.as_mut().unwrap().completed_at =
+            std::time::Instant::now() - std::time::Duration::from_secs(20);
+        let mut recovered = ProviderUsage::empty(HarnessKind::Codex, None);
+        recovered.read_at = now + Duration::seconds(20);
+        recovered.windows.push(ProviderUsageWindow {
+            bucket: "five_hour".into(),
+            utilization: Some(0.12),
+            resets_at: Some(now + Duration::hours(5)),
+            window_minutes: Some(300),
+            confidence: QuotaConfidence::Authoritative,
+        });
+        daemon
+            .read_cached_provider_usage(
+                &ProviderUsageQuery {
+                    harness: HarnessKind::Codex,
+                    refresh: true,
+                },
+                || async { recovered },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !runtime.is_seat_quota_held(seat_id).await,
+            "active usage read showing recovery must lift seat quota pause immediately"
+        );
+        assert_eq!(
+            runtime.test_quota_anchor(HarnessKind::Codex).await,
+            None,
+            "background quota anchor clears once no seat is limited"
+        );
+
+        daemon.graceful_shutdown().await.unwrap();
     }
 
     #[tokio::test]

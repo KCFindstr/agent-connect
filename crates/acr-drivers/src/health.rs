@@ -14,6 +14,7 @@ use crate::discovery::{probe_cli_version, ResolvedBinary, SemVer, VersionPolicy}
 use crate::manifest::DriverManifest;
 use crate::protocol::{DriverError, DriverResult};
 
+#[cfg(test)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
 const DETAILS_TTL: Duration = Duration::from_secs(15);
 
@@ -100,6 +101,7 @@ impl LiveProbeCache {
         binary: &ResolvedBinary,
         banner: &str,
         read_details: bool,
+        probe_timeout: Duration,
         probe: impl FnOnce() -> F,
     ) -> (ProbeResult, bool)
     where
@@ -119,7 +121,7 @@ impl LiveProbeCache {
                 return (entry.result.clone(), entry.qualified);
             }
         }
-        let result = match tokio::time::timeout(PROBE_TIMEOUT, probe()).await {
+        let result = match tokio::time::timeout(probe_timeout, probe()).await {
             Ok(Ok(details)) => ProbeResult::Passed(details),
             Ok(Err(DriverError::AuthRequired)) => ProbeResult::SignedOut,
             _ => ProbeResult::Failed,
@@ -242,6 +244,7 @@ pub(crate) struct HarnessProbe<'a> {
     pub manifest: &'a DriverManifest,
     pub policy: &'a VersionPolicy,
     pub cache: &'a LiveProbeCache,
+    pub probe_timeout: Duration,
 }
 
 impl HarnessProbe<'_> {
@@ -273,7 +276,10 @@ impl HarnessProbe<'_> {
         } else {
             // Version mismatches (older, newer, or unrecognized banners) are visual notices only:
             // always try the live protocol handshake instead of rejecting by version string.
-            let (result, qualified) = self.cache.check(binary, cache_banner, false, probe).await;
+            let (result, qualified) = self
+                .cache
+                .check(binary, cache_banner, false, self.probe_timeout, probe)
+                .await;
             if matches!(result, ProbeResult::SignedOut)
                 || matches!(result, ProbeResult::Passed(ref details) if details.auth == HarnessAuth::SignedOut)
             {
@@ -338,7 +344,13 @@ impl HarnessProbe<'_> {
         let relation = classify_version(self.policy, self.manifest, banner_opt.as_deref());
         let (result, _) = self
             .cache
-            .check(&binary, cache_banner, true, || probe(binary.clone()))
+            .check(
+                &binary,
+                cache_banner,
+                true,
+                self.probe_timeout,
+                || probe(binary.clone()),
+            )
             .await;
         match result {
             ProbeResult::Passed(details) => {
@@ -571,17 +583,39 @@ pub(crate) async fn read_probe_stdout_with_env(
     timeout: Duration,
     harness_env: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
 ) -> Option<Vec<u8>> {
+    read_probe_stdout_with_env_and_policy(
+        binary,
+        cwd,
+        args,
+        timeout,
+        &Default::default(),
+        harness_env,
+        &crate::runtime_settings::ProcessEnvPolicy::default(),
+    )
+    .await
+}
+
+pub(crate) async fn read_probe_stdout_with_env_and_policy(
+    binary: &ResolvedBinary,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env_allowlist: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+    harness_env: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     const MAX_BYTES: u64 = 65536;
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    let mut process = crate::process::spawn_supervised_stdio_with_harness_env(
+    let mut process = crate::process::spawn_supervised_stdio_with_policy(
         "harness-status-probe".into(),
         &binary.canonical_path,
         &args,
         cwd,
         4993,
-        &Default::default(),
+        env_allowlist,
         harness_env,
+        policy,
     )
     .ok()?;
     let _stderr = crate::transport::AbortOnDrop::new(process.stderr_task);
@@ -610,17 +644,38 @@ pub async fn read_probe_combined_output(
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
+    read_probe_combined_output_with_env(
+        binary,
+        args,
+        timeout,
+        &Default::default(),
+        &Default::default(),
+        &crate::runtime_settings::ProcessEnvPolicy::default(),
+    )
+    .await
+}
+
+pub async fn read_probe_combined_output_with_env(
+    binary: &ResolvedBinary,
+    args: &[&str],
+    timeout: Duration,
+    env_allowlist: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+    harness_env: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> Option<String> {
     use tokio::io::AsyncReadExt;
     const MAX_BYTES: u64 = 65536;
     let probe_dir = ProbeWorkspace::new().ok()?;
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    let mut process = crate::process::spawn_supervised_stdio(
+    let mut process = crate::process::spawn_supervised_stdio_with_policy(
         "harness-status-probe".into(),
         &binary.canonical_path,
         &args,
         &probe_dir.0,
         4993,
-        &Default::default(),
+        env_allowlist,
+        harness_env,
+        policy,
     )
     .ok()?;
     let stderr_ring = process.stderr_ring.clone();
@@ -658,6 +713,28 @@ pub(crate) async fn read_probe_json_timeout(
     serde_json::from_slice(&bytes).ok()
 }
 
+pub(crate) async fn read_probe_json_with_env_and_policy(
+    binary: &ResolvedBinary,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env_allowlist: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+    harness_env: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
+    policy: &crate::runtime_settings::ProcessEnvPolicy,
+) -> Option<Value> {
+    let bytes = read_probe_stdout_with_env_and_policy(
+        binary,
+        cwd,
+        args,
+        timeout,
+        env_allowlist,
+        harness_env,
+        policy,
+    )
+    .await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 #[cfg(test)]
 pub(crate) async fn read_probe_json(
     binary: &ResolvedBinary,
@@ -665,17 +742,6 @@ pub(crate) async fn read_probe_json(
     args: &[&str],
 ) -> Option<Value> {
     read_probe_json_timeout(binary, cwd, args, Duration::from_secs(5)).await
-}
-
-pub(crate) async fn read_probe_json_with_env(
-    binary: &ResolvedBinary,
-    cwd: &Path,
-    args: &[&str],
-    harness_env: &std::collections::BTreeMap<String, acr_core::ids::RedactedSecret>,
-) -> Option<Value> {
-    let bytes =
-        read_probe_stdout_with_env(binary, cwd, args, Duration::from_secs(5), harness_env).await?;
-    serde_json::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]
@@ -762,6 +828,7 @@ mod tests {
             manifest: driver.manifest(),
             policy: &policy,
             cache: &cache,
+            probe_timeout: PROBE_TIMEOUT,
         };
         let cwd = &scratch.0;
         let live = |binary: ResolvedBinary| async move {
@@ -909,7 +976,7 @@ mod tests {
         // 1. qualify() populates the cache without usage/quota details (`read_details = false`).
         let runs_q = runs.clone();
         let (res_q, qualified) = cache
-            .check(&binary, "1.5.30", false, move || {
+            .check(&binary, "1.5.30", false, Duration::from_secs(15), move || {
                 runs_q.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async { Ok(ProbeDetails::default()) }
             })
@@ -921,7 +988,7 @@ mod tests {
         // 2. Immediate health() (`read_details = true`) MUST NOT reuse the quota-less qualify cache.
         let runs_h1 = runs.clone();
         let (res_h1, _) = cache
-            .check(&binary, "1.5.30", true, move || {
+            .check(&binary, "1.5.30", true, Duration::from_secs(15), move || {
                 runs_h1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async {
                     let mut details = ProbeDetails::default();
@@ -942,7 +1009,7 @@ mod tests {
         // 3. Subsequent health() within DETAILS_TTL reuses the populated details cache.
         let runs_h2 = runs.clone();
         let (res_h2, _) = cache
-            .check(&binary, "1.5.30", true, move || {
+            .check(&binary, "1.5.30", true, Duration::from_secs(15), move || {
                 runs_h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async { panic!("details cache should have been reused") }
             })

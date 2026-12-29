@@ -124,6 +124,13 @@ pub trait SecretVault: Send + Sync {
     fn set_secret(&self, key: &str, value: &RedactedSecret) -> CoreResult<()>;
     fn get_secret(&self, key: &str) -> CoreResult<Option<RedactedSecret>>;
     fn delete_secret(&self, key: &str) -> CoreResult<()>;
+
+    /// Whether keys differing only in ASCII letter case map to the same underlying entry
+    /// (true for Windows Credential Manager; false for case-sensitive vaults such as
+    /// `FileSecretVault` and `MemorySecretVault`).
+    fn keys_are_case_insensitive(&self) -> bool {
+        false
+    }
 }
 
 /// OS Keychain backed vault (`keyring` crate: Windows Credential Manager / macOS Keychain / Secret Service).
@@ -163,6 +170,10 @@ impl SecretVault for KeyringSecretVault {
 
     fn delete_secret(&self, key: &str) -> CoreResult<()> {
         delete_secret_with_legacy(&OsKeyringBackend, self.data_dir.as_deref(), key)
+    }
+
+    fn keys_are_case_insensitive(&self) -> bool {
+        cfg!(windows)
     }
 }
 
@@ -417,6 +428,10 @@ impl SecretVault for KeyringOrFileSecretVault {
             }
         }
         res
+    }
+
+    fn keys_are_case_insensitive(&self) -> bool {
+        cfg!(windows) && !self.using_file_fallback.load(Ordering::SeqCst)
     }
 }
 

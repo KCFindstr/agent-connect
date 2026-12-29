@@ -141,6 +141,7 @@ export function runAutoWakeModelTests(): { passed: number } {
   assert(presetOf({ kind: "interval", minutes: 45 }) === "customInterval", "custom interval");
   assert(presetOf({ kind: "cron", expression: "0 10 * * *" }) === "customCron", "custom cron");
   assert(enabledAutoWake(null) === DEFAULT_SEAT_AUTO_WAKE, "first toggle uses the default");
+  assert(JSON.stringify(enabledAutoWake(null, 45).schedule) === '{"kind":"interval","minutes":45}', "the default interval comes from the settings");
   const kept: SeatAutoWake = { ...DEFAULT_SEAT_AUTO_WAKE, enabled: false, schedule: { kind: "cron", expression: "0 8 * * *" } };
   const restored = enabledAutoWake(kept);
   assert(restored.enabled && restored.schedule.kind === "cron", "toggle-on restores the kept schedule");

@@ -308,3 +308,72 @@ pub(super) fn quota_events_from_codex_stateful_for_model(
     }
     events
 }
+
+/// Parses Codex's `rateLimitResetCredits` summary from `account/rateLimits/read` into
+/// `QuotaResets`, keeping only available credits sorted soonest expiry first (`None` last).
+pub(crate) fn parse_codex_quota_resets(
+    envelope: &CodexRateLimitsEnvelope,
+    observed_at: DateTime<Utc>,
+) -> Option<acr_core::quota_resets::QuotaResets> {
+    let summary = envelope.rate_limit_reset_credits.as_ref()?;
+    let available_count = summary.available_count.clamp(0, i64::from(u32::MAX)) as u32;
+    let mut credits: Vec<acr_core::quota_resets::QuotaResetCredit> = summary
+        .credits
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|credit| {
+            !credit.id.trim().is_empty()
+                && credit
+                    .status
+                    .as_deref()
+                    .is_none_or(|status| status.eq_ignore_ascii_case("available"))
+        })
+        .map(|credit| {
+            let clean_opt = |opt: &Option<String>| {
+                opt.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            acr_core::quota_resets::QuotaResetCredit {
+                credit_id: credit.id.trim().to_owned(),
+                title: clean_opt(&credit.title),
+                description: clean_opt(&credit.description),
+                reset_type: clean_opt(&credit.reset_type),
+                granted_at: credit
+                    .granted_at
+                    .and_then(|sec| DateTime::from_timestamp(sec, 0)),
+                expires_at: credit
+                    .expires_at
+                    .and_then(|sec| DateTime::from_timestamp(sec, 0)),
+            }
+        })
+        .collect();
+    credits.sort_by(|a, b| {
+        (a.expires_at.is_none(), a.expires_at, a.granted_at, &a.credit_id)
+            .cmp(&(b.expires_at.is_none(), b.expires_at, b.granted_at, &b.credit_id))
+    });
+    Some(acr_core::quota_resets::QuotaResets {
+        harness: acr_core::domain::HarnessKind::Codex,
+        available_count,
+        credits,
+        usable: true,
+        observed_at,
+    })
+}
+
+/// Maps Codex's `account/rateLimitResetCredit/consume` response into `UseQuotaResetOutcome`.
+/// Any unrecognized shape maps to `Unknown` so the caller never guesses or retries blindly.
+pub(crate) fn parse_codex_consume_outcome(
+    value: &serde_json::Value,
+) -> acr_core::quota_resets::UseQuotaResetOutcome {
+    use acr_core::quota_resets::UseQuotaResetOutcome;
+    match value.get("outcome").and_then(serde_json::Value::as_str) {
+        Some("reset") => UseQuotaResetOutcome::Reset,
+        Some("nothingToReset" | "nothing_to_reset") => UseQuotaResetOutcome::NothingToReset,
+        Some("noCredit" | "no_credit") => UseQuotaResetOutcome::NoCredit,
+        Some("alreadyRedeemed" | "already_redeemed") => UseQuotaResetOutcome::AlreadyRedeemed,
+        _ => UseQuotaResetOutcome::Unknown,
+    }
+}

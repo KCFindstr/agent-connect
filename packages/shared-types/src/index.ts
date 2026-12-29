@@ -24,4 +24,8 @@ export * from "./projectActions";
 
 export * from "./review";
 
+export * from "./settingSpecs";
+export * from "./quotaResets";
+export * from "./devLog";
+
 export { default as workspaceOpenFormats } from "./workspaceOpenFormats.json";

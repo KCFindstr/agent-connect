@@ -223,7 +223,6 @@
     background: color-mix(in srgb, var(--color-parchment-elevated) 92%, transparent);
     color: var(--color-ink-soft);
     cursor: pointer;
-    opacity: 0;
     transform: scale(0.88);
     transition:
       opacity 140ms ease,
@@ -234,7 +233,6 @@
   }
   .pcr-minimap:hover .pcr-minimap-close,
   .pcr-minimap:focus-within .pcr-minimap-close {
-    opacity: 1;
     transform: none;
   }
   .pcr-minimap-close:hover {
@@ -249,7 +247,6 @@
   }
   @media (hover: none) {
     .pcr-minimap-close {
-      opacity: 1;
       transform: none;
     }
   }

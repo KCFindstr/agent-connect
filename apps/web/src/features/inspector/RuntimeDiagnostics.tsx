@@ -9,6 +9,7 @@ import { useI18n } from "../../i18n";
 import { liveSeats, liveSessionContextFor, quotaForSeat, useGuildStore } from "../../stores";
 import { GuildGaugeBar, cx } from "../../ui";
 import { humanizeId, useFormatters } from "../shared/format";
+import { useContextWarnLevels, useQuotaWarnLevels } from "../shared/warnLevels";
 import { formatQuotaPercent, quotaLeft, windowLabel } from "../stats/quotaMath";
 
 function authLabel(t: TranslateFn, auth: AuthState): string {
@@ -38,6 +39,8 @@ export interface RuntimeDiagnosticsProps {
 export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): ReactElement {
   const { t, locale } = useI18n();
   const { compact, relative } = useFormatters();
+  const quotaLevels = useQuotaWarnLevels();
+  const contextLevels = useContextWarnLevels();
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   const ledgers = useGuildStore((state) => state.ledgers);
@@ -71,6 +74,7 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
           size="sm"
           tone="mint"
           lowIsBad
+          thresholds={quotaLevels}
           segments={5}
           dimmed={quota?.confidence !== "authoritative"}
           label={t("diagnostics.quota", { bucket: quota ? windowLabel(t, quota.limitBucket) : "-" })}
@@ -88,6 +92,7 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
         <GuildGaugeBar
           size="sm"
           tone="lavender"
+          thresholds={contextLevels}
           label={t("diagnostics.context")}
           value={context ? context.contextTokensUsed : null}
           max={context?.contextWindowLimit ?? 1}

@@ -939,6 +939,33 @@ pub fn evaluate_acp_permission_with_peers(
         None
     };
 
+    // Exact per-seat read-only grants (such as binary artifact copies materialized by
+    // `board_read_artifact`) auto-approve strictly for single-file `read` across all modes.
+    if let (Some(opt_id), Some((registry, caller_seat_id))) = (&unique_allow_once, peer_access) {
+        let kind = params
+            .tool_call
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if kind == "read"
+            && !has_shell_like_input(&params.tool_call)
+            && classify_acr_world_mcp_permission(&params.tool_call)
+                == WorldMcpClassification::NotWorldMcp
+        {
+            if let Some(paths) = extract_tool_call_paths(&params.tool_call) {
+                if !paths.is_empty()
+                    && paths
+                        .iter()
+                        .all(|p| registry.is_exact_file_read_allowed(caller_seat_id, p))
+                {
+                    return AcpPermissionDisposition::AutoSelect {
+                        option_id: opt_id.clone(),
+                    };
+                }
+            }
+        }
+    }
+
     match mode {
         ApprovalMode::FullControl => {
             if let Some(opt_id) = unique_allow_once {
@@ -1056,6 +1083,16 @@ pub fn evaluate_acp_btw_permission(
     bound_worktree_root: &Path,
     params: &AcpRequestPermissionParams,
 ) -> Option<String> {
+    evaluate_acp_btw_permission_with_attachments(bound_worktree_root, &[], params)
+}
+
+/// Strict read-only permission gate for ephemeral `/btw` ACP runs, also allowing exact direct
+/// `read` calls on temporary staged attachment copies attached to the current `/btw` turn.
+pub fn evaluate_acp_btw_permission_with_attachments(
+    bound_worktree_root: &Path,
+    allowed_exact_read_files: &[PathBuf],
+    params: &AcpRequestPermissionParams,
+) -> Option<String> {
     let mut seen_ids = std::collections::HashSet::new();
     if params
         .options
@@ -1113,11 +1150,25 @@ pub fn evaluate_acp_btw_permission(
         return reject_once;
     }
 
+    let is_exact_attachment = |raw: &str| -> bool {
+        if kind != "read" || allowed_exact_read_files.is_empty() {
+            return false;
+        }
+        let path = Path::new(raw);
+        if acr_core::artifact_fs::reject_symlink_or_reparse_ancestors_existing(path).is_err() {
+            return false;
+        }
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        canon.is_file() && allowed_exact_read_files.iter().any(|allowed| allowed == &canon)
+    };
+
     match extract_tool_call_paths(&params.tool_call) {
         Some(paths) if !paths.is_empty() => {
             if paths
                 .iter()
-                .all(|p| is_path_contained_in_worktree(bound_worktree_root, p))
+                .all(|p| is_path_contained_in_worktree(bound_worktree_root, p) || is_exact_attachment(p))
             {
                 return Some(allow_id);
             }

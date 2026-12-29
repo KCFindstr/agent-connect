@@ -8,7 +8,7 @@ import { useCallback, useSyncExternalStore } from "react";
 
 import type { TranslationKey } from "../../../i18n";
 import { translateCurrent } from "../../../i18n";
-import { randomId, toDaemonClientError } from "../../../services";
+import { randomId, rejectionMessage, toDaemonClientError } from "../../../services";
 import { useGuildStore } from "../../../stores";
 import { getClient } from "../../../stores/guild/support";
 import { pushToast } from "../../../ui";
@@ -146,7 +146,8 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
   const nativeDrops = useGuildStore((state) => state.capabilities.promptDropPaths);
   const desktopAuthority = useGuildStore((state) => state.capabilities.desktopAuthority);
   const mode = useGuildStore((state) => state.transportMode);
-  const files = useSyncExternalStore(subscribeDrafts, () => readDraft(draft).files);
+  const readFiles = () => readDraft(draft).files;
+  const files = useSyncExternalStore(subscribeDrafts, readFiles, readFiles);
   const maxBytes = mode === "companion" && !desktopAuthority ? MAX_FILE_BYTES_REMOTE : MAX_FILE_BYTES;
 
   const current = useCallback((): readonly DraftFile[] => readDraft(draft).files, [draft]);
@@ -173,7 +174,7 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
           .then(
             (attachment) => settleDraftFileUpload(draft, key, { ok: true, attachment }, discard),
             (error: unknown) => {
-              const message = toDaemonClientError(error).message;
+              const message = rejectionMessage(toDaemonClientError(error));
               settleDraftFileUpload(draft, key, { ok: false, errorMessage: message }, discard);
               pushToast({ tone: "danger", title: translateCurrent("composer.files.addFailed"), message: `${file.name}: ${message}` });
             },
@@ -233,7 +234,7 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
     }
     void getClient()
       .pickPromptFiles(target)
-      .then(settle, (error: unknown) => failed(toDaemonClientError(error).message));
+      .then(settle, (error: unknown) => failed(rejectionMessage(toDaemonClientError(error))));
   }, [supported, mode, add, target, settle, failed]);
 
   const remove = useCallback(

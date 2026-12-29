@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 async fn query(root: &Path, args: &[&str]) -> CoreResult<String> {
-    let (code, stdout, _) = exec_git_with_code(root, args, DEFAULT_GIT_TIMEOUT).await?;
+    let (code, stdout, _) = exec_git_with_code(root, args, git_timeout()).await?;
     if code != Some(0) {
         return Err(conflict(
             "Could not find the current branch or its push destination.",
@@ -94,7 +94,7 @@ async fn preview(root: &Path) -> CoreResult<GitPushTarget> {
             "--get",
             &format!("remote.{remote}.mirror"),
         ],
-        DEFAULT_GIT_TIMEOUT,
+        git_timeout(),
     )
     .await?;
     if mirror.trim() == "true" {
@@ -133,17 +133,22 @@ pub(super) async fn run(
     }
     // Pin the source to the exact reviewed commit, even if an agent commits during the push.
     let spec = format!("{}:refs/heads/{}", target.commit, target.destination);
+    let tags_flag = if git_push_tags() {
+        "--follow-tags"
+    } else {
+        "--no-follow-tags"
+    };
     let push_args = [
         "push",
         "--porcelain",
-        "--no-follow-tags",
+        tags_flag,
         "--recurse-submodules=no",
         "--",
         &target.remote,
         &spec,
     ];
     let (code, stdout, stderr) =
-        exec_git_for_trust(root, &push_args, Duration::from_secs(120), trusted).await?;
+        exec_git_for_trust(root, &push_args, git_long_timeout(), trusted).await?;
     if code != Some(0) {
         return Err(conflict(
             if stdout.contains("[rejected]") || stderr.contains("non-fast-forward") {
@@ -162,7 +167,7 @@ pub(super) async fn run(
         let _ = exec_git_for_trust(
             root,
             &["branch", &upstream, "--", &target.branch],
-            DEFAULT_GIT_TIMEOUT,
+            git_timeout(),
             trusted,
         )
         .await;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-cli-env"
+description = "Enables the remove_cli_env command without any pre-configured scope."
+commands.allow = ["remove_cli_env"]
+
+[[permission]]
+identifier = "deny-remove-cli-env"
+description = "Denies the remove_cli_env command without any pre-configured scope."
+commands.deny = ["remove_cli_env"]

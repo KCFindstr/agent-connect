@@ -763,6 +763,21 @@ const MIGRATIONS: &[MigrationStep] = &[
         sql: include_str!("../../migrations/0012_quota_resume_switch.sql"),
         min_app_version: "0.2.0",
     },
+    // Additive: two side tables (`whiteboard_artifact_pins`, `whiteboard_artifact_versions`)
+    // leaving `whiteboard_artifacts` and its immutability trigger untouched.
+    MigrationStep {
+        version: 13,
+        name: "0013_artifact_pins_and_versions",
+        sql: include_str!("../../migrations/0013_artifact_pins_and_versions.sql"),
+        min_app_version: "0.2.0",
+    },
+    // Additive: a `branch_created_by_app` column with default 0 on `managed_worktrees`.
+    MigrationStep {
+        version: 14,
+        name: "0014_worktree_managed_branch",
+        sql: include_str!("../../migrations/0014_worktree_managed_branch.sql"),
+        min_app_version: "0.2.0",
+    },
 ];
 
 enum ExistingSchemaState {

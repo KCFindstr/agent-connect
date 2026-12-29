@@ -1,13 +1,13 @@
-/** Where the app keeps its data, how much there is, how long it stays, and whether everything it needs works. */
-import type { AppDiagnostics, CheckStatus, DiagnosticCheck, GrowingTable, RetentionSettings } from "@acr/shared-types";
-import { ClipboardCopy, Database, HeartPulse, RefreshCw, Timer } from "lucide-react";
+/** Where the app keeps its data, how much there is, and whether everything it needs works. */
+import type { AppDiagnostics, CheckStatus, DiagnosticCheck, GrowingTable } from "@acr/shared-types";
+import { ClipboardCopy, Database, HeartPulse, RefreshCw } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useState } from "react";
 
 import type { TranslationKey } from "../../i18n";
 import { en, useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
-import { GuildBadge, GuildButton, GuildSelect, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, pushToast } from "../../ui";
 import type { ToneName } from "../../ui";
 import { writeClipboardText } from "../shared/clipboard";
 import { formatBytes, useFormatters } from "../shared/format";
@@ -15,14 +15,6 @@ import { useClientQuery } from "../shared/useClientQuery";
 import { SettingsSection } from "./SettingsSection";
 
 const STATUS_TONE: Readonly<Record<CheckStatus, ToneName>> = { ok: "mint", warning: "gold", failed: "rose", unavailable: "neutral" };
-const ACTIVITY_CHOICES = [1_000, 5_000, 20_000, 100_000, 500_000] as const;
-const USAGE_CHOICES = [0, 30, 90, 180, 365, 730] as const;
-
-/** The offered values, plus the one in force when it is not among them. */
-function withCurrent(choices: readonly number[], current: number): number[] {
-  return choices.includes(current) ? [...choices] : [...choices, current].sort((a, b) => a - b);
-}
-
 /** A name from the string table, or the daemon's own word when there is none. */
 function useKnownName(): (key: string, fallback: string) => string {
   const { t } = useI18n();
@@ -54,7 +46,7 @@ function CheckRow({ check }: { check: DiagnosticCheck }): ReactElement {
 }
 
 /** Folders the user's own Codex settings trust while this app still treats them as untrusted. */
-function CodexTrustRow({ folders }: { folders: readonly string[] }): ReactElement {
+export function CodexTrustRow({ folders }: { folders: readonly string[] }): ReactElement {
   const { t } = useI18n();
   return (
     <li className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-dashed border-gold/40 py-1.5 first:border-t-0">
@@ -92,35 +84,6 @@ function TableRows({ tables }: { tables: readonly GrowingTable[] }): ReactElemen
         </tbody>
       </table>
     </div>
-  );
-}
-
-function RetentionSection({ retention, quotaDays }: { retention: RetentionSettings; quotaDays: number | null }): ReactElement {
-  const { t, locale } = useI18n();
-  const canEditSettings = useGuildStore((state) => state.capabilities.settingsEdit);
-  const updateSettings = useGuildStore((state) => state.updateSettings);
-  const save = (patch: Partial<RetentionSettings>): void => void updateSettings(patch);
-  const count = new Intl.NumberFormat(locale);
-  return (
-    <SettingsSection title={t("data.keep.title")} description={t("data.keep.description")} icon={<Timer size={16} />}>
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-        <GuildSelect<string>
-          label={t("data.keep.activity")}
-          value={String(retention.activityRetention)}
-          disabled={!canEditSettings}
-          options={withCurrent(ACTIVITY_CHOICES, retention.activityRetention).map((value) => ({ value: String(value), label: t("data.keep.entries", { count: count.format(value) }) }))}
-          onChange={(value) => save({ activityRetention: Number(value) })}
-        />
-        <GuildSelect<string>
-          label={t("data.keep.usage")}
-          value={String(retention.usageRetentionDays)}
-          disabled={!canEditSettings}
-          options={withCurrent(USAGE_CHOICES, retention.usageRetentionDays).map((value) => ({ value: String(value), label: value === 0 ? t("data.keep.forever") : t("data.keep.days", { count: value }) }))}
-          onChange={(value) => save({ usageRetentionDays: Number(value) })}
-        />
-      </div>
-      {quotaDays === null ? null : <p className="text-[12px] leading-snug text-ink-muted">{t("data.keep.quota", { count: quotaDays })}</p>}
-    </SettingsSection>
   );
 }
 
@@ -173,10 +136,9 @@ function Report({ report, loading, onReload }: { report: AppDiagnostics; loading
 export function DataHealthTab(): ReactElement {
   const { t } = useI18n();
   const supported = useGuildStore((state) => state.capabilities.diagnostics);
-  const settings = useGuildStore((state) => state.settings);
   const query = useClientQuery("diagnostics", supported, (client) => client.getDiagnostics());
   return (
-    <div className="flex flex-col gap-3">
+    <>
       {query.error !== null ? (
         <p role="alert" className="flex flex-wrap items-center gap-2 text-[12.5px] text-rose-deep">
           {query.error}
@@ -184,7 +146,6 @@ export function DataHealthTab(): ReactElement {
         </p>
       ) : null}
       {query.data === null ? query.loading ? <p role="status" className="text-[12.5px] text-ink-muted">{t("data.reading")}</p> : null : <Report report={query.data} loading={query.loading} onReload={query.reload} />}
-      {settings === null ? null : <RetentionSection retention={settings} quotaDays={query.data?.retention.quotaRetentionDays ?? null} />}
-    </div>
+    </>
   );
 }

@@ -45,7 +45,9 @@ impl SeatSettingsDraft {
             family: self.family.clone(),
             model_id: self.model_id.clone(),
             effort: self.effort.clone(),
-            approval_mode: self.approval_mode.unwrap_or(defaults.default_approval_mode),
+            approval_mode: self
+                .approval_mode
+                .unwrap_or_else(|| defaults.effective_approval_mode_for(self.harness)),
             autonomy_mode: self.autonomy_mode.unwrap_or(defaults.default_autonomy_mode),
         }
     }

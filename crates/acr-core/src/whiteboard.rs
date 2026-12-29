@@ -150,8 +150,17 @@ pub enum ArtifactProvenance {
     },
 }
 
-/// Public immutable SHA-256 content-addressed artifact metadata (`whiteboard_artifacts`, P1-9).
+fn default_artifact_pinned() -> bool {
+    true
+}
+
+fn default_artifact_version() -> u32 {
+    1
+}
+
+/// Public SHA-256 content-addressed artifact metadata (`whiteboard_artifacts`, P1-9).
 /// Deliberately omits internal host `blob_path` - clients fetch bytes via authorized `artifactId`.
+/// Updating an artifact keeps `artifact_id` and adds a new version, so links open the newest one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhiteboardArtifact {
@@ -166,6 +175,27 @@ pub struct WhiteboardArtifact {
     pub source_commit_sha: Option<String>,
     pub source_rel_path: String,
     pub pinned_by_seat_id: Option<SeatId>,
+    pub created_at: DateTime<Utc>,
+    /// Missing in older payloads means pinned. Unpinned artifacts stay readable through their links.
+    #[serde(default = "default_artifact_pinned")]
+    pub pinned: bool,
+    /// Newest version, counted from 1.
+    #[serde(default = "default_artifact_version")]
+    pub version: u32,
+    /// When the newest version was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// One saved version of an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactVersion {
+    pub version: u32,
+    pub sha256: String,
+    pub byte_size: i64,
+    pub mime_type: String,
+    pub saved_by_seat_id: Option<SeatId>,
     pub created_at: DateTime<Utc>,
 }
 

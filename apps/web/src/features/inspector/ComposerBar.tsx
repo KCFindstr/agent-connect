@@ -14,6 +14,7 @@ import { useId, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useSeat, useUiStore } from "../../stores";
 import { GuildButton, cx } from "../../ui";
+import { CaretMenu } from "../shared/CaretMenu";
 import { ArtifactSuggestions } from "./composer/ArtifactSuggestions";
 import { DraftFiles } from "./composer/AttachmentStrip";
 import { CommandSuggestions } from "./composer/CommandSuggestions";
@@ -26,6 +27,7 @@ import { MentionSuggestions } from "./composer/MentionSuggestions";
 import { PromptPredictionLayer } from "./composer/PromptPredictionLayer";
 import { QueuedPrompts, useQueuedPrompts } from "./composer/QueuedPrompts";
 import { useAutosizeTextarea } from "./composer/useAutosizeTextarea";
+import type { SideChatComposer } from "./composer/useComposer";
 import { useComposer } from "./composer/useComposer";
 import { usePromptPrediction } from "./composer/usePromptPrediction";
 
@@ -50,6 +52,8 @@ export interface ComposerBarProps {
   onEscape?: () => boolean;
   /** A `/btw` side question was opened for this seat. */
   onBtw?: (seatId: SeatId) => void;
+  /** Sends go to this `/btw` side chat: no queue, and the seat's model, mode and checkout are not shown. */
+  sideChat?: SideChatComposer;
   className?: string;
 }
 
@@ -64,15 +68,16 @@ export function ComposerBar({
   onSubmitted,
   onEscape,
   onBtw,
+  sideChat,
   className,
 }: ComposerBarProps): ReactElement {
   const { t } = useI18n();
   const enterToSend = useUiStore((state) => state.enterToSend);
   const listId = useId();
-  const composer = useComposer({ target, commandSeatId, surface: compact ? "quick" : "panel", onSubmitted, onEscape, onBtw });
+  const composer = useComposer({ target, commandSeatId, surface: compact ? "quick" : "panel", sideChat, onSubmitted, onEscape, onBtw });
   const { suggestions, activeIndex } = composer;
   const open = suggestions !== null;
-  const seatId = target.kind === "seat" ? target.seatId : null;
+  const seatId = target.kind === "seat" && !sideChat ? target.seatId : null;
   const seat = useSeat(seatId);
   const queued = useQueuedPrompts(seatId);
   const prediction = usePromptPrediction(target, composer, queued.length === 0);
@@ -84,7 +89,7 @@ export function ComposerBar({
   // `/btw` never waits in the queue: it runs at once beside the turn, so it never reads "Queue".
   const SendIcon = stopping ? Square : composer.wouldAskBtw ? MessageCircleQuestion : composer.running ? ListPlus : SendHorizontal;
   const sendLabel = stopping
-    ? t("inspector.interrupt")
+    ? t(sideChat ? "btw.stop" : "inspector.interrupt")
     : composer.wouldAskBtw
       ? t("btw.composer.send")
       : composer.running
@@ -111,51 +116,55 @@ export function ComposerBar({
         attachments.drop([...event.dataTransfer.files]);
       }}
     >
-      {suggestions?.kind === "command" ? (
-        <CommandSuggestions
-          listId={listId}
-          items={suggestions.items}
-          catalog={suggestions.catalog}
-          activeIndex={activeIndex}
-          onHover={composer.setActiveIndex}
-          onPick={composer.acceptCommand}
-          onSendPlain={composer.sendPlain}
-        />
-      ) : null}
-      {suggestions?.kind === "completion" ? (
-        <CompletionSuggestions
-          listId={listId}
-          items={suggestions.items}
-          activeIndex={activeIndex}
-          onHover={composer.setActiveIndex}
-          onPick={composer.acceptCompletion}
-        />
-      ) : null}
-      {suggestions?.kind === "artifact" ? (
-        <ArtifactSuggestions
-          listId={listId}
-          items={suggestions.items}
-          activeIndex={activeIndex}
-          onHover={composer.setActiveIndex}
-          onPick={composer.acceptArtifact}
-        />
-      ) : null}
-      {suggestions?.kind === "mention" ? (
-        <MentionSuggestions
-          listId={listId}
-          items={suggestions.items}
-          artifacts={suggestions.artifacts}
-          files={suggestions.files}
-          truncated={suggestions.truncated}
-          activeIndex={activeIndex}
-          onHover={(index, hovered) => {
-            composer.setActiveIndex(index);
-            composer.previewMention(hovered);
-          }}
-          onPick={composer.acceptMention}
-          onPickArtifact={composer.acceptArtifact}
-          onPickFile={composer.acceptFile}
-        />
+      {suggestions ? (
+        <CaretMenu input={composer.textareaRef}>
+          {suggestions.kind === "command" ? (
+            <CommandSuggestions
+              listId={listId}
+              items={suggestions.items}
+              catalog={suggestions.catalog}
+              activeIndex={activeIndex}
+              onHover={composer.setActiveIndex}
+              onPick={composer.acceptCommand}
+              onSendPlain={composer.sendPlain}
+            />
+          ) : null}
+          {suggestions.kind === "completion" ? (
+            <CompletionSuggestions
+              listId={listId}
+              items={suggestions.items}
+              activeIndex={activeIndex}
+              onHover={composer.setActiveIndex}
+              onPick={composer.acceptCompletion}
+            />
+          ) : null}
+          {suggestions.kind === "artifact" ? (
+            <ArtifactSuggestions
+              listId={listId}
+              items={suggestions.items}
+              activeIndex={activeIndex}
+              onHover={composer.setActiveIndex}
+              onPick={composer.acceptArtifact}
+            />
+          ) : null}
+          {suggestions.kind === "mention" ? (
+            <MentionSuggestions
+              listId={listId}
+              items={suggestions.items}
+              artifacts={suggestions.artifacts}
+              files={suggestions.files}
+              truncated={suggestions.truncated}
+              activeIndex={activeIndex}
+              onHover={(index, hovered) => {
+                composer.setActiveIndex(index);
+                composer.previewMention(hovered);
+              }}
+              onPick={composer.acceptMention}
+              onPickArtifact={composer.acceptArtifact}
+              onPickFile={composer.acceptFile}
+            />
+          ) : null}
+        </CaretMenu>
       ) : null}
       {!compact && modeLabel ? <div className="flex min-w-0 items-center gap-1.5">{modeLabel}</div> : null}
       {starters.length > 0 ? (

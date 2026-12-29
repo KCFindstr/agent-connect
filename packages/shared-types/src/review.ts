@@ -77,6 +77,8 @@ export interface WorkingTreeFileQuery extends WorkingTreeQuery {
   path: string;
   scope?: WorkingTreeDiffScope;
   ignoreWhitespace?: boolean;
+  /** Unchanged lines around each change, 0 to 20; 3 when left out. */
+  contextLines?: number;
 }
 
 export interface WorkingTreeSideChange {
@@ -163,6 +165,8 @@ export interface GitCommitQuery extends WorkingTreeQuery {
 export interface GitCommitFileQuery extends GitCommitQuery {
   path: string;
   ignoreWhitespace?: boolean;
+  /** Unchanged lines around each change, 0 to 20; 3 when left out. */
+  contextLines?: number;
 }
 
 export type DiffFileContentsQuery =

@@ -489,6 +489,10 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
   assert(prefixItems.length === 2 && prefixItems[0]?.commandId === "ui", "exact command ranks before its longer prefix match");
   const exactInvocation = matchCommandInvocation("/ui", [short, longer]);
   assert(exactInvocation?.kind === "match" && exactInvocation.entry.commandId === "ui", "exact command remains invokable when a longer command shares its prefix");
+  assert(filterCommands(manyEntries, "", "skills")[0]?.source === "skill", "skills first puts skills ahead of CLI commands");
+  const byRecent = filterCommands(manyEntries, "", "recent", ["/alpha-5", "/compact"]);
+  assert(byRecent[0]?.nativeSpelling === "/alpha-5" && byRecent[1]?.nativeSpelling === "/compact", "recently used commands come first, newest first");
+  assert(byRecent[2]?.nativeSpelling === "/alpha-0", "unused commands keep their usual order after the recent ones");
   passed += 1;
 
   return { passed };

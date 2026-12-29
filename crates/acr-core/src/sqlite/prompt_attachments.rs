@@ -138,7 +138,15 @@ pub(super) async fn validate_prompt_files(
     ids: &[String],
     existing_op: Option<&str>,
 ) -> CoreResult<Vec<PromptAttachment>> {
-    if ids.len() > PROMPT_FILE_LIMIT {
+    let max_files = super::devices::load_guild_settings_from(&mut *conn)
+        .await
+        .ok()
+        .map(|s| {
+            s.effective_u32("limits.attachmentsPerMessage", None)
+                .clamp(5, 100) as usize
+        })
+        .unwrap_or(PROMPT_FILE_LIMIT);
+    if ids.len() > max_files {
         return Err(too_many());
     }
     let mut total = 0;

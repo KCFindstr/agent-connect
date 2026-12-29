@@ -92,6 +92,13 @@ impl CompanionSetup {
                 .is_ok_and(|saved| !saved.requires_restart(&self.loaded))
     }
 
+    pub fn sync_preferred_port(&self, port: u16) {
+        let next = (port != acr_daemon::companion_config::COMPANION_DEFAULT_PORT).then_some(port);
+        if let Ok(mut saved) = self.saved.lock() {
+            saved.preferred_port = next;
+        }
+    }
+
     fn view(&self, saved: &ListenerConfig, daemon: &DaemonHandle) -> CompanionSetupView {
         CompanionSetupView {
             enabled: saved.enabled,
@@ -145,6 +152,7 @@ pub async fn save_companion_setup(
         let config = ListenerConfig {
             enabled,
             origin,
+            preferred_port: saved.preferred_port,
             ..ListenerConfig::default()
         };
         if *saved != config {

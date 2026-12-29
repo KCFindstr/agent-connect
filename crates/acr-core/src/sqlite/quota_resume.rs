@@ -55,12 +55,15 @@ pub struct QuotaResumeSweep {
 impl SqliteStore {
     /// Remembers a turn that failed at a usage limit. Only the agent's own turns continue. A
     /// continuation that fails again is kept only for a later reset, so it runs once per window.
+    /// `paused` is written in the same transaction so `quota.autoContinue = false` never leaves
+    /// an active resume window before being paused.
     pub async fn record_quota_resume(
         &self,
         operation_id: &str,
         turn_id: &str,
         hold: &AuthState,
         now: DateTime<Utc>,
+        paused: bool,
     ) -> CoreResult<bool> {
         let Some((_, reset_at)) = hold.limit() else {
             return Ok(false);
@@ -101,14 +104,15 @@ impl SqliteStore {
         }
         sqlx::query(
             "INSERT OR REPLACE INTO quota_resumes
-                 (seat_id, operation_id, turn_id, harness_session_id, hold_json, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?)",
+                 (seat_id, operation_id, turn_id, harness_session_id, hold_json, paused, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(row.get::<&str, _>("seat_id"))
         .bind(operation_id)
         .bind(turn_id)
         .bind(row.get::<&str, _>("harness_session_id"))
         .bind(serde_json::to_string(hold)?)
+        .bind(i64::from(paused))
         .bind(now.timestamp_millis())
         .execute(&mut *tx)
         .await

@@ -1,13 +1,13 @@
 /** Theme and lighting cards, shared by Settings and the first setup step. Each pick applies at once. */
 import type { LucideIcon } from "lucide-react";
 import { Building2, Castle, Clock, Coffee, Cpu, Flame, Sun } from "lucide-react";
-import type { CSSProperties, KeyboardEvent, ReactElement, ReactNode } from "react";
-import { useRef } from "react";
+import type { CSSProperties, ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
 import { useUiStore } from "../../stores";
 import type { GuildTheme, LightingMood } from "../../ui";
-import { GUILD_THEMES, LIGHTING_MOODS, cx } from "../../ui";
+import { GUILD_THEMES, LIGHTING_MOODS } from "../../ui";
+import { ChoiceCards } from "../shared/ChoiceCards";
 
 interface PreviewSpec {
   bg: CSSProperties;
@@ -36,7 +36,7 @@ const THEME_PREVIEW: Readonly<Record<GuildTheme, PreviewSpec & { swatches: reado
   },
 };
 
-const MOOD_PREVIEW: Readonly<Record<LightingMood, PreviewSpec>> = {
+export const MOOD_PREVIEW: Readonly<Record<LightingMood, PreviewSpec>> = {
   morning: {
     bg: { background: "linear-gradient(160deg, #7ec4fa 0%, #eaf5ff 75%)" },
     icon: Sun,
@@ -60,74 +60,6 @@ const AUTO_PREVIEW: PreviewSpec = {
   badgeStyle: { background: "rgba(255, 255, 255, 0.88)", color: "#4a3a7a", border: "1.5px solid rgba(88, 66, 168, 0.45)" },
 };
 
-interface CardChoice<T extends string> {
-  value: T;
-  preview: ReactNode;
-  title: string;
-  description: string;
-}
-
-interface CardRadioGroupProps<T extends string> {
-  label: string;
-  value: T;
-  choices: readonly CardChoice<T>[];
-  onChange: (value: T) => void;
-}
-
-/** A row of picture cards that act as one radio group (arrow keys, Home and End move the choice). */
-function CardRadioGroup<T extends string>({ label, value, choices, onChange }: CardRadioGroupProps<T>): ReactElement {
-  const refs = useRef<Array<HTMLButtonElement | null>>([]);
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
-    const count = choices.length;
-    const next =
-      event.key === "ArrowRight" || event.key === "ArrowDown"
-        ? (index + 1) % count
-        : event.key === "ArrowLeft" || event.key === "ArrowUp"
-          ? (index - 1 + count) % count
-          : event.key === "Home"
-            ? 0
-            : event.key === "End"
-              ? count - 1
-              : null;
-    const choice = next === null ? undefined : choices[next];
-    if (next === null || !choice) return;
-    event.preventDefault();
-    onChange(choice.value);
-    refs.current[next]?.focus();
-  };
-  return (
-    <div role="radiogroup" aria-label={label} className="grid gap-2 sm:grid-cols-[repeat(auto-fit,minmax(9rem,1fr))]">
-      {choices.map((choice, index) => {
-        const selected = choice.value === value;
-        return (
-          <button
-            key={choice.value}
-            ref={(el) => {
-              refs.current[index] = el;
-            }}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => onChange(choice.value)}
-            onKeyDown={(event) => onKeyDown(event, index)}
-            className={cx(
-              "flex flex-col overflow-hidden rounded-2xl border-[3px] bg-parchment-elevated text-left transition-transform",
-              selected ? "scale-[1.02] border-sky shadow-md" : "border-gold/40 hover:-translate-y-0.5",
-            )}
-          >
-            {choice.preview}
-            <span className="flex flex-col gap-0.5 px-2.5 py-2">
-              <span className="pcr-display text-[13.5px] text-ink">{choice.title}</span>
-              <span className="text-[11.5px] leading-snug text-ink-muted">{choice.description}</span>
-            </span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 function PreviewBand({ spec, children }: { spec: PreviewSpec; children?: ReactNode }): ReactElement {
   const Icon = spec.icon;
   return (
@@ -145,7 +77,7 @@ export function ThemeChoices(): ReactElement {
   const guildTheme = useUiStore((state) => state.guildTheme);
   const setGuildTheme = useUiStore((state) => state.setGuildTheme);
   return (
-    <CardRadioGroup
+    <ChoiceCards
       label={t("settings.theme")}
       value={guildTheme}
       onChange={setGuildTheme}
@@ -174,7 +106,7 @@ export function LightingChoices(): ReactElement {
   const setLightingMood = useUiStore((state) => state.setLightingMood);
   const setLightingAuto = useUiStore((state) => state.setLightingAuto);
   return (
-    <CardRadioGroup<LightingMood | "auto">
+    <ChoiceCards<LightingMood | "auto">
       label={t("settings.lightingMood")}
       value={lightingAuto ? "auto" : lightingMood}
       onChange={(choice) => (choice === "auto" ? setLightingAuto(true) : setLightingMood(choice))}

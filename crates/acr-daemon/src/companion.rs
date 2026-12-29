@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path as FsPath;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use acr_core::activity::ActivityEntry;
@@ -870,9 +871,40 @@ impl DeviceWsRegistry {
     }
 }
 
-const MAX_COMPANION_WS_CONNECTIONS: usize = 32;
 const MAX_WS_PINGS_PER_WINDOW: u32 = 30;
 const COMPANION_WS_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+
+struct WsConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for WsConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_ws_slot(active: &Arc<AtomicUsize>, limit: usize) -> Option<WsConnGuard> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(WsConnGuard {
+                    active: Arc::clone(active),
+                });
+            }
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CompanionState {
@@ -883,7 +915,7 @@ pub(crate) struct CompanionState {
     spa_csp: HeaderValue,
     web_asset_hash: Option<String>,
     ws_registry: Arc<DeviceWsRegistry>,
-    ws_conn_permits: Arc<tokio::sync::Semaphore>,
+    active_ws_conns: Arc<AtomicUsize>,
 }
 
 fn compute_web_asset_hash(static_web: Option<&FsPath>) -> Option<String> {
@@ -1945,7 +1977,7 @@ pub fn build_companion_router(
         spa_csp,
         web_asset_hash,
         ws_registry,
-        ws_conn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_COMPANION_WS_CONNECTIONS)),
+        active_ws_conns: Arc::new(AtomicUsize::new(0)),
     };
 
     let mut router = Router::new()
@@ -2047,6 +2079,8 @@ pub fn build_companion_router(
             "/api/v1/btw/{btw_id}/cancel",
             post(cancel_btw_question_handler),
         )
+        .route("/api/v1/btw/{btw_id}", get(read_btw_handler))
+        .route("/api/v1/btw/{btw_id}/close", post(close_btw_handler))
         .route(
             "/api/v1/approvals/{approval_id}/payload",
             get(approval_full_payload_handler),
@@ -2097,6 +2131,8 @@ pub fn build_companion_router(
         .route("/api/v1/usage/query", get(get_usage_query_handler))
         .route("/api/v1/quota/history", get(get_quota_history_handler))
         .route("/api/v1/settings", get(get_settings_handler))
+        .route("/api/v1/setting-specs", get(list_setting_specs_handler))
+        .route("/api/v1/dev-log/report", post(report_client_log_handler))
         .route("/api/v1/wake-prompts", get(list_wake_prompts_handler))
         .route("/api/v1/harnesses", get(get_harness_health_handler))
         .route("/api/v1/devices", get(list_devices_handler))
@@ -2106,7 +2142,11 @@ pub fn build_companion_router(
         // through to the SPA HTML fallback (which would bypass API 404 semantics and `304` CSP).
         .route("/api", any(api_not_found_handler))
         .route("/api/", any(api_not_found_handler))
-        .route("/api/{*rest}", any(api_not_found_handler));
+        .route("/api/{*rest}", any(api_not_found_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            companion_request_log_middleware,
+        ));
 
     let static_assets = static_assets.map(|dir| normalize_path_lexically(&dir));
     let static_web = static_web.map(|dir| normalize_path_lexically(&dir));
@@ -2368,6 +2408,18 @@ pub fn build_dev_http_router_with_token(
             "/api/v1/projects/{project_id}/whiteboard/posts",
             post(dev_post_whiteboard_handler),
         )
+        .route(
+            "/api/v1/projects/{project_id}/artifacts/{artifact_id}",
+            get(dev_read_whiteboard_artifact_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/artifacts/{artifact_id}/pinned",
+            post(dev_set_artifact_pinned_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/artifacts/{artifact_id}/versions",
+            get(dev_list_artifact_versions_handler),
+        )
         .route("/api/v1/build/edit", post(dev_apply_build_edit_handler))
         .route("/api/v1/build/undo", post(dev_undo_build_edit_handler))
         .route("/api/v1/build/import", post(dev_import_campus_layout_handler))
@@ -2379,9 +2431,26 @@ pub fn build_dev_http_router_with_token(
         .route("/api/v1/campus/presence", post(dev_set_campus_presence_handler))
         .route("/api/v1/ledgers", get(dev_get_ledgers_handler))
         .route("/api/v1/settings", get(dev_get_settings_handler))
+        .route("/api/v1/setting-specs", get(dev_list_setting_specs_handler))
+        .route("/api/v1/settings/patch", post(dev_patch_settings_handler))
+        .route(
+            "/api/v1/harnesses/{harness}/env",
+            get(dev_list_cli_env_handler).post(dev_set_cli_env_handler),
+        )
+        .route(
+            "/api/v1/harnesses/{harness}/env/remove",
+            post(dev_remove_cli_env_handler),
+        )
+        .route("/api/v1/dev-log", get(dev_read_dev_log_handler))
+        .route("/api/v1/dev-log/clear", post(dev_clear_dev_log_handler))
+        .route("/api/v1/dev-log/report", post(dev_report_client_log_handler))
         .route("/api/v1/wake-prompts", get(dev_list_wake_prompts_handler))
         .route("/api/v1/harnesses", get(dev_get_harness_health_handler))
-        .route("/api/v1/ws", get(dev_ws_handler));
+        .route("/api/v1/ws", get(dev_ws_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            dev_request_log_middleware,
+        ));
 
     let static_assets = static_assets.map(|dir| normalize_path_lexically(&dir));
     let static_web = static_web.map(|dir| normalize_path_lexically(&dir));
@@ -2556,6 +2625,7 @@ pub(crate) fn map_error_response(err: CoreError) -> (StatusCode, Json<CoreReject
         RejectionCode::NotFound => StatusCode::NOT_FOUND,
         RejectionCode::InvalidInput
         | RejectionCode::AttachmentUnreadable
+        | RejectionCode::AttachmentIncomplete
         | RejectionCode::TooManyAttachments => StatusCode::BAD_REQUEST,
         RejectionCode::AttachmentTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         RejectionCode::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -3712,19 +3782,11 @@ async fn set_quota_resume_handler(
     Ok(Json(CompanionSetQuotaResumeResponse { updated }))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CompanionStartBtwRequest {
-    prompt: String,
-    #[serde(default)]
-    expected_daemon_epoch: Option<acr_core::ids::DaemonEpoch>,
-}
-
 async fn start_btw_question_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
     Path(seat_id): Path<String>,
-    Json(body): Json<CompanionStartBtwRequest>,
+    Json(body): Json<acr_core::btw::BtwStartRequest>,
 ) -> Result<Json<acr_core::btw::BtwStartResult>, (StatusCode, Json<CoreRejection>)> {
     let principal = state
         .auth
@@ -3739,12 +3801,7 @@ async fn start_btw_question_handler(
         .map_err(map_error_response)?;
     let result = state
         .daemon
-        .start_btw_question(
-            &principal,
-            &seat_id,
-            body.prompt,
-            body.expected_daemon_epoch,
-        )
+        .start_btw(&principal, &seat_id, body)
         .await
         .map_err(map_error_response)?;
     Ok(Json(result))
@@ -3806,10 +3863,18 @@ async fn predict_next_prompt_handler(
     Ok(Json(result))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionBtwCancelRequest {
+    #[serde(default)]
+    turn: Option<u32>,
+}
+
 async fn cancel_btw_question_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
     Path(btw_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<acr_core::btw::BtwCancelResult>, (StatusCode, Json<CoreRejection>)> {
     let principal = state
         .auth
@@ -3822,12 +3887,70 @@ async fn cancel_btw_question_handler(
         .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
         .await
         .map_err(map_error_response)?;
+    let turn = if body.is_empty() {
+        None
+    } else {
+        let parsed: CompanionBtwCancelRequest = serde_json::from_slice(&body).map_err(|err| {
+            map_error_response(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!("invalid /btw cancel body: {err}"),
+            ))
+        })?;
+        parsed.turn
+    };
     let result = state
         .daemon
-        .cancel_btw_question(&principal, &btw_id)
+        .cancel_btw_question(&principal, &btw_id, turn)
         .await
         .map_err(map_error_response)?;
     Ok(Json(result))
+}
+
+async fn read_btw_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(btw_id): Path<String>,
+) -> Result<Json<DaemonEvent>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    let mut event = state
+        .daemon
+        .read_btw(&principal, &btw_id)
+        .await
+        .map_err(map_error_response)?;
+    if !principal.has_desktop_authority() {
+        if let DaemonEvent::BtwUpdated { entries, .. } = &mut event {
+            entries.iter_mut().for_each(redact_companion_chat);
+        }
+    }
+    Ok(Json(event))
+}
+
+async fn close_btw_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(btw_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .close_btw(&principal, &btw_id)
+        .await
+        .map_err(map_error_response)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_seat_approval_mode_handler(
@@ -4444,6 +4567,100 @@ async fn list_treats_handler(
         .map_err(map_error_response)
 }
 
+async fn companion_request_log_middleware(
+    State(state): State<CompanionState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    crate::dev_log::log_http_request(state.daemon.dev_log(), request, next).await
+}
+
+async fn dev_request_log_middleware(
+    State(state): State<DevHttpState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    crate::dev_log::log_http_request(state.daemon.dev_log(), request, next).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReportClientLogBody {
+    entries: Vec<acr_core::dev_log::ClientLogEntry>,
+}
+
+async fn report_client_log_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<ReportClientLogBody>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    let principal = authenticate_reader(&state, &headers).await?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .report_client_log(&principal, body.entries)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(map_error_response)
+}
+
+async fn dev_read_dev_log_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    query: Result<Query<acr_core::dev_log::DevLogQuery>, QueryRejection>,
+) -> Result<Json<acr_core::dev_log::DevLogPage>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    let Query(query) = query.map_err(|e| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            e.body_text(),
+        ))
+    })?;
+    state
+        .daemon
+        .read_dev_log(&Principal::Desktop, query)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_clear_dev_log_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .clear_dev_log(&Principal::Desktop)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(map_error_response)
+}
+
+async fn dev_report_client_log_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<ReportClientLogBody>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .report_client_log(&Principal::Desktop, body.entries)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(map_error_response)
+}
+
 async fn set_campus_presence_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -4602,12 +4819,35 @@ async fn get_settings_handler(
         .map_err(map_error_response)?;
     require_scope(&principal, "companion:read").map_err(map_error_response)?;
     require_unrestricted_campus_scope(&principal).map_err(map_error_response)?;
-    state
+    let settings = state
         .daemon
         .get_settings()
         .await
-        .map(Json)
-        .map_err(map_error_response)
+        .map_err(map_error_response)?;
+    if principal.has_desktop_authority() {
+        Ok(Json(settings))
+    } else {
+        Ok(Json(settings.redact_for_restricted_remote()))
+    }
+}
+
+async fn list_setting_specs_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<acr_core::setting_specs::SettingSpec>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    require_unrestricted_campus_scope(&principal).map_err(map_error_response)?;
+    let specs = if principal.has_desktop_authority() {
+        state.daemon.list_setting_specs()
+    } else {
+        state.daemon.list_setting_specs_for_restricted_remote()
+    };
+    Ok(Json(specs))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4688,15 +4928,14 @@ async fn ws_readonly_handler(
         }
     };
 
-    // Enforce bounded concurrent Companion WebSocket connections (P1-13).
-    let ws_permit = Arc::clone(&state.ws_conn_permits)
-        .try_acquire_owned()
-        .map_err(|_| {
-            map_error_response(CoreError::rejected(
-                RejectionCode::ServiceUnavailable,
-                "maximum concurrent Companion WebSocket connections reached",
-            ))
-        })?;
+    // Enforce bounded concurrent Companion WebSocket connections (`remote.maxConnections`, P1-13).
+    let max_ws_conns = state.daemon.remote_max_connections();
+    let ws_permit = try_acquire_ws_slot(&state.active_ws_conns, max_ws_conns).ok_or_else(|| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::ServiceUnavailable,
+            "maximum concurrent Companion WebSocket connections reached",
+        ))
+    })?;
 
     // Single verified earliest deadline across cookie + Access JWT (fails closed on any JWT error, P1-13).
     let session_expires_at = state
@@ -4767,7 +5006,7 @@ async fn handle_readonly_ws(
     proj_allow: Option<Vec<String>>,
     seat_allow: Option<Vec<String>>,
     session_expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    _ws_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _ws_permit: Option<WsConnGuard>,
     action_run_owner: Option<String>,
     desktop_access: bool,
 ) {
@@ -4811,7 +5050,13 @@ async fn handle_readonly_ws(
         }
     }
 
-    let mut heartbeat = tokio::time::interval(COMPANION_WS_HEARTBEAT_INTERVAL);
+    let heartbeat_secs = store
+        .load_guild_settings()
+        .await
+        .ok()
+        .map(|s| s.effective_u64("remote.keepAliveSeconds", None).clamp(10, 120))
+        .unwrap_or(COMPANION_WS_HEARTBEAT_INTERVAL.as_secs());
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(heartbeat_secs));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
 
@@ -5184,6 +5429,88 @@ async fn dev_get_whiteboard_handler(
         .map_err(map_error_response)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DevReadArtifactQuery {
+    #[serde(default)]
+    version: Option<u32>,
+}
+
+async fn dev_read_whiteboard_artifact_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path((project_id, artifact_id)): Path<(ProjectId, String)>,
+    query: Result<Query<DevReadArtifactQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response<axum::body::Body>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    let Query(query) = query.map_err(|e| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            e.body_text(),
+        ))
+    })?;
+    let (mime, bytes) = state
+        .daemon
+        .read_whiteboard_artifact_version(&project_id, &artifact_id, query.version)
+        .await
+        .map_err(map_error_response)?;
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CACHE_CONTROL, "no-store")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(REFERRER_POLICY, "no-referrer");
+    if let Ok(hv) = HeaderValue::from_str(&mime) {
+        resp = resp.header(HeaderName::from_static("x-acr-attachment-mime"), hv);
+    }
+    if let Ok(ep) = HeaderValue::from_str(&state.daemon.daemon_epoch().to_string()) {
+        resp = resp.header(HeaderName::from_static("x-acr-daemon-epoch"), ep);
+    }
+    resp.body(axum::body::Body::from(bytes))
+        .map_err(|e| map_error_response(CoreError::Storage(e.to_string())))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DevSetArtifactPinnedBody {
+    pinned: bool,
+}
+
+async fn dev_set_artifact_pinned_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path((project_id, artifact_id)): Path<(ProjectId, String)>,
+    Json(body): Json<DevSetArtifactPinnedBody>,
+) -> Result<Json<acr_core::whiteboard::WhiteboardArtifact>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .set_artifact_pinned(&Principal::Desktop, &project_id, &artifact_id, body.pinned)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_list_artifact_versions_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path((project_id, artifact_id)): Path<(ProjectId, String)>,
+) -> Result<Json<Vec<acr_core::whiteboard::ArtifactVersion>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .list_artifact_versions(&Principal::Desktop, &project_id, &artifact_id)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
 async fn dev_post_whiteboard_handler(
     State(state): State<DevHttpState>,
     headers: HeaderMap,
@@ -5372,6 +5699,92 @@ async fn dev_get_settings_handler(
         .daemon
         .get_settings()
         .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_list_setting_specs_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<acr_core::setting_specs::SettingSpec>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    Ok(Json(state.daemon.list_setting_specs()))
+}
+
+async fn dev_patch_settings_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<acr_core::setting_specs::PatchSettingsRequest>,
+) -> Result<Json<GuildSettings>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .patch_settings(&Principal::Desktop, body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DevSetCliEnvBody {
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DevRemoveCliEnvBody {
+    name: String,
+}
+
+async fn dev_list_cli_env_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(harness): Path<acr_core::domain::HarnessKind>,
+) -> Result<Json<Vec<acr_core::setting_specs::CliEnvVar>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .list_cli_env(&Principal::Desktop, harness)
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_set_cli_env_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(harness): Path<acr_core::domain::HarnessKind>,
+    Json(body): Json<DevSetCliEnvBody>,
+) -> Result<Json<Vec<acr_core::setting_specs::CliEnvVar>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .set_cli_env(&Principal::Desktop, harness, &body.name, &body.value)
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_remove_cli_env_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(harness): Path<acr_core::domain::HarnessKind>,
+    Json(body): Json<DevRemoveCliEnvBody>,
+) -> Result<Json<Vec<acr_core::setting_specs::CliEnvVar>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .remove_cli_env(&Principal::Desktop, harness, &body.name)
         .map(Json)
         .map_err(map_error_response)
 }
@@ -6365,11 +6778,48 @@ async fn dev_chat_history_around_handler(
     serve_chat_history_around(&state.daemon, &Principal::Desktop, query).await
 }
 
+/// How long an upload may go without new data. There is no limit on the whole upload: a large
+/// picture on a slow connection takes as long as it needs.
+const UPLOAD_STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn receive_upload(
+    mut body: axum::body::Body,
+    cap: usize,
+    stall: std::time::Duration,
+) -> CoreResult<Vec<u8>> {
+    use acr_core::attachments::{incomplete, too_large};
+    let mut bytes = Vec::new();
+    loop {
+        let next = std::future::poll_fn(|cx| {
+            http_body::Body::poll_frame(std::pin::Pin::new(&mut body), cx)
+        });
+        let frame = match tokio::time::timeout(stall, next).await {
+            Ok(None) => return Ok(bytes),
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(error))) => {
+                tracing::warn!(received = bytes.len(), %error, "attachment upload was cut off");
+                return Err(incomplete());
+            }
+            Err(_) => {
+                tracing::warn!(received = bytes.len(), "attachment upload stalled");
+                return Err(incomplete());
+            }
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.len() > cap.saturating_sub(bytes.len()) {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&data);
+    }
+}
+
 async fn add_attachment_handler(
     State(state): State<CompanionState>,
     request: Request,
 ) -> HistoryHttp<acr_core::policy::PromptAttachment> {
-    use acr_core::attachments::{too_large, unreadable, FILE_LIMIT, REMOTE_FILE_LIMIT};
+    use acr_core::attachments::unreadable;
     let headers = request.headers();
     let principal = state
         .auth
@@ -6427,29 +6877,16 @@ async fn add_attachment_handler(
         .ok_or_else(|| map_error_response(unreadable()))?;
     let name =
         crate::prompt_attachments::decode_attachment_name(name).map_err(map_error_response)?;
-    let upload_cap = if principal.has_desktop_authority() {
-        FILE_LIMIT
-    } else {
-        REMOTE_FILE_LIMIT
-    };
-    let bytes = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        axum::body::to_bytes(request.into_body(), upload_cap),
-    )
-    .await
-    .map_err(|_| map_error_response(unreadable()))?
-    .map_err(|error| {
-        if std::error::Error::source(&error)
-            .is_some_and(|source| source.to_string().contains("length limit exceeded"))
-        {
-            map_error_response(too_large())
-        } else {
-            map_error_response(unreadable())
-        }
-    })?;
+    let upload_cap = state
+        .daemon
+        .configured_attachment_file_limit(&principal)
+        .await;
+    let bytes = receive_upload(request.into_body(), upload_cap, UPLOAD_STALL)
+        .await
+        .map_err(map_error_response)?;
     let result = state
         .daemon
-        .add_prompt_attachment(&principal, epoch, &name, bytes.to_vec())
+        .add_prompt_attachment(&principal, epoch, &name, bytes)
         .await
         .map_err(map_error_response)?;
     Ok((history_headers(epoch), Json(result)))
@@ -6724,5 +7161,88 @@ mod coin_ws_tests {
         .unwrap();
         server.abort();
         daemon.graceful_shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use axum::body::{Body, Bytes};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    /// Sends one byte every `every`, `parts` times, and then ends, breaks off or goes silent.
+    struct SlowBody {
+        parts: usize,
+        every: Duration,
+        wait: Pin<Box<tokio::time::Sleep>>,
+        end: End,
+    }
+
+    #[derive(Clone, Copy)]
+    enum End {
+        Complete,
+        Broken,
+        Silent,
+    }
+
+    impl http_body::Body for SlowBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, std::io::Error>>> {
+            if self.parts == 0 {
+                return match self.end {
+                    End::Complete => Poll::Ready(None),
+                    End::Broken => {
+                        Poll::Ready(Some(Err(std::io::ErrorKind::ConnectionReset.into())))
+                    }
+                    End::Silent => Poll::Pending,
+                };
+            }
+            std::task::ready!(self.wait.as_mut().poll(cx));
+            let next = tokio::time::Instant::now() + self.every;
+            self.wait.as_mut().reset(next);
+            self.parts -= 1;
+            Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(b"x")))))
+        }
+    }
+
+    async fn upload(parts: usize, end: End, cap: usize) -> CoreResult<Vec<u8>> {
+        let every = Duration::from_millis(100);
+        let body = Body::new(SlowBody {
+            parts,
+            every,
+            wait: Box::pin(tokio::time::sleep(every)),
+            end,
+        });
+        receive_upload(body, cap, Duration::from_millis(500)).await
+    }
+
+    fn code(result: CoreResult<Vec<u8>>) -> RejectionCode {
+        result.unwrap_err().to_wire_rejection().code
+    }
+
+    #[tokio::test]
+    async fn a_slow_upload_finishes_and_a_cut_off_one_says_so() {
+        // Longer in all than the longest allowed silence.
+        assert_eq!(upload(10, End::Complete, 10).await.unwrap().len(), 10);
+        assert_eq!(
+            code(upload(2, End::Broken, 10).await),
+            RejectionCode::AttachmentIncomplete
+        );
+        assert_eq!(
+            code(upload(2, End::Silent, 10).await),
+            RejectionCode::AttachmentIncomplete
+        );
+        assert_eq!(
+            code(upload(3, End::Complete, 2).await),
+            RejectionCode::AttachmentTooLarge
+        );
     }
 }

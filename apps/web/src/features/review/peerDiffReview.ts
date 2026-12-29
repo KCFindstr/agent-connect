@@ -4,6 +4,7 @@ import { mentionHandle } from "../../services/mentions";
 import { findPod, findSeat } from "../../stores/selectors";
 import { useGuildStore } from "../../stores/guildStore";
 import { getClient } from "../../stores/guild/support";
+import { guildText } from "../../stores/settingSpecsStore";
 import { useUiStore } from "../../stores/uiStore";
 import { toArtifactDraftRef } from "../inspector/composer/composerModel";
 import { addDraftArtifactMention, draftKey, readDraft, writeDraft } from "../inspector/composer/drafts";
@@ -24,11 +25,15 @@ export interface PeerDiffReviewInput {
   unifiedDiff?: string;
   files?: readonly PeerDiffReviewFile[];
   roundPrompt?: string | null;
+  /** What to look for, from the settings. Blank uses the built-in text. */
+  instructions?: string;
   omittedFiles?: number;
   failedFiles?: number;
   truncatedFiles?: number;
 }
 
+const REVIEW_INSTRUCTIONS =
+  "Focus on concrete bugs, regressions, and missing tests. List findings by severity with file and line references when possible. If you find no issues, say so and note any testing gaps. Leave the files unchanged.";
 /** Leave headroom below the daemon's 2 MiB UTF-8 generated-artifact cap. */
 const MAX_DIFF_ARTIFACT_BYTES = 1_900_000;
 /** Bound cached round artifact metadata to a small LRU window without retaining diff text. */
@@ -260,7 +265,7 @@ export function buildPeerReviewArtifactPrompt(input: PeerDiffReviewInput, artifa
   return [
     heading,
     ...(promptLine ? [`Round prompt: ${promptLine}`] : []),
-    "Focus on concrete bugs, regressions, and missing tests. List findings by severity with file and line references when possible. If you find no issues, say so and note any testing gaps. Leave the files unchanged.",
+    input.instructions?.trim() || REVIEW_INSTRUCTIONS,
     ...notes,
   ].join("\n\n");
 }
@@ -287,7 +292,7 @@ export function buildPeerDiffReviewPrompt({
   return [
     heading,
     ...(promptLine ? [`Round prompt: ${promptLine}`] : []),
-    "Focus on concrete bugs, regressions, and missing tests. List findings by severity with file and line references when possible. If you find no issues, say so and note any testing gaps. Leave the files unchanged.",
+    input.instructions?.trim() || REVIEW_INSTRUCTIONS,
     `${fence}diff\n${diff}\n${fence}`,
     ...notes,
     ...(truncated ? ["[Diff truncated. Review the excerpt above.]"] : []),
@@ -377,7 +382,11 @@ export async function deliverPeerDiffReview(
   const resolvedSeat = review.authorSeatId ? findSeat(snapshot, review.authorSeatId) : null;
   const resolvedPod = findPod(snapshot, resolvedSeat?.projectId ?? projectId);
   const resolvedHandle = review.authorHandle ?? (resolvedSeat ? mentionHandle(resolvedSeat, resolvedPod) : undefined);
-  const resolvedReview: PeerDiffReviewInput = resolvedHandle ? { ...review, authorHandle: resolvedHandle } : review;
+  const resolvedReview: PeerDiffReviewInput = {
+    ...review,
+    ...(resolvedHandle ? { authorHandle: resolvedHandle } : {}),
+    instructions: guildText(useGuildStore.getState().settings, "review.prompt", ""),
+  };
 
   const pinArtifact = options.pinArtifact ?? ((req) => getClient().pinGeneratedArtifact(req));
   let attachedArtifact: WhiteboardArtifact | null = null;

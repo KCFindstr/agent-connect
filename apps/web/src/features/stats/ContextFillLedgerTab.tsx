@@ -1,5 +1,5 @@
 /**
- * Ledger 3, Session Context Window Fill. Conversations open now come first, warn ≥75%, danger ≥90%; readings from
+ * Ledger 3, Session Context Window Fill. Conversations open now come first; readings from
  * earlier conversations fold into a read-only history group, so an old one never reads as the current fill.
  */
 import type { SeatInstance } from "@acr/shared-types";
@@ -9,9 +9,10 @@ import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
-import { CharacterPortraitFrame, DEFAULT_GAUGE_THRESHOLDS, GuildBadge, GuildButton, GuildGaugeBar, seatVisualFamily } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, seatVisualFamily } from "../../ui";
 import { Collapsible } from "../shared/Collapsible";
 import { shortHash, useFormatters } from "../shared/format";
+import { useContextWarnLevels } from "../shared/warnLevels";
 import { type ContextReading, contextFill, splitContextReadings } from "./contextSessions";
 
 const PAGE = 30;
@@ -40,8 +41,9 @@ function CurrentReading({ reading, seat }: { reading: ContextReading; seat: Seat
   const fillText = useFillText(reading);
   const runtime = useGuildStore((state) => state.snapshot?.runtimes.find((candidate) => candidate.seatId === metrics.seatId) ?? null);
   const ratio = contextFill(metrics);
-  const danger = ratio >= DEFAULT_GAUGE_THRESHOLDS.danger;
-  const warn = ratio >= DEFAULT_GAUGE_THRESHOLDS.warn;
+  const levels = useContextWarnLevels();
+  const danger = ratio >= levels.danger;
+  const warn = ratio >= levels.warn;
   return (
     <li className="flex items-start gap-3 rounded-2xl border-2 border-gold/50 bg-parchment-elevated px-3 py-2.5">
       <CharacterPortraitFrame
@@ -73,6 +75,7 @@ function CurrentReading({ reading, seat }: { reading: ContextReading; seat: Seat
           label={isChild ? t("diagnostics.context") : seat ? seat.modelSlug || t("agents.field.model.default") : metrics.harnessSessionId}
           valueText={fillText}
           segments={8}
+          thresholds={levels}
           tone="lavender"
         />
         {warn && !isChild ? (

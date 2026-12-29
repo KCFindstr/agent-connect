@@ -503,17 +503,6 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       return null;
     },
 
-    completeLocalPath: async (prefix) => {
-      const origin = captureScopeOrigin(get);
-      if (!origin.client.completeLocalPath) return [];
-      try {
-        const matches = await origin.client.completeLocalPath(prefix);
-        return isScopeOriginActive(get, origin) ? matches : [];
-      } catch {
-        return [];
-      }
-    },
-
     refreshWhiteboard: async (projectId) => {
       const origin = captureScopeOrigin(get);
       const dispatchGen = nextResourceGen();
@@ -629,6 +618,28 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
         if (isScopeOriginActive(get, origin)) {
           reportError(error);
           void get().refreshWhiteboard(task.projectId);
+        }
+        return false;
+      }
+    },
+
+    setArtifactPinned: async ({ projectId, artifactId }, pinned) => {
+      const origin = captureScopeOrigin(get);
+      const apply = (value: boolean, onlyFrom?: boolean): void =>
+        updateBoard(projectId, (board) => ({
+          ...board,
+          artifacts: board.artifacts.map((item) =>
+            item.artifactId === artifactId && (onlyFrom === undefined || (item.pinned ?? true) === onlyFrom) ? { ...item, pinned: value } : item,
+          ),
+        }));
+      apply(pinned);
+      try {
+        await origin.client.setArtifactPinned(projectId, artifactId, pinned);
+        return true;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) {
+          apply(!pinned, pinned);
+          reportError(error);
         }
         return false;
       }

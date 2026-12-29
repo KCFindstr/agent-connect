@@ -232,9 +232,11 @@ const CREW_SLOT_OFFSETS: ReadonlyArray<readonly [number, number]> = [
   [0.28, 1.38],
 ];
 
+/** Past the first six, further slots form another row beyond the camera-side foreground. */
 export function crewSlotPoint(origin: GridPoint, slot: number): GridPoint {
   const [dx, dz] = CREW_SLOT_OFFSETS[slot % CREW_SLOT_OFFSETS.length] ?? [0, 0];
-  return { gx: origin.gx + dx, gz: origin.gz + dz };
+  const row = Math.floor(slot / CREW_SLOT_OFFSETS.length);
+  return { gx: origin.gx + dx + row * 0.4, gz: origin.gz + dz + row * 0.6 };
 }
 
 export function crewSlotPoints(origin: GridPoint): GridPoint[] {

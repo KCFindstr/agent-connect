@@ -3,6 +3,8 @@
 //! Each seat owns one optional [`SeatAutoWake`]: an interval (idle-based) or a cron schedule
 //! (wall-clock), a prompt, optional active hours and "skip when quiet".
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use chrono::{
     DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
     Timelike, Utc, Weekday,
@@ -273,8 +275,23 @@ pub fn seat_stagger_hash(seat_id: &str) -> u32 {
     })
 }
 
+static AUTO_WAKE_JITTER: AtomicBool = AtomicBool::new(true);
+
+/// Configures whether deterministic per-seat auto-wake stagger is active (`autoWake.jitter`).
+pub fn set_auto_wake_jitter(enabled: bool) {
+    AUTO_WAKE_JITTER.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether per-seat auto-wake stagger is currently enabled (`autoWake.jitter`).
+pub fn auto_wake_jitter() -> bool {
+    AUTO_WAKE_JITTER.load(Ordering::Relaxed)
+}
+
 /// Deterministic per-seat interval stagger in `[0, min(interval / 5, 30 min))`.
 pub fn seat_stagger_ms(seat_id: &str, interval_minutes: u32) -> i64 {
+    if !auto_wake_jitter() {
+        return 0;
+    }
     let interval_ms = i64::from(interval_minutes) * 60_000;
     let max_ms = (interval_ms / 5).min(AUTO_WAKE_MAX_INTERVAL_STAGGER_MS);
     if max_ms > 0 {
@@ -286,6 +303,9 @@ pub fn seat_stagger_ms(seat_id: &str, interval_minutes: u32) -> i64 {
 
 /// Deterministic per-seat cron stagger in `[0, 60 s)`.
 pub fn cron_stagger_ms(seat_id: &str) -> i64 {
+    if !auto_wake_jitter() {
+        return 0;
+    }
     i64::from(seat_stagger_hash(seat_id)) % AUTO_WAKE_CRON_STAGGER_SPAN_MS
 }
 

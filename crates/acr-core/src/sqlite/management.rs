@@ -452,7 +452,19 @@ impl SqliteStore {
         .await?;
         let (preset_id, mut settings) = match &draft.source {
             SeatSource::Preset { preset_id } => {
-                let preset = active_preset(&mut tx, preset_id).await?;
+                let mut preset = active_preset(&mut tx, preset_id).await?;
+                if preset.built_in {
+                    let defaults = super::devices::load_guild_settings_from(&mut tx).await?;
+                    if defaults
+                        .cli_options
+                        .get(&preset.settings.harness)
+                        .and_then(|m| m.get("seat.approvalMode"))
+                        .is_some()
+                    {
+                        preset.settings.approval_mode =
+                            defaults.effective_approval_mode_for(preset.settings.harness);
+                    }
+                }
                 (preset.id, preset.settings)
             }
             SeatSource::Custom { settings } => {

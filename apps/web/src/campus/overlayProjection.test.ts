@@ -9,6 +9,7 @@ import {
   isSubagentVisibleOnCampus,
   subagentMood,
 } from "./CharacterLayer";
+import { crewSlotPoint } from "./furnitureGeometry";
 import { buildOverlayItems } from "./overlayProjection";
 import { indexScene } from "./sceneModel";
 import type { CampusSceneState } from "./types";
@@ -232,6 +233,17 @@ export function runOverlayProjectionTests(): { passed: number } {
   assert(idleBadge === undefined, "sleeping idle subagent does not project a campus badge");
   assert(activeBadge?.kind === "subagent_badge" && activeBadge.isIdle === false, "active subagent badge carries isIdle=false");
   assert(approvalBadge?.kind === "subagent_badge" && approvalBadge.pendingApprovalCount === 1, "approval subagent badge remains projected");
+
+  const shown = (display: { max: number; showIdle: boolean }) =>
+    buildOverlayItems(indexScene(subSnap), { snapshot: subSnap, selection: emptySelection(), activityHints: {} }, null, null, null, {}, display)
+      .filter((item) => item.kind === "subagent_badge").length;
+  assert(shown({ max: 6, showIdle: true }) === 3, "sleeping subagents show when asked");
+  assert(shown({ max: 1, showIdle: false }) === 1, "the subagent limit cuts the badges");
+  assert(shown({ max: 0, showIdle: true }) === 0, "a limit of zero shows none");
+  assert(isSubagentVisibleOnCampus(idleChild, true) === true, "showIdle keeps a sleeping subagent visible");
+  const row = (slot: number) => crewSlotPoint({ gx: 0, gz: 0 }, slot);
+  assert(row(0).gx === 0.32 && row(0).gz === 0.92, "the first slots keep their places");
+  assert(row(6).gz > row(0).gz && (row(6).gx !== row(0).gx || row(6).gz !== row(0).gz), "slots past six do not stack on the first six");
 
   // Group 4: Subagent spawn/despawn transitions animate smoothly and respect `reduceMotion`.
   const enterStart = evaluateSubagentTransition({ phase: "entering", elapsedS: 0 }, false);

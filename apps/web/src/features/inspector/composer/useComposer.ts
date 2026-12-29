@@ -28,7 +28,9 @@ import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention, sortMentionDirectory } from "../../../services";
+import type { BtwAskOptions } from "../../../stores";
 import { askBtw, openBtwWorkbenchTab, originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
+import { getDevicePref, useDevicePref } from "../../../stores/devicePrefs";
 import type { ScopeOrigin } from "../../../stores/guild/support";
 import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/support";
 import { pushToast } from "../../../ui";
@@ -59,6 +61,7 @@ import {
 import type { ProjectFile } from "./projectFileSearch";
 import type { Attachments } from "./useAttachments";
 import type { ArtifactDraftRef, Draft, DraftImageAnnotation } from "./drafts";
+import type { ComposerSurface } from "./drafts";
 import {
   addDraftArtifactMention,
   consumeDraftContext,
@@ -84,6 +87,7 @@ import {
   stashFullDraft,
   subscribeStashedDraft,
 } from "./promptHistory";
+import { recordRecentCommand, getRecentCommands } from "./recentCommands";
 import { useAttachments } from "./useAttachments";
 import { useProjectFiles } from "./useProjectFiles";
 
@@ -160,11 +164,20 @@ export type ComposerSuggestions =
   | { kind: "completion"; items: CompletionCandidate[] }
   | null;
 
+/** Sends go to a `/btw` side chat of the seat in `target` instead of its conversation. */
+export interface SideChatComposer {
+  /** An answer is on its way: typing stays open, Send waits. */
+  answering: boolean;
+  ask: (question: string, options: BtwAskOptions) => void;
+  stop: () => void;
+}
+
 export interface ComposerOptions {
   target: DispatchTarget;
   /** Seat whose native catalog powers `/` (null disables commands). */
   commandSeatId: SeatId | null;
   surface: "panel" | "quick";
+  sideChat?: SideChatComposer | null;
   onSubmitted?: () => void;
   /** Return true when Escape was handled (e.g. collapse the quick prompt). */
   onEscape?: () => boolean;
@@ -173,7 +186,7 @@ export interface ComposerOptions {
 }
 
 export interface ComposerController {
-  surface: "panel" | "quick";
+  surface: ComposerSurface;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   value: string;
   busy: boolean;
@@ -235,7 +248,8 @@ export interface ComposerController {
   };
 }
 
-export function useComposer({ target, commandSeatId, surface, onSubmitted, onEscape, onBtw }: ComposerOptions): ComposerController {
+export function useComposer({ target, commandSeatId, surface: place, sideChat = null, onSubmitted, onEscape, onBtw }: ComposerOptions): ComposerController {
+  const surface: ComposerSurface = sideChat ? "btw" : place;
   const { t } = useI18n();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const ime = useImeGuard();
@@ -243,10 +257,13 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const threadKey = draft;
   useEffect(() => subscribeComposerFocus(draft, () => textareaRef.current?.focus()), [draft]);
   // Shared draft state and send lock keep split composers on the same conversation in sync.
-  const draftState = useSyncExternalStore(subscribeDrafts, () => readDraft(draft));
+  const readState = (): Draft => readDraft(draft);
+  const draftState = useSyncExternalStore(subscribeDrafts, readState, readState);
   const value = draftState.text;
-  const busy = useSyncExternalStore(subscribeDrafts, () => isDraftSending(draft));
-  const stashedDraft = useSyncExternalStore(subscribeStashedDraft, () => getStashedDraft(threadKey));
+  const readSending = (): boolean => isDraftSending(draft);
+  const busy = useSyncExternalStore(subscribeDrafts, readSending, readSending);
+  const readStash = (): string | null => getStashedDraft(threadKey);
+  const stashedDraft = useSyncExternalStore(subscribeStashedDraft, readStash, readStash);
   const historyIndexRef = useRef<number | null>(null);
   const draftBeforeHistoryRef = useRef<string>("");
   const resetHistoryBrowse = useCallback((): void => {
@@ -298,7 +315,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const originSeatId = originSeatForTarget(snapshot, target);
   const runtime = useRuntime(originSeatId);
   const options = runtime?.promptOptions ?? null;
-  const running = isSeatTurnRunning(runtime) && talks;
+  const running = isSeatTurnRunning(runtime) && talks && !sideChat;
   const interruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
   const interruptSeat = useGuildStore((state) => state.interruptSeat);
   const conversation = conversationForTarget(target);
@@ -382,12 +399,13 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     };
   }, [completionSeatId, completionCommandId, completionArgs, completionCursor, completionKey, completeCommand]);
 
+  const commandOrder = useDevicePref("chat.commandOrder");
   const suggestions = useMemo<ComposerSuggestions>(() => {
     if (dismissed) return null;
     if (ambiguous) return { kind: "command", items: ambiguous, catalog };
     if (token.kind === "command" && commandSeatId) {
       const exact = invocation?.kind === "match" && `/${token.query}` === invocation.entry.nativeSpelling.toLowerCase();
-      const items = catalog ? filterCommands(runnable, token.query) : [];
+      const items = catalog ? filterCommands(runnable, token.query, commandOrder, commandOrder === "recent" ? getRecentCommands() : []) : [];
       return exact && items.length === 1 ? null : { kind: "command", items, catalog };
     }
     if (token.kind === "mention") {
@@ -401,7 +419,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     }
     if (completions.length > 0) return { kind: "completion", items: completions };
     return null;
-  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, invocation, directory, files, truncated, pinned, completions]);
+  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, invocation, directory, files, truncated, pinned, completions, commandOrder]);
   const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.artifacts.length + suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
   const leadingAgentMention = useMemo(() => leadingMention(value, directory, projectId), [value, directory, projectId]);
@@ -585,13 +603,14 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const isNativeTurnInvocation = invocation?.kind === "match" && isNativeTurnCommandId(invocation.entry.commandId);
   const nonNativeInvocation = invocation !== null && !isNativeTurnInvocation;
   const blockedByReviewLimit = reviewLimit && !nonNativeInvocation;
-  const canSend = ready && !empty && !blockedByReviewLimit;
+  const answering = sideChat?.answering === true;
+  const canSend = ready && !empty && !blockedByReviewLimit && !answering;
   const send = useCallback(
     async (asPlainText: boolean, firstBatch = false): Promise<void> => {
       const current = readDraft(draft);
       const written = current.text;
       const text = written.trim();
-      if (!ready || (text === "" && current.files.length === 0 && !hasReviewContext(current)) || !tryAcquireDraftSendLock(draft)) return;
+      if (!ready || answering || (text === "" && current.files.length === 0 && !hasReviewContext(current)) || !tryAcquireDraftSendLock(draft)) return;
       const match = asPlainText ? null : invocation;
       const btwQuestion = btwQuestionFor(text, match, { commandSeatId, plain: asPlainText, enabled: canAskBtw });
       if (btwQuestion !== null && commandSeatId !== null) {
@@ -612,7 +631,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           setDismissed(false);
         } else {
           applyValue("", 0);
-          recordPromptHistory(threadKey, written);
+          recordPromptHistory(threadKey, written, getDevicePref("chat.historySize"));
         }
         askBtw(commandSeatId, btwQuestion);
         // On the desktop the answer streams into the seat's own `/btw` tab, never into the chat's height.
@@ -676,7 +695,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
             }
             const allFiles = [...sentFiles, ...generated];
             const promptText = text || (hasReviewContext(current) ? t("review.composer.prompt") : "");
-            const admission = await submitPrompt(target, promptText, {
+            const extras = {
               ...(match && nativeTurn ? { command: {
                 commandId: match.entry.commandId,
                 args: match.args,
@@ -687,8 +706,19 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
               ...(artifactMentions.length === 0 ? {} : { artifactMentions }),
               ...(lineComments.length === 0 ? {} : { lineComments }),
               ...(imageAnnotations.length === 0 ? {} : { imageAnnotations }),
-            }, allFiles);
-            ok = admission?.accepted === true;
+            };
+            if (sideChat) {
+              // A question that fails stays in the side chat with its own retry.
+              const { attachmentIds, mentions: paths } = extras;
+              const artifacts = artifactMentions.map(({ artifactId }) => ({ artifactId }));
+              sideChat.ask(promptText, {
+                extras: { ...(attachmentIds ? { attachmentIds } : {}), ...(paths ? { mentions: paths } : {}), ...(artifacts.length > 0 ? { artifactMentions: artifacts } : {}) },
+                attachments: allFiles,
+              });
+              ok = true;
+            } else {
+              ok = (await submitPrompt(target, promptText, extras, allFiles))?.accepted === true;
+            }
             if (ok && imageAnnotations.length > 0 && generated.length === 0) {
               pushToast({ tone: "info", title: t("review.image.annotate"), message: t("review.image.cropFallback") });
             }
@@ -714,11 +744,12 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         }
       }
       if (ok) {
-        recordPromptHistory(threadKey, written);
+        recordPromptHistory(threadKey, written, getDevicePref("chat.historySize"));
+        if (match?.kind === "match") recordRecentCommand(match.entry.nativeSpelling);
         onSubmitted?.();
       }
     },
-    [ready, invocation, catalog, selected, applyValue, resetHistoryBrowse, commandSeatId, canAskBtw, onBtw, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, threadKey, options, projectId, talks, t],
+    [ready, answering, sideChat, invocation, catalog, selected, applyValue, resetHistoryBrowse, commandSeatId, canAskBtw, onBtw, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, threadKey, options, projectId, talks, t],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -805,7 +836,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       if (event.key === "ArrowUp") {
         const onFirstLine = selectionStart === selectionEnd && !value.slice(0, selectionStart).includes("\n");
         if (value.length === 0 || onFirstLine) {
-          const history = getPromptHistory(threadKey);
+          const history = getPromptHistory(threadKey, getDevicePref("chat.historySize"));
           if (history.length > 0) {
             event.preventDefault();
             if (historyIndexRef.current === null) {
@@ -827,7 +858,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         const currentIndex = historyIndexRef.current;
         if (currentIndex !== null && selectionStart === selectionEnd && !value.slice(selectionEnd).includes("\n")) {
           event.preventDefault();
-          const history = getPromptHistory(threadKey);
+          const history = getPromptHistory(threadKey, getDevicePref("chat.historySize"));
           if (currentIndex + 1 < history.length) {
             const nextIndex = currentIndex + 1;
             historyIndexRef.current = nextIndex;
@@ -873,7 +904,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     projectId,
     suggestionCount: itemCount,
     running,
-    stop: stoppable ? () => void interruptSeat(originSeatId, conversation) : null,
+    stop: sideChat ? (answering ? sideChat.stop : null) : stoppable ? () => void interruptSeat(originSeatId, conversation) : null,
     promptOptions: options,
     empty,
     canSend,
@@ -925,7 +956,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           return;
         }
         const plain = event.clipboardData.getData("text/plain");
-        if (plain && attachments.supported && shouldConvertPasteToFile(plain)) {
+        if (plain && attachments.supported && shouldConvertPasteToFile(plain, getDevicePref("chat.pasteLines"))) {
           event.preventDefault();
           const existingNames = attachments.files.map((item) => item.name);
           const file = createPastedTextFile(plain, existingNames);

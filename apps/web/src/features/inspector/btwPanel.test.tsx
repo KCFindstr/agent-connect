@@ -8,21 +8,20 @@ import type { BtwEntry, BtwUpdatedEvent } from "../../stores";
 import { appendPlainBtwUpdate, btwQuestionEntry, deliverBtwQuestion, settleBtwEntries } from "../../stores/btwConversation";
 import { askBtw, openBtwWorkbenchTab, useBtwStore, useGuildStore, useUiStore } from "../../stores";
 import { getClient, installClient } from "../../stores/guild/support";
-import { BtwTabView } from "../workbench/BtwTabPane";
 import { useWorkbenchTabMeta } from "../workbench/WorkbenchTabIcon";
 import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
 import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
 import type { WorkbenchTab } from "../workbench/workbenchTypes";
-import { BtwCard } from "./BtwPanel";
+import { BtwChatView } from "./BtwPanel";
 import type { CommandMatch } from "./composer/composerModel";
-import { btwQuestionFor, seatSupportsBtw } from "./composer/composerModel";
+import { btwQuestionFor, btwQuestionText, seatSupportsBtw } from "./composer/composerModel";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`btwPanel: ${message}`);
 }
 
 const SEAT = "seat-btw-ui";
-const noop = (): void => undefined;
+const SEAT_VIEW = { seatId: SEAT, projectId: "pod-btw", displayName: "Grok", canonicalModelFamily: "grok", harness: "codex", seatRole: "lead", lifecycleState: "active" } as unknown as SeatInstance;
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 const command = (commandId: string): CommandEntry => ({ commandId, nativeSpelling: "/btw", displayName: "/btw" }) as CommandEntry;
 const match = (commandId: string, args: string): CommandMatch => ({ kind: "match", entry: command(commandId), args, catalogRevision: 1 });
@@ -40,12 +39,12 @@ const entry = ({ phase = "streaming", text = "", tool, error, forkedFromSession 
   const asked = [btwQuestionEntry(1, QUESTION, AT)];
   const answered = phase === "starting" ? asked : appendPlainBtwUpdate(deliverBtwQuestion(asked), { btwId: "b1", seatId: SEAT, deltaText: text, toolActivity: tool }, AT);
   const settled = phase === "completed" || phase === "cancelled" || phase === "failed" ? settleBtwEntries(answered, phase, error ?? null, 1, AT) : answered;
-  return { btwId: "b1", seatId: SEAT, phase, entries: phase === "idle" ? [] : settled, readyMade: false, startedAt: AT, forkedFromSession, open: true, requestSeq: 1 };
+  return { btwId: "b1", seatId: SEAT, phase, entries: phase === "idle" ? [] : settled, asked: {}, readyMade: false, startedAt: AT, forkedFromSession, open: true, requestSeq: 1, chatSeq: 1, turn: 1, interrupted: false };
 };
 
 const answer = (value: BtwEntry | null | undefined): string => (value?.entries ?? []).flatMap((item) => (item.kind === "message" && item.author === "agent" ? [item.text] : [])).join("|");
 const render = (value: BtwEntry): string =>
-  renderToStaticMarkup(<BtwCard entry={value} seatName="Grok" onAsk={noop} onStop={noop} onDismiss={noop} />);
+  renderToStaticMarkup(<BtwChatView seat={SEAT_VIEW} entry={value} canAsk lead={null} actions={null} />);
 
 export async function runBtwPanelTests(): Promise<{ passed: number }> {
   let passed = 0;
@@ -63,34 +62,37 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   assert(btwQuestionFor("/btw why", null, { ...on, commandSeatId: null }) === null, "a child or project thread sends as usual");
   assert(
     seatSupportsBtw("codex") && seatSupportsBtw("claude_code") && seatSupportsBtw("acp") &&
-      !seatSupportsBtw("grok") && !seatSupportsBtw("byok") && !seatSupportsBtw(null),
+      seatSupportsBtw("grok") && !seatSupportsBtw("byok") && !seatSupportsBtw(null),
     "only Codex, Claude Code, and ACP seats support /btw",
   );
   assert(
-    btwQuestionFor("/btw why", null, { ...on, harness: "grok" }) === null &&
+    btwQuestionFor("/btw why", null, { ...on, harness: "byok" }) === null &&
       btwQuestionFor("/btw why", match("btw", "why"), { ...on, harness: "byok" }) === null &&
       btwQuestionFor("/btw why", null, { ...on, harness: "codex" }) === "why",
     "btwQuestionFor rejects Grok and BYOK harnesses",
   );
   passed += 1;
 
-  // The card draws the chat timeline: same bubbles, tool card, running row, error card and retry.
+  // The side chat draws the chat's own timeline and message box: same bubbles, tool card, running row, error card and retry.
+  assert(btwQuestionText("/btw and the backoff?") === "and the backoff?" && btwQuestionText(" plain ") === "plain", "a /btw typed in the side chat itself is a plain follow-up");
   const streaming = render(entry({ text: "Default retries: **3**", tool: "Read src/config.ts" }));
   assert(streaming.includes("/btw") && streaming.includes("Read-only fork") && streaming.includes("Quest chat timeline"), "the header keeps the badge and fork context over a chat timeline");
-  assert(streaming.includes("Read src/config.ts") && streaming.includes("<strong") && streaming.includes("max-h-56"), "the tool call and a bounded Markdown answer render");
+  assert(streaming.includes("Read src/config.ts") && streaming.includes("<strong"), "the tool call and a Markdown answer render");
   assert(streaming.includes("Working…") && !streaming.includes("Answering"), "a running answer shows the chat's own running row");
-  assert(streaming.includes(">Stop<") && streaming.includes("Dismiss side question") && !streaming.includes("Ask a read-only side question"), "Stop and Dismiss are offered while streaming, without a follow-up field");
+  assert(streaming.includes('aria-label="Stop"') && streaming.includes("Ask a follow-up…"), "the message box stops the running answer and stays open for typing");
   assert(streaming.includes("Guild Master") && streaming.includes("Grok ·") && !streaming.includes('aria-label="Retry"'), "the question and answer sit under the user's and the seat's names");
   const starting = render(entry({ phase: "starting" }));
   assert(starting.includes("Sending…") && starting.includes("Working…"), "a question on its way reads like a prompt on its way");
   const done = render(entry({ phase: "completed", text: "Done.", forkedFromSession: false }));
-  assert(done.includes("Fresh read-only") && done.includes("Ask a read-only side question") && !done.includes(">Stop<") && !done.includes("Working…"), "a settled answer offers a follow-up and no Stop");
+  assert(done.includes("Fresh read-only") && done.includes("Start over") && !done.includes('aria-label="Stop"') && !done.includes("Working…"), "a settled answer takes a follow-up or starts over");
+  assert(!done.includes("Approval mode") && !done.includes("has ended"), "the seat's mode is not offered in the side chat");
   const idle = render(entry({ phase: "idle", forkedFromSession: null }));
-  assert(idle.includes("Ask a read-only side question") && !idle.includes("Quest chat timeline") && !idle.includes("Read-only fork"), "an idle card is just the ask field");
+  assert(idle.includes("Ask a read-only side question…") && idle.includes("Ask Grok a side question") && !idle.includes("Start over") && !idle.includes("Read-only fork"), "an empty side chat invites the first question");
   const failed = render(entry({ phase: "failed", error: "Seat is offline" }));
   assert(failed.includes("role=\"alert\"") && failed.includes("Seat is offline") && failed.includes('aria-label="Retry"'), "a failed side question shows the chat's error card and Retry");
   const cancelled = render(entry({ phase: "cancelled", text: "Partial" }));
   assert(cancelled.includes("Partial") && cancelled.includes('aria-label="Retry"'), "a stopped answer keeps its partial text and can be asked again");
+  assert(render({ ...entry({ phase: "completed", text: "Done." }), phase: "ended" }).includes("This side chat has ended"), "an ended side chat says what the next question does");
   passed += 1;
 
   // Sending `/btw` while the seat's turn runs: an immediate side question, no turn, no chat entry.
@@ -98,8 +100,8 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   const client = {
     subscribe: () => () => undefined,
     dispose: () => undefined,
-    startBtwQuestion: (_seatId: string, prompt: string): Promise<BtwStartResult> => {
-      calls.starts.push(prompt);
+    startBtwQuestion: (_seatId: string, request: { prompt: string }): Promise<BtwStartResult> => {
+      calls.starts.push(request.prompt);
       return Promise.resolve({ btwId: "ui-1", seatId: SEAT, forkedFromSession: true });
     },
     cancelBtwQuestion: () => Promise.resolve({ cancelled: true }),
@@ -175,11 +177,12 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
       tabCalls.cancels.push(btwId);
       return Promise.resolve({ cancelled: true });
     },
+    closeBtw: () => Promise.resolve(),
   };
   const guildBefore = useGuildStore.getState();
   const uiBefore = useUiStore.getState();
   installClient(tabClient as unknown as DaemonClient, () => undefined);
-  const seat = { seatId: SEAT, projectId: "pod-btw", displayName: "Grok", canonicalModelFamily: "grok", seatRole: "lead", lifecycleState: "active" } as unknown as SeatInstance;
+  const seat = SEAT_VIEW;
   useGuildStore.setState({
     capabilities: { ...guildBefore.capabilities, btwQuestion: true },
     snapshot: { seats: [seat], runtimes: [], projects: [] } as unknown as CampusSnapshot,
@@ -187,7 +190,7 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
   const tabState = (): WorkbenchTab[] => useUiStore.getState().workbench.groups.flatMap((group) => group.tabs);
   try {
     useUiStore.setState({ workbenchHosted: false, workbench: createInitialWorkbenchState() });
-    assert(!openBtwWorkbenchTab(SEAT) && tabState().length === 0, "the Pocket Companion keeps its card: no workbench tab");
+    assert(!openBtwWorkbenchTab(SEAT) && tabState().length === 0, "the Pocket Companion shows it in place of the chat: no workbench tab");
 
     useUiStore.setState({ workbenchHosted: true });
     useUiStore.getState().openWorkbenchTab({ kind: "seat_chat", seatId: SEAT, title: "Grok" }, { preview: false });
@@ -211,24 +214,22 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
     });
     const live = useBtwStore.getState().bySeat[SEAT] ?? null;
     assert(live?.phase === "streaming" && answer(live) === "Retries: **3**", "the answer streams into the seat's entry");
-    const pane = renderToStaticMarkup(
-      <BtwTabView seat={seat} entry={live} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />,
-    );
-    assert(pane.includes("/btw") && pane.includes("Grok") && pane.includes("Read-only fork"), "the tab header shows the seat, badge and context");
-    assert(pane.includes("Open conversation") && pane.includes(">Stop<") && pane.includes("Dismiss side question"), "Open conversation, Stop and Close sit in the header");
+    const group = useUiStore.getState().workbench.groups[0]!;
+    const pane = render(live!);
     const questionAt = pane.indexOf(QUESTION);
     const toolAt = pane.indexOf("Read src/config.ts");
     assert(questionAt > 0 && toolAt > questionAt && pane.indexOf("<strong") > toolAt && pane.includes("Working…"), "question, tool call, answer and the running row follow each other in the chat timeline");
-    assert(!pane.includes("max-h-56"), "the tab answer is not squeezed into the card's bounded column");
-    assert(pane.includes("Ask a read-only side question"), "a follow-up field is docked at the bottom");
-    const empty = renderToStaticMarkup(<BtwTabView seat={seat} entry={null} canAsk onAsk={noop} onStop={noop} onOpenConversation={noop} onClose={noop} />);
-    assert(empty.includes("Ask Grok a side question") && !empty.includes(">Stop<"), "a fresh tab invites the first side question");
+    assert(pane.includes("Ask a follow-up…"), "the message box is docked at the bottom");
     const label = renderToStaticMarkup(<TabLabel tab={btwTab} />);
     assert(label.includes("/btw · Grok"), "the tab reads /btw · <seat>");
 
     const chatBefore = useGuildStore.getState().chatByThread;
-    const group = useUiStore.getState().workbench.groups[0]!;
     useUiStore.getState().closeWorkbenchTab(group.id, btwTab.id);
+    assert(tabCalls.cancels.length === 0 && tabState().some((tab) => tab.id === btwTab.id), "closing a side chat with a question asks first");
+    useBtwStore.getState().answerClose(false);
+    assert(tabState().some((tab) => tab.id === btwTab.id) && useBtwStore.getState().bySeat[SEAT] !== undefined, "Cancel keeps the tab and its answer");
+    useUiStore.getState().closeWorkbenchTab(group.id, btwTab.id);
+    useBtwStore.getState().answerClose(true);
     assert(tabCalls.cancels.join() === "tab-1", "closing the tab stops the running side question");
     assert(useBtwStore.getState().bySeat[SEAT] === undefined, "closing the tab clears the side question");
     assert(tabState().map((tab) => tab.kind).join() === "seat_chat", "the conversation tab stays");
@@ -238,6 +239,7 @@ export async function runBtwPanelTests(): Promise<{ passed: number }> {
     openBtwWorkbenchTab(SEAT);
     await tick();
     useUiStore.getState().closeOtherWorkbenchTabs(useUiStore.getState().workbench.groups[0]!.id, `seat:${SEAT}`);
+    useBtwStore.getState().answerClose(true);
     assert(useBtwStore.getState().bySeat[SEAT] === undefined && tabCalls.cancels.join() === "tab-1,tab-2", "Close Others on the menu cancels it too");
     passed += 1;
   } finally {

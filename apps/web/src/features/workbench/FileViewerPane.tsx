@@ -14,6 +14,7 @@ import { useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useSeat } from "../../stores";
+import { useDevicePref } from "../../stores/devicePrefs";
 import { GuildButton, GuildModal } from "../../ui";
 import { fileReviewKey } from "../review/reviewDraftStore";
 import type { LineCommentTarget } from "../review/useViewerLineComments";
@@ -345,11 +346,12 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const modeKey = `${relPath ?? ""}\u0001${tab.focusNonce ?? 0}`;
   const [chosenMode, setChosenMode] = useState<{ key: string; mode: PreviewMode } | null>(null);
   const hasToggle = preview !== null && filePreviewHasSourceToggle(preview);
+  const docView = useDevicePref("files.docView");
   const mode: PreviewMode = !hasToggle
     ? "rendered"
     : chosenMode?.key === modeKey
       ? chosenMode.mode
-      : defaultPreviewMode(tab.focusLine);
+      : defaultPreviewMode(tab.focusLine, preview?.kind === "markdown" ? docView : "rendered");
   const setMode = (next: PreviewMode): void => setChosenMode({ key: modeKey, mode: next });
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const canFullscreen = preview !== null && filePreviewCanFullscreen(preview) && !(preview.kind === "svg" && mode === "source");

@@ -1,6 +1,8 @@
 import type { SeatRole } from "@acr/shared-types";
 import { create } from "zustand";
 
+import { durationFactor, getDevicePref } from "../../stores/devicePrefs";
+
 export type ToastTone = "info" | "success" | "warning" | "danger";
 
 export interface ToastAvatar {
@@ -47,6 +49,13 @@ const DEFAULT_DURATION_MS: Readonly<Record<ToastTone, number>> = {
 
 const MAX_VISIBLE_TOASTS = 5;
 
+/** Shown time after the settings: stretched or shortened, and errors can wait to be closed. */
+export function toastDurationMs(tone: ToastTone, requested: number | null | undefined): number | null {
+  if (tone === "danger" && getDevicePref("toast.keepErrors")) return null;
+  const base = requested === undefined ? DEFAULT_DURATION_MS[tone] : requested;
+  return base === null ? null : Math.round(base * durationFactor(getDevicePref("toast.duration")));
+}
+
 interface ToastStoreState {
   toasts: readonly ToastItem[];
   pushToast: (input: ToastInput) => string;
@@ -67,7 +76,7 @@ export const useToastStore = create<ToastStoreState>()((set) => ({
       tone,
       title: input.title ?? null,
       message: input.message ?? null,
-      durationMs: input.durationMs === undefined ? DEFAULT_DURATION_MS[tone] : input.durationMs,
+      durationMs: toastDurationMs(tone, input.durationMs),
       replaceKey: input.replaceKey ?? null,
       onClick: input.onClick ?? null,
       actionLabel: input.actionLabel ?? null,

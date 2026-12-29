@@ -20,7 +20,7 @@ export interface PromptPredictionState {
   capabilities: readonly PromptPredictionCapability[] | null;
   bySeat: Readonly<Record<SeatId, PromptPrediction>>;
   loadCapabilities: () => Promise<void>;
-  /** Asks once for this turn; later calls for the same turn do nothing. */
+  /** Asks for this turn until an answer came; later calls for the same turn do nothing. */
   requestPrediction: (seatId: SeatId, turnId: string) => Promise<void>;
   dismissPrediction: (seatId: SeatId) => void;
   /** Drops the seat's suggestion and any answer still on its way (the turn was undone). */
@@ -57,7 +57,9 @@ export const usePromptPredictionStore = create<PromptPredictionState>()((set, ge
     try {
       text = await getClient().predictNextPrompt(seatId, turnId);
     } catch {
-      // A missing suggestion is not worth an error message or another paid try.
+      // The answer got lost, not refused: coming back to the chat may ask again. The daemon keeps one
+      // result per turn, so that costs nothing extra. A missing suggestion is not worth an error message.
+      if (latestRequest.get(seatId) === request) get().forgetPrediction(seatId);
       return;
     }
     if (latestRequest.get(seatId) !== request || !text?.trim()) return;
