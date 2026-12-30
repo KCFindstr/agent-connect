@@ -291,7 +291,7 @@ export const enInspector = {
   "composer.files.empty": "The file is empty.",
   "composer.files.tooLarge": "Larger than {max} MB.",
   "composer.files.tooMany": "At most {count} files per prompt.",
-  "composer.files.tooMuch": "At most 100 MB per prompt.",
+  "composer.files.tooMuch": "At most {total} MB per prompt.",
   "composer.files.addFailed": "The files could not be added",
   "composer.files.folder": "Folders from outside the project can't be added.",
   "composer.queue.title": "Queued: {count}",

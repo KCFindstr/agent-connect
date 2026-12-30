@@ -1,5 +1,8 @@
+import type { GuildSettings } from "@acr/shared-types";
+
 import { translate } from "../../../i18n";
 import { queueOutcomeNotice } from "./queueOutcomeNotice";
+import { artifactLimitBytes, attachmentLimits, previewLimitBytes } from "../../../services/fileLimits";
 import { mentionText } from "../../../services/mentions";
 import { guessKind, handover, keptMentions, sortFiles, withMentions } from "./attachmentModel";
 import { draftKey, readDraft, writeDraft } from "./drafts";
@@ -18,12 +21,26 @@ export function runAttachmentModelTests(): { passed: number } {
 
   const file = (name: string, size: number) => ({ name, size });
   const ready = (sizeBytes: number) => ({ sizeBytes, state: "ready" as const });
-  const first = sortFiles([], [file("a", 10), file("empty", 0), file("big", 101)], 100);
+  const MIB = 1024 * 1024;
+  const limits = attachmentLimits(null, false);
+  assert(limits.count === 20 && limits.fileBytes === 25 * MIB && limits.totalBytes === 100 * MIB, "the limits before the settings arrive");
+  assert(attachmentLimits(null, true).fileBytes === 10 * MIB, "a device with less access sends smaller files");
+  const first = sortFiles([], [file("a", 10), file("empty", 0), file("big", 101)], { ...limits, fileBytes: 100 });
   assert(first.take.map(({ name }) => name).join() === "a" && first.refused.map(({ reason }) => reason).join() === "empty,too_large", "empty and large files are refused, the rest is taken");
-  const many = sortFiles(Array.from({ length: 19 }, () => ready(1)), [file("x", 1), file("y", 1)], 100);
+  const many = sortFiles(Array.from({ length: 19 }, () => ready(1)), [file("x", 1), file("y", 1)], limits);
   assert(many.take.length === 1 && many.refused[0]?.reason === "too_many", "twenty files at most");
-  assert(sortFiles([ready(99 * 1024 * 1024)], [file("z", 2 * 1024 * 1024)], 25 * 1024 * 1024).refused[0]?.reason === "too_much", "100 MB in all");
-  assert(sortFiles([{ sizeBytes: 99 * 1024 * 1024, state: "failed" }], [file("z", 2 * 1024 * 1024)], 25 * 1024 * 1024).take.length === 1, "a failed file does not count");
+  assert(sortFiles([ready(99 * MIB)], [file("z", 2 * MIB)], limits).refused[0]?.reason === "too_much", "100 MB in all");
+  assert(sortFiles([{ sizeBytes: 99 * MIB, state: "failed" }], [file("z", 2 * MIB)], limits).take.length === 1, "a failed file does not count");
+  const settings = {
+    revision: 1,
+    options: { "limits.attachmentLocalMb": 200, "limits.attachmentsPerMessage": 50, "limits.previewMb": 100, "limits.artifactMb": 40 },
+  } as unknown as GuildSettings;
+  const raised = attachmentLimits(settings, false);
+  assert(raised.count === 50 && raised.fileBytes === 200 * MIB && raised.totalBytes === 400 * MIB, "raised limits count, and two of the largest files fit");
+  assert(sortFiles([], [file("video", 150 * MIB)], raised).take.length === 1, "a file under the raised limit is taken");
+  assert(attachmentLimits(settings, true).totalBytes === 400 * MIB, "the total is the daemon's, whatever the device");
+  assert(previewLimitBytes(settings) === 100 * MIB && previewLimitBytes(null) === 8 * MIB, "preview limit");
+  assert(artifactLimitBytes(settings) === 40 * MIB && artifactLimitBytes(null) === 10 * MIB, "artifact limit");
   passed += 1;
 
   const native = { image: "native", audio: "path", video: "path", pdf: "native", text: "path", other: "none" } as const;

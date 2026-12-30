@@ -11,6 +11,7 @@ import {
   previewCanFullscreen,
   previewHasSource,
   readFileForPreview,
+  readMediaBytes,
 } from "./documentPreview";
 
 function assert(cond: unknown, msg: string): asserts cond {
@@ -92,17 +93,30 @@ export async function runDocumentPreviewTests(): Promise<{ passed: number }> {
     const svg = classifyWorkspaceFile(view({ relPath: "logo.svg", mimeType: "image/svg+xml", text: "<svg/>" }));
     assert(svg.kind === "svg" && svg.renderable && filePreviewHasSourceToggle(svg) && filePreviewCanFullscreen(svg), "svg renders as an image with source");
 
-    const png = classifyWorkspaceFile(view({ relPath: "a.png", mimeType: "image/png", binary: true, base64: "AAAA" }));
-    assert(png.kind === "image" && png.base64 === "AAAA" && filePreviewCanFullscreen(png), "image preview");
+    const bytes = new Uint8Array(3);
+    const png = classifyWorkspaceFile(view({ relPath: "a.png", mimeType: "image/png", binary: true, base64: "AAAA" }), bytes);
+    assert(png.kind === "image" && png.bytes === bytes && filePreviewCanFullscreen(png), "image preview");
 
-    const mp4 = classifyWorkspaceFile(view({ relPath: "a.mp4", mimeType: "video/mp4", binary: true, base64: "AAAA" }));
+    const mp4 = classifyWorkspaceFile(view({ relPath: "a.mp4", mimeType: "video/mp4", binary: true, base64: "AAAA" }), bytes);
     assert(mp4.kind === "video" && filePreviewCanFullscreen(mp4), "video plays");
 
-    const mp3 = classifyWorkspaceFile(view({ relPath: "a.mp3", mimeType: "audio/mpeg", binary: true, base64: "AAAA" }));
+    const mp3 = classifyWorkspaceFile(view({ relPath: "a.mp3", mimeType: "audio/mpeg", binary: true, base64: "AAAA" }), bytes);
     assert(mp3.kind === "audio" && !filePreviewCanFullscreen(mp3), "audio plays in the pane");
 
     const huge = classifyWorkspaceFile(view({ relPath: "a.webm", mimeType: "video/webm", binary: true, truncated: true }));
-    assert(huge.kind === "tooLarge" && huge.media === "video", "media over the budget says so");
+    assert(huge.kind === "tooLarge" && !filePreviewCanFullscreen(huge), "media over the limit says so");
+
+    const rest: string[] = [];
+    const readRest = (): Promise<{ bytes: Uint8Array }> => {
+      rest.push("read");
+      return Promise.resolve({ bytes });
+    };
+    const video = { relPath: "a.webm", mimeType: "video/webm", binary: true };
+    assert((await readMediaBytes(view({ ...video, base64: "AAAA" }), 100, readRest))?.length === 3 && rest.join() === "", "small media came along");
+    assert((await readMediaBytes(view({ ...video, truncated: true, byteSize: 100 }), 100, readRest)) === bytes && rest.join() === "read", "larger media is read on its own");
+    assert((await readMediaBytes(view({ ...video, truncated: true, byteSize: 101 }), 100, readRest)) === null && rest.join() === "read", "media over the limit is not read");
+    assert((await readMediaBytes(view({ relPath: "a.bin", mimeType: "application/octet-stream", binary: true, truncated: true }), 100, readRest)) === null && rest.join() === "read", "other files have nothing more to read");
+    assert((await readMediaBytes(view({ relPath: "a.svg", mimeType: "image/svg+xml", text: "<svg/>", truncated: true }), 100, readRest)) === null && rest.join() === "read", "an SVG reads as text");
 
     const bin = classifyWorkspaceFile(view({ relPath: "a.bin", mimeType: "application/octet-stream", binary: true }));
     assert(bin.kind === "binary", "other binaries are not shown");

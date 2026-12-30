@@ -101,6 +101,8 @@
     "allow-set-artifact-pinned",
     "allow-list-artifact-versions",
     "allow-read-workspace-file",
+    "allow-read-file-content",
+    "allow-save-file",
     "allow-check-workspace-paths",
     "allow-pin-generated-artifact",
     "allow-pin-uploaded-artifact",

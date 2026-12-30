@@ -162,6 +162,8 @@ export async function runWorkspacePathCacheTests(): Promise<{ passed: number }> 
 
       const binaryView = await demo.readWorkspaceFile(projectId, "docs/preview.png");
       assert(isWorkspaceFileView(binaryView) && binaryView.binary && typeof binaryView.base64 === "string", "demo binary workspace file");
+      const whole = await demo.readFileContent({ kind: "file", projectId, path: "docs/preview.png" });
+      assert(whole.mime === "image/png" && whole.bytes.length === binaryView.byteSize, "demo reads all of a file");
 
       const artifact = await demo.pinGeneratedArtifact({
         projectId,

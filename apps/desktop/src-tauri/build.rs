@@ -45,6 +45,8 @@ fn main() {
             "set_artifact_pinned",
             "list_artifact_versions",
             "read_workspace_file",
+            "read_file_content",
+            "save_file",
             "check_workspace_paths",
             "pin_generated_artifact",
             "pin_uploaded_artifact",

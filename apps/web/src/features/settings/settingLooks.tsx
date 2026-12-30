@@ -7,6 +7,7 @@ import {
   AppWindow,
   Archive,
   AtSign,
+  Ban,
   BatteryCharging,
   Bell,
   BellRing,
@@ -218,6 +219,8 @@ function moodZone(mood: keyof typeof MOOD_PREVIEW): GuildZone {
 export const ZONES: Readonly<Record<string, readonly GuildZone[]>> = {
   "quota.warnPercents": [{ tone: "rose" }, { tone: "gold" }, { tone: "mint" }],
   "context.warnPercents": [{ tone: "mint" }, { tone: "gold" }, { tone: "rose" }],
+  // Opens in the app, can only be saved, too large for both.
+  "limits.files": [{ tone: "mint", icon: <Eye size={14} strokeWidth={2.4} /> }, { tone: "sky", icon: <Download size={14} strokeWidth={2.4} /> }, { tone: "neutral", icon: <Ban size={14} strokeWidth={2.4} /> }],
   "appearance.moodHours": [moodZone("lantern-evening"), moodZone("morning"), moodZone("afternoon"), moodZone("lantern-evening")],
 };
 

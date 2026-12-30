@@ -10,8 +10,8 @@ use acr_core::artifact_fs::{
     reject_symlink_or_reparse_ancestors_existing,
 };
 use acr_core::attachments::{
-    cleaned_name, detect, too_large, too_many, unreadable, PickedPromptFiles, PromptFileRefusal,
-    PromptFilesTarget, RefusedPromptFile, FILE_LIMIT, PROMPT_BYTES_LIMIT, PROMPT_FILE_LIMIT,
+    cleaned_name, detect, prompt_bytes_limit, too_large, too_many, unreadable, PickedPromptFiles,
+    PromptFileRefusal, PromptFilesTarget, RefusedPromptFile, FILE_LIMIT, PROMPT_FILE_LIMIT,
     REMOTE_FILE_LIMIT, STORE_BYTES_LIMIT,
 };
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
@@ -469,13 +469,13 @@ impl AttachmentStore {
         Ok(evictions)
     }
 
-    async fn read(
+    /// The file behind an attachment ID and its digest, once `principal` may read it.
+    async fn find(
         &self,
         store: &SqliteStore,
         principal: &Principal,
         id: &str,
-    ) -> CoreResult<(PromptAttachment, Vec<u8>)> {
-        let _guard = self.gate.lock().await;
+    ) -> CoreResult<(PromptAttachment, String)> {
         let mut tx = store.pool().begin().await.map_err(storage)?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!("{ATTACHMENT_FIELDS} WHERE a.attachment_id = ?")))
             .bind(id)
@@ -488,18 +488,55 @@ impl AttachmentStore {
         if !file.available {
             return Err(unreadable());
         }
-        let sha: String = row.get("sha256");
+        Ok((file, row.get("sha256")))
+    }
+
+    /// Opens an attachment for reading in pieces; the caller compares its digest at the end.
+    pub(crate) async fn open(
+        &self,
+        store: &SqliteStore,
+        principal: &Principal,
+        id: &str,
+    ) -> CoreResult<(PromptAttachment, String, fs::File)> {
+        let _guard = self.gate.lock().await;
+        let (file, sha) = self.find(store, principal, id).await?;
+        if !is_digest(&sha) {
+            return Err(unreadable());
+        }
+        let path = self.blobs().join(&sha);
+        let size = file.size_bytes;
+        let opened = tokio::task::spawn_blocking(move || {
+            let (opened, meta) = acr_core::artifact_fs::open_regular_file_no_follow(&path)
+                .map_err(unreadable_at("open stored file"))?;
+            if meta.len() != size {
+                return Err(unreadable_at("check stored file")("its size changed"));
+            }
+            Ok(opened)
+        })
+        .await
+        .map_err(|_| unreadable())??;
+        Ok((file, sha, opened))
+    }
+
+    async fn read(
+        &self,
+        store: &SqliteStore,
+        principal: &Principal,
+        id: &str,
+    ) -> CoreResult<(PromptAttachment, Vec<u8>)> {
+        let _guard = self.gate.lock().await;
+        let (file, sha) = self.find(store, principal, id).await?;
         let root = self.blobs();
         let size = file.size_bytes;
-        let result = tokio::task::spawn_blocking(move || read_blob(&root, &sha, size))
+        let digest = sha.clone();
+        let result = tokio::task::spawn_blocking(move || read_blob(&root, &digest, size))
             .await
             .map_err(|_| unreadable())?;
         let bytes = match result {
             Ok(bytes) => bytes,
             Err(error) => {
-                drop(tx);
                 sqlx::query("UPDATE prompt_attachment_blobs SET available = 0 WHERE sha256 = ?")
-                    .bind(row.get::<String, _>("sha256"))
+                    .bind(sha)
                     .execute(store.pool())
                     .await
                     .map_err(storage)?;
@@ -822,15 +859,15 @@ impl AttachmentStore {
         if attachment_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let max_files = store
-            .load_guild_settings()
-            .await
-            .ok()
+        let settings = store.load_guild_settings().await.ok();
+        let max_files = settings
+            .as_ref()
             .map(|s| {
                 s.effective_u32("limits.attachmentsPerMessage", None)
                     .clamp(5, 100) as usize
             })
             .unwrap_or(PROMPT_FILE_LIMIT);
+        let max_bytes = prompt_bytes_limit(settings.as_ref());
         if attachment_ids.len() > max_files {
             return Err(too_many());
         }
@@ -867,7 +904,7 @@ impl AttachmentStore {
                 ));
             }
             total = total.saturating_add(file.size_bytes);
-            if total > PROMPT_BYTES_LIMIT {
+            if total > max_bytes {
                 return Err(too_large());
             }
             let sha: String = row.get("sha256");
@@ -1087,7 +1124,7 @@ impl DaemonHandle {
                     as usize
             })
             .unwrap_or(FILE_LIMIT);
-        let prompt_bytes_limit = PROMPT_BYTES_LIMIT.max((local_limit as u64).saturating_mul(2));
+        let max_bytes = prompt_bytes_limit(settings.as_ref());
         if paths.len() > max_files {
             return Err(too_many());
         }
@@ -1110,7 +1147,7 @@ impl DaemonHandle {
                     PickedFile::Refused(refused) => result.refused.push(refused),
                     PickedFile::Copy { name, bytes } => {
                         total += bytes.len() as u64;
-                        if total > prompt_bytes_limit {
+                        if total > max_bytes {
                             return Err(too_large());
                         }
                         result.attachments.push(
@@ -1721,6 +1758,24 @@ mod tests {
                 fixture
                     .files
                     .read(&fixture.store, &hidden, &file.attachment_id)
+                    .await
+            ),
+            RejectionCode::AttachmentUnreadable
+        );
+        // A download opens the file under the same rules.
+        let (_, sha, mut opened) = fixture
+            .files
+            .open(&fixture.store, &visible, &file.attachment_id)
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut opened, &mut bytes).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), sha);
+        assert_eq!(
+            code(
+                fixture
+                    .files
+                    .open(&fixture.store, &hidden, &file.attachment_id)
                     .await
             ),
             RejectionCode::AttachmentUnreadable

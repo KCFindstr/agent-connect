@@ -1,5 +1,6 @@
 import type { AttachmentSupport, HarnessKind, PromptAttachment } from "@acr/shared-types";
 import { DaemonClientError } from "../errors";
+import type { AttachmentLimits } from "../fileLimits";
 import { randomId } from "../requestId";
 import { nowIso } from "./constants";
 
@@ -13,7 +14,7 @@ export function demoAttachmentSupport(harness: HarnessKind): AttachmentSupport {
   };
 }
 
-export function createDemoAttachments(inUse: (id: string) => boolean) {
+export function createDemoAttachments(inUse: (id: string) => boolean, limits: () => AttachmentLimits) {
   const files = new Map<string, { attachment: PromptAttachment; bytes: Uint8Array }>();
   const unreadable = () => new DaemonClientError("ATTACHMENT_UNREADABLE", "Attachment could not be read");
   const large = () => new DaemonClientError("ATTACHMENT_TOO_LARGE", "Attachment exceeds the byte limit");
@@ -24,7 +25,7 @@ export function createDemoAttachments(inUse: (id: string) => boolean) {
   };
   return {
     add({ name, bytes }: { name: string; bytes: Uint8Array }): PromptAttachment {
-      if (bytes.length > 25 * 1024 * 1024) throw large();
+      if (bytes.length > limits().fileBytes) throw large();
       const safe = [...(name.split(/[\/\\:]/).at(-1) ?? "").replace(/[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u206f]/gu, "")
         .replace(/[<>"|?*]/g, "_")].slice(0, 160).join("").replace(/^[.\s]+|[.\s]+$/g, "");
       const prefix = String.fromCharCode(...bytes.subarray(0, 24));
@@ -73,16 +74,18 @@ export function createDemoAttachments(inUse: (id: string) => boolean) {
       return attachment;
     },
     resolve(ids: readonly string[]): PromptAttachment[] {
-      if (ids.length > 20) throw new DaemonClientError("TOO_MANY_ATTACHMENTS", "A prompt may include at most 20 files");
+      const { count, totalBytes } = limits();
+      if (ids.length > count) throw new DaemonClientError("TOO_MANY_ATTACHMENTS", `A prompt may include at most ${count} files`);
       if (new Set(ids).size !== ids.length) throw new DaemonClientError("INVALID_INPUT", "Duplicate attachment ID");
       const attachments = ids.map((id) => get(id).attachment);
-      if (attachments.reduce((size, file) => size + file.sizeBytes, 0) > 100 * 1024 * 1024) throw large();
+      if (attachments.reduce((size, file) => size + file.sizeBytes, 0) > totalBytes) throw large();
       return attachments;
     },
     read(id: string) {
       const file = get(id);
       return { mime: file.attachment.mime, bytes: Uint8Array.from(file.bytes) };
     },
+    nameOf: (id: string): string => get(id).attachment.name,
     remove(id: string): void {
       if (inUse(id) || !files.delete(id)) throw unreadable();
     },

@@ -84,13 +84,15 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
   const [pastVersion, setPastVersion] = useState<number | null>(null);
   const shown = pastVersion === null ? null : (versions.find((item) => item.version === pastVersion) ?? null);
   const isPast = pastVersion !== null;
+  // While the list of versions is read again, the picked one stays on show.
+  const past = pastVersion === null ? null : (shown ?? { version: pastVersion, byteSize: artifact.byteSize });
   const pinItem = useArtifactPinMenuItem(artifact);
   // The frame fetches the page itself. Remotely its source waits for that, so the same bytes do not share a
   // slow link with it.
   const showsFrameFirst = useArtifactFrameUrl(artifact) !== null && isHtmlArtifact(artifact) && !isPast;
   const remote = useGuildStore((state) => state.transportMode === "companion");
   const [frameLoaded, setFrameLoaded] = useState(false);
-  const content = useArtifactContent(artifact, !(showsFrameFirst && remote) || frameLoaded || mode === "source", pastVersion);
+  const content = useArtifactContent(artifact, !(showsFrameFirst && remote) || frameLoaded || mode === "source", past);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [fullscreenMounted, setFullscreenMounted] = useState(false);
   const { branch, commit, relPath, producer } = resolveArtifactProvenance(artifact);
@@ -132,7 +134,7 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
             }
           : undefined
       }
-      menuTarget={{ kind: "artifact", artifactId: artifact.artifactId, projectId: artifact.projectId, artifact }}
+      menuTarget={{ kind: "artifact", artifactId: artifact.artifactId, projectId: artifact.projectId, artifact, ...(past ? { version: past.version } : {}) }}
       menuExtra={pinItem ? [pinItem] : undefined}
     />
   );

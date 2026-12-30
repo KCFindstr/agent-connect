@@ -195,7 +195,7 @@ export const SETTINGS_PAGES: readonly SettingsPageGroup[] = [
         title: "settings.page.data",
         sections: [
           { title: "settings.head.keep", rows: ["guild.activityRetention", "guild.usageRetention", "retention.attachmentDays", "retention.changeTurns", "retention.worldEvents"] },
-          { title: "settings.head.limits", rows: ["limits.attachmentTotalGb", "limits.attachmentLocalMb", "limits.attachmentRemoteMb", "limits.attachmentsPerMessage", "limits.artifactMb", "limits.previewKb"] },
+          { title: "settings.head.limits", rows: ["limits.attachmentTotalGb", "limits.attachmentLocalMb", "limits.attachmentRemoteMb", "limits.attachmentsPerMessage", "limits.artifactMb", "limits.files", "limits.previewKb"] },
           { title: "settings.head.advanced", rows: ["retention.sweepHours", "history.searchSeconds", "limits.toolOutputKb"], advanced: true },
         ],
         finds: ["data.health.title", "data.storage.title"],
@@ -252,7 +252,9 @@ export const SETTING_UNITS: Readonly<Record<string, SettingUnit>> = {
   "limits.attachmentRemoteMb": "mb",
   "limits.attachmentsPerMessage": "files",
   "limits.artifactMb": "mb",
+  "limits.previewMb": "mb",
   "limits.previewKb": "kb",
+  "limits.downloadMb": "mb",
   "limits.toolOutputKb": "kb",
   "history.searchSeconds": "seconds",
   "git.timeoutSeconds": "seconds",

@@ -1,5 +1,5 @@
 import { MAX_CLIENT_LOG_ENTRIES, MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
-import type { ActionRun, HistoryPage, ProjectAction } from "@acr/shared-types";
+import type { ActionRun, FileSource, HistoryPage, ProjectAction } from "@acr/shared-types";
 import { detectExternalHtmlUrls, isActionRun, isActionRunPage, isProjectActionList, isApprovalModeOutcome, isCompanionProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains, isWakePromptTemplateList } from "./wireGuards";
 /**
  * Remote Companion `DaemonClient`: every call goes through the typed `CompanionHttpContract` (path
@@ -39,6 +39,7 @@ import {
 } from "./companionSnapshot";
 import { createChatProjection, chatEntryForUi } from "./chatHistory";
 import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./daemonEvents";
+import { clickDownloadLink } from "./downloadLink";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
 import { deliverBrowserNotification, getBrowserNotificationAvailability } from "./noticeEvents";
@@ -110,13 +111,14 @@ import {
   isFourLedgers,
   isCoinState,
   isCollectMintResult,
+  isDownloadInfo,
+  isFileBytes,
   isTreatRecord,
   isTreatRecordList,
   isGuildSettings,
   isInterruptResponse,
   isSetQuotaResumeResponse,
   isQuotaHistoryPage,
-  isRecord,
   isRemoveWorktreeOutcome,
   isRepositoryInspection,
   isRewindPointList,
@@ -190,6 +192,11 @@ const WS_STEADY_MS = 10_000;
 const WS_STEADY_RETRY_MS = 250;
 const WS_SESSION_CHECK_MS = 15_000;
 const TRANSPORT = "the Remote Companion";
+
+function downloadPath(source: FileSource): string {
+  return `/api/v1/downloads?${new URLSearchParams({ source: JSON.stringify(source) }).toString()}`;
+}
+
 const UTF8_ENCODER = new TextEncoder();
 
 const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
@@ -1457,8 +1464,7 @@ export function createCompanionClient(): DaemonClient {
       return attachmentCall(
         "GET",
         `/api/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}${version === undefined ? "" : `?version=${version}`}`,
-        (item): item is { mime: string; bytes: Uint8Array } =>
-          isRecord(item) && typeof item.mime === "string" && item.bytes instanceof Uint8Array && item.bytes.length <= 25 * 1024 * 1024,
+        isFileBytes,
         undefined,
         true,
       );
@@ -1471,6 +1477,22 @@ export function createCompanionClient(): DaemonClient {
       if (options?.seatId !== undefined) query.set("seatId", options.seatId);
       if (options?.maxBytes !== undefined) query.set("maxBytes", String(options.maxBytes));
       return send("GET /api/v1/projects/:projectId/files/read", { params: { projectId }, query }, isWorkspaceFileView);
+    },
+    readFileContent: (source) => {
+      if (source.kind !== "attachment" && !desktopAccessAvailable) return unsupported(TRANSPORT, "Reading a file");
+      return attachmentCall("GET", downloadPath(source), isFileBytes, undefined, true);
+    },
+    downloadFile: async (source) => {
+      if (source.kind !== "attachment" && !desktopAccessAvailable) return unsupported(TRANSPORT, "Downloading a file");
+      const { name, byteSize, limitBytes } = await send(
+        "GET /api/v1/downloads",
+        { query: new URLSearchParams({ source: JSON.stringify(source), check: "true" }) },
+        isDownloadInfo,
+      );
+      if (byteSize > limitBytes) return { state: "too_large", byteSize, limitBytes };
+      // The browser saves it as it arrives, so a file of any size stays out of the page's memory.
+      clickDownloadLink(downloadPath(source), name);
+      return { state: "started" };
     },
     checkWorkspacePaths: (projectId, relPaths, seatId) => {
       if (!desktopAccessAvailable || relPaths.length === 0) return Promise.resolve([]);
@@ -1618,17 +1640,14 @@ export function createCompanionClient(): DaemonClient {
     readPromptAttachment: (id) => attachmentCall(
       "GET", "/api/v1/attachments/" + encodeURIComponent(id),
       (item): item is { mime: string; bytes: Uint8Array } =>
-        isRecord(item) && isAttachmentMime(item.mime) && item.bytes instanceof Uint8Array &&
-        item.bytes.length <= 25 * 1024 * 1024, undefined, true,
+        isFileBytes(item) && isAttachmentMime(item.mime), undefined, true,
     ),
     openPromptAttachment: async (id) => {
       if (!desktopAccessAvailable) return unsupported(TRANSPORT, "Opening a local file");
       const { mime, bytes } = await attachmentCall(
         "GET",
         "/api/v1/attachments/" + encodeURIComponent(id),
-        (item): item is { mime: string; bytes: Uint8Array } =>
-          isRecord(item) && isAttachmentMime(item.mime) && item.bytes instanceof Uint8Array &&
-          item.bytes.length <= 25 * 1024 * 1024,
+        (item): item is { mime: string; bytes: Uint8Array } => isFileBytes(item) && isAttachmentMime(item.mime),
         undefined,
         true,
       );

@@ -12,6 +12,7 @@ import { useImeGuard, useRegisterFocusScope } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { MentionDirectoryEntry } from "../../services";
 import { DaemonClientError } from "../../services";
+import { artifactLimitBytes } from "../../services/fileLimits";
 import { useGuildStore, useMentionDirectory } from "../../stores";
 import { reportError } from "../../stores/guild/support";
 import { cx } from "../../ui";
@@ -33,7 +34,6 @@ import {
   splitQuestAttachments,
 } from "./questAttachments";
 
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const NO_ARTIFACTS: readonly WhiteboardArtifact[] = Object.freeze([]);
 
 const TOOLBAR_BTN_CLASS =
@@ -353,11 +353,12 @@ export function QuestDescriptionEditor({
       try {
         for (const file of picked) {
           const fileName = fallbackUploadFileName(file);
-          if (file.size > MAX_UPLOAD_BYTES) {
+          const maxBytes = artifactLimitBytes(useGuildStore.getState().settings);
+          if (file.size > maxBytes) {
             reportError(
               new DaemonClientError(
                 "INVALID_INPUT",
-                t("whiteboard.quests.editor.fileTooLarge", { name: fileName }),
+                t("whiteboard.quests.editor.fileTooLarge", { name: fileName, max: Math.round(maxBytes / 1024 / 1024) }),
               ),
             );
             continue;

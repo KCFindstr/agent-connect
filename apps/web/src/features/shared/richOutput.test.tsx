@@ -4,7 +4,7 @@
  * images, live mention / artifact resolution, the line-numbered viewer's `data-line` rows, and the
  * small pure helpers behind them.
  */
-import type { WhiteboardSnapshot } from "@acr/shared-types";
+import type { FileSource, WhiteboardSnapshot } from "@acr/shared-types";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { DaemonClient } from "../../services";
@@ -330,7 +330,12 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
         const { mime, size } = files[relPath]!;
         const max = options?.maxBytes ?? 0;
         reads.push(`${relPath}:${max}`);
-        return { relPath, mimeType: mime, byteSize: size, truncated: size > max, binary: true, base64: "AAAA" };
+        const truncated = size > Math.min(max, 10 * 1024 * 1024);
+        return { relPath, mimeType: mime, byteSize: size, truncated, binary: true, ...(truncated ? {} : { base64: "AAAA" }) };
+      },
+      readFileContent: async (source: FileSource) => {
+        reads.push(`${source.kind === "file" ? source.path : ""}:all`);
+        return { mime: "image/png", bytes: new Uint8Array(3) };
       },
     } as unknown as DaemonClient;
     const load = async (relPath: string): Promise<string | null> => {
@@ -344,7 +349,7 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert((await load("big.png")) === null, "media over the limit stays a card");
     assert((await load("map.svg")) === "image" && reads.at(-1) === `map.svg:${wholeDocumentBytes("map.svg")}`, "an SVG is read to the same limit as its viewer");
     const loaded = await loadWorkspaceFile(client, { projectId: "pod-core", seatId: undefined, relPath: "big.png" }, 20 * 1024 * 1024);
-    assert(loaded.media?.kind === "image" && reads.at(-1) === `big.png:${20 * 1024 * 1024}`, "a higher limit loads media that would stay a card");
+    assert(loaded.media?.kind === "image" && reads.slice(-2).join() === `big.png:${20 * 1024 * 1024},big.png:all`, "a higher limit loads media that would stay a card, on its own when it is large");
     if (loaded.media) URL.revokeObjectURL(loaded.media.url);
     assert((await load("huge.svg")) === null, "an SVG its viewer cannot render whole stays a card");
     assert((await load("out/huge-map")) === null && reads.at(-1) === "out/huge-map:512", "with or without an extension");

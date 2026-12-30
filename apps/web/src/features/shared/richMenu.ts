@@ -3,9 +3,9 @@
  * menus on chips, cards and attachments, and the `⋯` menu in the preview panes. The pure builder
  * picks what a target offers on this host (desktop, Remote Companion, demo); the runner performs it.
  */
-import type { ProjectId, PromptAttachment, SeatId, WhiteboardArtifact } from "@acr/shared-types";
+import type { FileSource, ProjectId, PromptAttachment, SeatId, WhiteboardArtifact } from "@acr/shared-types";
 import type { LucideIcon } from "lucide-react";
-import { AtSign, ClipboardCopy, Copy, ExternalLink, Eye, FolderOpen, Link, SquareArrowOutUpRight, SquareTerminal } from "lucide-react";
+import { AtSign, ClipboardCopy, Copy, Download, ExternalLink, Eye, FolderOpen, Link, SquareArrowOutUpRight, SquareTerminal } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
 import { rejectionMessage, toDaemonClientError } from "../../services";
@@ -16,6 +16,7 @@ import { pushToast } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
 import { resolveArtifactProvenance } from "./artifactProvenance";
 import { copyToClipboard } from "./clipboard";
+import { downloadFile } from "./downloadFile";
 import { findArtifact } from "./findArtifact";
 import { normalizeAbsoluteLocalPath } from "./markdownParser";
 import { mentionArtifactInChat } from "./mentionInChat";
@@ -40,6 +41,8 @@ export type RichMenuTarget =
       /** The pinned artifact when the caller already holds it; looked up on the whiteboard otherwise. */
       artifact?: WhiteboardArtifact;
       title?: string;
+      /** The past version on show; downloads take the newest otherwise. */
+      version?: number;
     }
   | {
       kind: "attachment";
@@ -55,6 +58,7 @@ export type RichMenuActionId =
   | "openDefaultApp"
   | "revealInExplorer"
   | "openInTerminal"
+  | "download"
   | "copyPath"
   | "copyRelativePath"
   | "mentionInChat"
@@ -85,6 +89,7 @@ export const RICH_MENU_ACTIONS: Readonly<Record<RichMenuActionId, { icon: Lucide
   openDefaultApp: { icon: SquareArrowOutUpRight, labelKey: "richMenu.openDefaultApp", group: 1 },
   revealInExplorer: { icon: FolderOpen, labelKey: "richMenu.revealInExplorer", group: 1 },
   openInTerminal: { icon: SquareTerminal, labelKey: "richMenu.openInTerminal", group: 1 },
+  download: { icon: Download, labelKey: "richMenu.download", group: 1 },
   copyPath: { icon: ClipboardCopy, labelKey: "richMenu.copyPath", group: 2 },
   copyRelativePath: { icon: Copy, labelKey: "richMenu.copyRelativePath", group: 2 },
   copyLink: { icon: Link, labelKey: "richMenu.copyLink", group: 2 },
@@ -143,9 +148,32 @@ function artifactWorkspacePath(artifact: WhiteboardArtifact): string | null {
   return resolveArtifactProvenance(artifact).relPath || null;
 }
 
+/** What a target downloads and the name to report it under, or `null` when there is nothing to download from. */
+export function menuDownload(target: RichMenuTarget, artifact?: WhiteboardArtifact): { file: FileSource; name: string } | null {
+  switch (target.kind) {
+    case "file": {
+      const { path, projectId, seatId } = target;
+      if (target.directory || projectId === undefined) return null;
+      return { file: { kind: "file", projectId, ...(seatId ? { seatId } : {}), path }, name: path.split(/[\\/]/).at(-1) || path };
+    }
+    case "artifact": {
+      const projectId = artifact?.projectId ?? target.projectId;
+      const { artifactId, version } = target;
+      if (projectId === undefined) return null;
+      return { file: { kind: "artifact", projectId, artifactId, ...(version !== undefined ? { version } : {}) }, name: artifact?.title ?? target.title ?? artifactId };
+    }
+    case "attachment": {
+      const { attachmentId, name, available } = target.attachment;
+      return available ? { file: { kind: "attachment", attachmentId }, name } : null;
+    }
+    case "external":
+      return null;
+  }
+}
+
 /**
- * Actions a target offers on this host, in menu order. Folders never offer a preview or a default
- * app; OS actions need the desktop app; relative paths only exist for workspace-relative targets.
+ * Actions a target offers on this host, in menu order. Folders never offer a preview, a download or a
+ * default app; OS actions need the desktop app; relative paths only exist for workspace-relative targets.
  */
 export function richMenuActions(
   target: RichMenuTarget,
@@ -153,6 +181,7 @@ export function richMenuActions(
   options: { artifact?: WhiteboardArtifact; omit?: readonly RichMenuActionId[] } = {},
 ): RichMenuActionId[] {
   const out: RichMenuActionId[] = [];
+  const downloadable = menuDownload(target, options.artifact) !== null;
   switch (target.kind) {
     case "file": {
       const absolute = normalizeAbsoluteLocalPath(target.path) !== null;
@@ -161,6 +190,7 @@ export function richMenuActions(
       if (!target.directory && caps.nativeOpen && located && canOpenWithDefaultApp(target.path)) out.push("openDefaultApp");
       if (caps.nativeOpen && located) out.push("revealInExplorer");
       if (target.directory && caps.nativeOpen && located) out.push("openInTerminal");
+      if (downloadable && caps.workspaceFileRead) out.push("download");
       if (absolute || (caps.resolvePath && located)) out.push("copyPath");
       if (!absolute) out.push("copyRelativePath");
       break;
@@ -168,10 +198,11 @@ export function richMenuActions(
     case "artifact": {
       if (caps.previews && caps.artifactPreview) out.push("openPreview");
       const artifact = options.artifact;
-      if (!artifact) break;
-      const workspacePath = artifactWorkspacePath(artifact);
+      const workspacePath = artifact ? artifactWorkspacePath(artifact) : null;
       if (workspacePath !== null && caps.nativeOpen && canOpenWithDefaultApp(workspacePath)) out.push("openDefaultApp");
       if (workspacePath !== null && caps.nativeOpen) out.push("revealInExplorer");
+      if (downloadable && caps.artifactPreview) out.push("download");
+      if (!artifact) break;
       if (workspacePath !== null && caps.resolvePath) out.push("copyPath");
       if (resolveArtifactProvenance(artifact).relPath) out.push("copyRelativePath");
       if (caps.workbench) out.push("mentionInChat");
@@ -180,6 +211,7 @@ export function richMenuActions(
     case "attachment":
       if (target.previewable && target.attachment.available) out.push("openPreview");
       if (caps.attachmentOpen && target.attachment.available) out.push("openDefaultApp");
+      if (downloadable) out.push("download");
       break;
     case "external":
       out.push("openLink", "copyLink");
@@ -194,6 +226,11 @@ export async function runRichMenuAction(
   target: RichMenuTarget,
   caps: RichMenuCapabilities = currentRichMenuCapabilities(),
 ): Promise<void> {
+  if (id === "download") {
+    const download = menuDownload(target, target.kind === "artifact" ? resolveMenuArtifact(target) : undefined);
+    if (download) await downloadFile(download.file, download.name);
+    return;
+  }
   switch (target.kind) {
     case "external":
       if (id === "openLink") await openRichTarget({ kind: "external", url: target.url });

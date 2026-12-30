@@ -1,5 +1,5 @@
 /** Rows that need more than one value or a control of their own. */
-import type { CliEnvVar, HarnessKind, ModelDefault, ModelDefaults, PromptPredictionCapability } from "@acr/shared-types";
+import type { CliEnvVar, HarnessKind, ModelDefault, ModelDefaults, PromptPredictionCapability, SettingValue } from "@acr/shared-types";
 import type { ComponentType, ReactElement } from "react";
 import { useEffect, useId, useState } from "react";
 
@@ -7,9 +7,10 @@ import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { PERSONA_LIMITS, cleanText, limitText } from "../../persona";
 import { toDaemonClientError } from "../../services";
-import { isPredictionEnabled, useGuildStore, usePromptPredictionStore, withPredictionChoice } from "../../stores";
+import { findSettingSpec, isPredictionEnabled, useGuildStore, usePromptPredictionStore, useSettingSpecs, withPredictionChoice } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { GuildButton, GuildTextField } from "../../ui";
+import { guildNumber } from "../../stores/settingSpecsStore";
+import { GuildButton, GuildTextField, GuildZones } from "../../ui";
 import { ChainList } from "../chains";
 import { useClientQuery } from "../shared/useClientQuery";
 import { LightingChoices, ThemeChoices } from "./AppearanceChoices";
@@ -19,9 +20,10 @@ import { SoundChoicesList } from "./SoundChoicesList";
 import type { RowContext } from "./boundRows";
 import { useChimeConfig } from "./boundRows";
 import { SettingTag } from "./listControls";
-import { EffortChoices, ModelSelect } from "./settingControls";
-import { TILE_ICONS } from "./settingLooks";
-import { useSaveOnLeave } from "./useSettled";
+import { EffortChoices, ModelSelect, storesChoice } from "./settingControls";
+import { TILE_ICONS, ZONES } from "./settingLooks";
+import { settingLabel, valueText } from "./settingText";
+import { useSaveOnLeave, useSettled } from "./useSettled";
 
 export interface CustomControlProps {
   id: string;
@@ -32,6 +34,8 @@ export interface CustomControlProps {
 interface CustomRowBase {
   label: TranslationKey;
   hint?: TranslationKey;
+  /** The Guild settings it changes: shown while the daemon offers them all, and reset together. */
+  edits?: readonly string[];
   shown?: (context: RowContext) => boolean;
 }
 
@@ -195,6 +199,44 @@ function UserNameControl({ id }: CustomControlProps): ReactElement {
   );
 }
 
+const FILE_LIMITS = ["limits.previewMb", "limits.downloadMb"] as const;
+
+/** What the app shows and what it only saves, on one bar, so a file that can be shown can always be saved. Each step doubles the size. */
+function FileLimitsControl(): ReactElement | null {
+  const { t } = useI18n();
+  const settings = useGuildStore((state) => state.settings);
+  const canEdit = useGuildStore((state) => state.capabilities.settingsEdit);
+  const patchSettings = useGuildStore((state) => state.patchSettings);
+  const specs = useSettingSpecs((state) => state.specs);
+  const limits = FILE_LIMITS.flatMap((key) => findSettingSpec(specs, key, null) ?? []);
+  const stored = limits.map((spec) => Math.log2(guildNumber(settings, spec.key, Number(spec.default))));
+  const [places, change] = useSettled(stored, (next) => {
+    const set: Record<string, SettingValue> = {};
+    const reset: string[] = [];
+    limits.forEach((spec, index) => {
+      const size = Math.round(2 ** (next[index] ?? 0));
+      if (storesChoice(spec, size)) set[spec.key] = size;
+      else reset.push(spec.key);
+    });
+    void patchSettings({ harness: null, set, reset });
+  });
+  const ends = limits.map((spec) => Math.log2(spec.max ?? 1));
+  if (limits.length < FILE_LIMITS.length) return null;
+  return (
+    <GuildZones
+      values={places}
+      onChange={change}
+      zones={ZONES["limits.files"] ?? []}
+      min={Math.log2(limits[0]?.min ?? 1)}
+      max={Math.max(...ends)}
+      handleMax={ends}
+      formatValue={(place) => valueText(t, FILE_LIMITS[0], Math.round(2 ** place))}
+      handleLabel={(index) => settingLabel(t, FILE_LIMITS[index] ?? "")}
+      disabled={settings === null || !canEdit}
+    />
+  );
+}
+
 function SoundEventsControl(): ReactElement {
   return <SoundChoicesList disabled={useChimeConfig().muted} />;
 }
@@ -207,6 +249,7 @@ export const CUSTOM_ROWS: Readonly<Record<string, CustomRow>> = {
   "cli.env": { label: "setting.cli.env", shown: ({ specs, capabilities }) => specs.length > 0 && capabilities.settingsEdit, hint: "setting.cli.env.hint", wide: true, Control: EnvironmentControl },
   "guild.userName": { label: "settings.defaults.userName.label", Control: UserNameControl },
   "guild.chains": { label: "settings.swarm.title", wide: true, Control: () => <ChainList projectId={null} /> },
+  "limits.files": { label: "setting.limits.files", edits: FILE_LIMITS, wide: true, Control: FileLimitsControl },
   "ui.theme": { label: "settings.theme", wide: true, Control: ThemeChoices },
   "ui.lighting": { label: "settings.lightingMood", wide: true, Control: LightingChoices },
   "sound.events": { label: "settings.sounds.title", wide: true, Control: SoundEventsControl },

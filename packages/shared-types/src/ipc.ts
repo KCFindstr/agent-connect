@@ -109,7 +109,10 @@ import type {
   WorkspaceKind,
 } from "./runtime";
 import type {
+  DownloadInfo,
+  FileSource,
   InlineHtmlPreviewHandle,
+  SaveFileOutcome,
   SendWhiteboardTasksResult,
   UpdateWhiteboardTaskRequest,
   ArtifactVersion,
@@ -770,6 +773,8 @@ export interface TauriIpcContract {
     args: { projectId: ProjectId; seatId?: SeatId; relPath: string; maxBytes?: number };
     result: WorkspaceFileView;
   };
+  read_file_content: { args: { source: FileSource }; result: ArrayBuffer };
+  save_file: { args: { expectedDaemonEpoch: DaemonEpoch; source: FileSource }; result: SaveFileOutcome };
   check_workspace_paths: {
     args: { projectId: ProjectId; seatId?: SeatId; relPaths: string[] };
     result: string[];
@@ -1265,6 +1270,8 @@ export interface CompanionHttpContract {
   "POST /api/v1/seat-presets/:presetId/delete": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
   "POST /api/v1/projects/:projectId/files/search": { request: SearchProjectFilesRequest; response: SearchProjectFilesResult };
   "GET /api/v1/projects/:projectId/files/read": { response: WorkspaceFileView };
+  /** `?source=<FileSource as JSON>`: the file itself, or with `&check=true` what it is. */
+  "GET /api/v1/downloads": { response: DownloadInfo };
   "POST /api/v1/projects/:projectId/files/check": { request: { relPaths: string[]; seatId?: SeatId }; response: string[] };
   "GET /api/v1/projects/:projectId/files/resolve-path": { response: string };
   "POST /api/v1/seats/:seatId/commands/complete": {

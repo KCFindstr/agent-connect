@@ -2015,6 +2015,7 @@ pub fn build_companion_router(
         )
         .route("/api/v1/chat/history", get(get_chat_history_handler))
         .route("/api/v1/history/search", get(search_history_handler))
+        .route("/api/v1/downloads", get(crate::downloads::download_handler))
         .route("/api/v1/attachments", post(add_attachment_handler))
         .route(
             "/api/v1/attachments/{attachmentId}",

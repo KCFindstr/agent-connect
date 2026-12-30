@@ -14,7 +14,7 @@ import type {
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, SetQuotaResumeResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, PromptPredictionCapability, QueuedPrompt, RemoteApprovalPolicy,
   SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
-  WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
+  WakePromptTemplate, WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView, DownloadInfo,
 } from "@acr/shared-types";
 import type { AgentOuting, BtwChat, BtwPhase, BtwSummary, CoinState, CollectMintResult, MintState, TreatKind, TreatRecord } from "@acr/shared-types";
 import { TREAT_KINDS } from "@acr/shared-types";
@@ -290,6 +290,13 @@ export const isWorkspaceFileView: Guard<WorkspaceFileView> = (v): v is Workspace
   (v.text === undefined || isStr(v.text)) &&
   (v.base64 === undefined || isStr(v.base64)) &&
   (v.isDirectory === undefined || isBool(v.isDirectory));
+
+/** A binary answer: its type (may be empty) and its bytes. */
+export const isFileBytes: Guard<{ mime: string; bytes: Uint8Array }> = (v): v is { mime: string; bytes: Uint8Array } =>
+  isRecord(v) && isStr(v.mime) && v.bytes instanceof Uint8Array;
+
+export const isDownloadInfo: Guard<DownloadInfo> = (v): v is DownloadInfo =>
+  isRecord(v) && isNeStr(v.name) && isCount(v.byteSize) && isPos(v.limitBytes);
 
 export const isWorkspacePathList: Guard<string[]> = arrayOf(isNeStr);
 

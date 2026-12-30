@@ -8,6 +8,7 @@ use crate::harness_health::ModelInput;
 use crate::ids::{ProjectId, SeatId};
 use crate::policy::{AttachmentKind, FileMention, PromptAttachment};
 use crate::runtime::AttachmentMode;
+use crate::settings::GuildSettings;
 
 pub const FILE_LIMIT: usize = 25 * 1024 * 1024;
 pub const REMOTE_FILE_LIMIT: usize = 10 * 1024 * 1024;
@@ -16,6 +17,19 @@ pub const PROMPT_BYTES_LIMIT: u64 = 100 * 1024 * 1024;
 pub const STORE_BYTES_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 pub const CLAUDE_IMAGE_BASE64_LIMIT: u64 = 5_000_000;
 pub const CLAUDE_NATIVE_BUDGET: u64 = 15 * 1024 * 1024;
+
+/// All files of one message together. Grows with the largest single file the settings allow, so a file
+/// that can be added can also be sent.
+pub fn prompt_bytes_limit(settings: Option<&GuildSettings>) -> u64 {
+    let largest = settings.map_or(0, |settings| {
+        ["limits.attachmentLocalMb", "limits.attachmentRemoteMb"]
+            .into_iter()
+            .map(|key| settings.effective_u64(key, None).clamp(5, 250) * 1024 * 1024)
+            .max()
+            .unwrap_or(0)
+    });
+    PROMPT_BYTES_LIMIT.max(largest * 2)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -389,6 +403,19 @@ fn tiff_size(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_message_takes_at_least_two_of_the_largest_files() {
+        use crate::setting_specs::SettingValue;
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(prompt_bytes_limit(None), 100 * MB);
+        let mut settings = GuildSettings::default();
+        assert_eq!(prompt_bytes_limit(Some(&settings)), 100 * MB);
+        settings
+            .options
+            .insert("limits.attachmentLocalMb".into(), SettingValue::int(250));
+        assert_eq!(prompt_bytes_limit(Some(&settings)), 500 * MB);
+    }
 
     #[test]
     fn content_wins_and_svg_remains_text() {

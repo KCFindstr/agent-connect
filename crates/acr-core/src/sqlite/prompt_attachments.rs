@@ -1,8 +1,8 @@
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 
 use crate::attachments::{
-    planned_handover, too_large, too_many, unreadable, AttachmentReceipt, AttachmentSupport,
-    CLAUDE_NATIVE_BUDGET, PROMPT_BYTES_LIMIT, PROMPT_FILE_LIMIT,
+    planned_handover, prompt_bytes_limit, too_large, too_many, unreadable, AttachmentReceipt,
+    AttachmentSupport, CLAUDE_NATIVE_BUDGET, PROMPT_FILE_LIMIT,
 };
 use crate::domain::HarnessKind;
 use crate::error::{CoreError, CoreResult, RejectionCode};
@@ -144,14 +144,17 @@ pub(super) async fn validate_prompt_files(
     ids: &[String],
     existing_op: Option<&str>,
 ) -> CoreResult<Vec<PromptAttachment>> {
-    let max_files = super::devices::load_guild_settings_from(&mut *conn)
+    let settings = super::devices::load_guild_settings_from(&mut *conn)
         .await
-        .ok()
+        .ok();
+    let max_files = settings
+        .as_ref()
         .map(|s| {
             s.effective_u32("limits.attachmentsPerMessage", None)
                 .clamp(5, 100) as usize
         })
         .unwrap_or(PROMPT_FILE_LIMIT);
+    let max_bytes = prompt_bytes_limit(settings.as_ref());
     if ids.len() > max_files {
         return Err(too_many());
     }
@@ -178,7 +181,7 @@ pub(super) async fn validate_prompt_files(
             return Err(unreadable());
         }
         total += file.size_bytes;
-        if total > PROMPT_BYTES_LIMIT {
+        if total > max_bytes {
             return Err(too_large());
         }
         files.push(file);

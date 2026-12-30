@@ -173,6 +173,26 @@ export const MAX_MARKDOWN_CHARS = 64_000;
 export const MAX_HIGHLIGHT_BYTES = 16 * 1024;
 export const MAX_AUTO_EXPANDED_HTML_EMBEDS = 2;
 
+/** A file the user can see in the app: in a workspace (or by absolute path), pinned, or sent with a message. */
+export type FileSource =
+  | { kind: "file"; projectId: ProjectId; seatId?: SeatId; path: string }
+  /** The newest version, unless `version` names another. */
+  | { kind: "artifact"; projectId: ProjectId; artifactId: string; version?: number }
+  | { kind: "attachment"; attachmentId: string };
+
+export interface DownloadInfo {
+  name: string;
+  byteSize: number;
+  /** The `limits.downloadMb` setting in bytes; a larger file is refused. */
+  limitBytes: number;
+}
+
+/** What came of saving a file on this computer. */
+export type SaveFileOutcome =
+  | { state: "saved"; path: string }
+  | { state: "cancelled" }
+  | { state: "too_large"; byteSize: number; limitBytes: number };
+
 /** Containment-verified workspace file payload returned by `read_workspace_file`. */
 export interface WorkspaceFileView {
   relPath: string;

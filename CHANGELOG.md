@@ -37,6 +37,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **New Settings:** Settings are sorted into pages for each CLI, the agents, the interface and the system, with a search. Many more things can be set, such as each CLI's program, arguments, environment variables and timeouts, Git worktrees, how long records stay, and what closing the window does. The values of environment variables are kept in the secret store and never shown again.
 - **Artifact Versions:** Agents can save a new version of their own artifact under the same link, and the viewer switches between versions. Artifacts can be unpinned from the Whiteboard without losing them, and `#` in the message box finds them all.
 - **Lists While You Type:** In the message box and the other long text fields, a new line in a list starts the next item: `1.` is followed by `2.`, and bullets, checkboxes and quotes go on too. Press Tab or Shift+Tab to change the level. An empty item ends the list, and Ctrl+Z takes any of it back.
+- **Large Files and Downloads:** Download is in the `⋯` and right-click menu of every file, artifact and attachment you can open, also on remote devices. The largest file to preview (8 MB by default, up to 128 MB) and to download (128 MB by default, up to 4 GB) are set in Settings, under Data. A file too large to preview says so and offers the download.
 - **Codex Limit Resets:** Shows how many banked usage-limit resets a Codex account has left and when each expires. You can use one after a confirmation.
 - **Developer Log:** Developer mode adds a Log tab with the entries of the backend, its requests and the open pages, with filters, search and export. Right-click or hold an entry to see what happened around it, or to show only the entries of the same agent, operation or request, or hide the ones like it. Message texts and secrets are not recorded. A remote device sees it only with full desktop access.
 
@@ -116,6 +117,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - "Load older messages" keeps going until it reaches a message.
 - Retrying a message that failed runs its command again, instead of sending it as plain text, and keeps the project files, artifacts and comments it named.
 - Text you typed is no longer lost when you press Escape, click elsewhere or switch views: comments on code and images, commit messages, notes on plans and treats, persona changes, quests and settings.
+- The attachment and artifact limits in the settings now apply everywhere. Before, the message box still stopped at 25 MB for a file, 20 files and 100 MB in total, and a quest at 10 MB for a file.
 - Ctrl+Z in the message box and the Whiteboard takes back a command, agent or file you picked from the list.
 - Fork and branch names, commit messages and the inputs of a project quest are safe from an Enter that only picks a Chinese or Japanese word, like the other fields.
 - Claude Code and Codex agents show their task list again. Newer versions of both CLIs offer it only on request. A Claude Code list now also continues in later turns, after a restart, and in turns the agent starts by itself.

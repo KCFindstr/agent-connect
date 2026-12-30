@@ -4,16 +4,18 @@
  * of a copy, so the agent edits the real file.
  */
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget } from "@acr/shared-types";
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 import type { TranslationKey } from "../../../i18n";
 import { translateCurrent } from "../../../i18n";
 import { randomId, rejectionMessage, toDaemonClientError } from "../../../services";
+import type { AttachmentLimits } from "../../../services/fileLimits";
+import { attachmentLimits } from "../../../services/fileLimits";
 import { useGuildStore } from "../../../stores";
 import { getClient } from "../../../stores/guild/support";
 import { pushToast } from "../../../ui";
 import type { DraftFile, RefusedFile } from "./attachmentModel";
-import { MAX_FILES, MAX_FILE_BYTES, MAX_FILE_BYTES_REMOTE, guessKind, sortFiles } from "./attachmentModel";
+import { guessKind, sortFiles } from "./attachmentModel";
 import { readDraft, subscribeDrafts, writeDraft } from "./drafts";
 import { updateStashedDraftFile } from "./promptHistory";
 import { postPromptDrop } from "./webview2";
@@ -82,9 +84,10 @@ export interface Attachments {
   restore: (files: readonly DraftFile[]) => void;
 }
 
-function report(refused: readonly RefusedFile[], maxBytes: number): void {
+function report(refused: readonly RefusedFile[], { count, fileBytes, totalBytes }: AttachmentLimits): void {
+  const mb = (bytes: number): number => Math.round(bytes / 1024 / 1024);
   for (const { name, reason } of refused.slice(0, 3)) {
-    pushToast({ tone: "warning", title: name, message: translateCurrent(REFUSED[reason], { max: Math.round(maxBytes / 1024 / 1024), count: MAX_FILES }) });
+    pushToast({ tone: "warning", title: name, message: translateCurrent(REFUSED[reason], { max: mb(fileBytes), total: mb(totalBytes), count }) });
   }
 }
 
@@ -148,7 +151,8 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
   const mode = useGuildStore((state) => state.transportMode);
   const readFiles = () => readDraft(draft).files;
   const files = useSyncExternalStore(subscribeDrafts, readFiles, readFiles);
-  const maxBytes = mode === "companion" && !desktopAuthority ? MAX_FILE_BYTES_REMOTE : MAX_FILE_BYTES;
+  const settings = useGuildStore((state) => state.settings);
+  const limits = useMemo(() => attachmentLimits(settings, mode === "companion" && !desktopAuthority), [settings, mode, desktopAuthority]);
 
   const current = useCallback((): readonly DraftFile[] => readDraft(draft).files, [draft]);
   const change = useCallback((next: (files: readonly DraftFile[]) => readonly DraftFile[]): void => writeDraft(draft, { files: next(readDraft(draft).files) }), [draft]);
@@ -161,8 +165,8 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
   const add = useCallback(
     (added: readonly File[]): void => {
       if (!supported || added.length === 0) return;
-      const { take, refused } = sortFiles(current(), added, maxBytes);
-      report(refused, maxBytes);
+      const { take, refused } = sortFiles(current(), added, limits);
+      report(refused, limits);
       for (const file of take) {
         const key = randomId("file");
         const kind = guessKind(file.type, file.name);
@@ -181,7 +185,7 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
           );
       }
     },
-    [supported, maxBytes, change, current, discard, draft],
+    [supported, limits, change, current, discard, draft],
   );
 
   /** A pick or desktop drop the daemon refused as a whole, for example one file too large. */
@@ -192,8 +196,8 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
   /** A pick or desktop drop: copies join the strip, project files become mentions, folders from outside are refused. */
   const settle = useCallback(
     (picked: PickedPromptFiles): void => {
-      const { take, refused } = sortFiles(current(), picked.attachments.map((attachment) => ({ name: attachment.name, size: attachment.sizeBytes, attachment })), maxBytes);
-      report(refused, maxBytes);
+      const { take, refused } = sortFiles(current(), picked.attachments.map((attachment) => ({ name: attachment.name, size: attachment.sizeBytes, attachment })), limits);
+      report(refused, limits);
       for (const item of picked.attachments) if (!take.some(({ attachment }) => attachment === item)) discard(item);
       change((now) => [
         ...now,
@@ -202,7 +206,7 @@ export function useAttachments(enabled: boolean, draft: string, { target, onMent
       for (const { name } of picked.refused.slice(0, 3)) pushToast({ tone: "warning", title: name, message: translateCurrent("composer.files.folder") });
       if (picked.mentions.length > 0) onMentions(picked.mentions.map(({ path }) => path));
     },
-    [current, maxBytes, discard, change, onMentions],
+    [current, limits, discard, change, onMentions],
   );
 
   const drop = useCallback(

@@ -127,6 +127,8 @@ pub fn default_active_settings() -> ActiveSettingSpecs {
     active.enable_global("limits.attachmentsPerMessage");
     active.enable_global("limits.artifactMb");
     active.enable_global("limits.previewKb");
+    active.enable_global("limits.previewMb");
+    active.enable_global("limits.downloadMb");
     active.enable_global("limits.toolOutputKb");
 
     // Search & world (wired in sqlite/search.rs, coins.rs).
@@ -849,6 +851,8 @@ mod tests {
             "retention.worldEvents",
             "limits.artifactMb",
             "limits.previewKb",
+            "limits.previewMb",
+            "limits.downloadMb",
             "limits.toolOutputKb",
             "history.searchSeconds",
             "world.autoOutings",

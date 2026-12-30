@@ -13,6 +13,7 @@ import type { ReactElement } from "react";
 import { useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { previewLimitBytes } from "../../services/fileLimits";
 import { useGuildStore, useSeat } from "../../stores";
 import { useDevicePref } from "../../stores/devicePrefs";
 import { GuildButton, GuildModal } from "../../ui";
@@ -21,13 +22,14 @@ import type { LineCommentTarget } from "../review/useViewerLineComments";
 import { useViewerLineComments } from "../review/useViewerLineComments";
 import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import type { PreviewMode, WorkspaceFilePreview } from "../shared/documentPreview";
-import { classifyWorkspaceFile, defaultPreviewMode, filePreviewCanFullscreen, filePreviewHasSourceToggle, readFileForPreview } from "../shared/documentPreview";
+import { classifyWorkspaceFile, defaultPreviewMode, filePreviewCanFullscreen, filePreviewHasSourceToggle, readFileForPreview, readMediaBytes } from "../shared/documentPreview";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { normalizeAbsoluteLocalPath, workspaceDocumentDirectory } from "../shared/markdownParser";
 import { PreviewModeTabs } from "../shared/PreviewModeTabs";
 import { CommentableMarkdown, SandboxedHtmlDocument } from "../shared/RichDocumentPreview";
 import { languageForPath } from "../shared/highlightCode";
-import { pathBasename, useBase64ObjectUrl, useTextObjectUrl } from "../shared/richMedia";
+import { pathBasename, useObjectUrl } from "../shared/richMedia";
+import { TooLargeNote } from "../shared/TooLargeNote";
 import { useClientQuery } from "../shared/useClientQuery";
 import { runWorkspacePathAction } from "../shared/workspacePathActions";
 import { ZoomableImageStage } from "../shared/ZoomableImageStage";
@@ -128,6 +130,7 @@ interface FileBodyProps extends FileFocus {
   mediaUrl: string | null;
   /** Full screen holds the one live frame / player, so the inline one steps aside. */
   fullscreenOpen: boolean;
+  limitBytes: number;
   projectId: ProjectId;
   seatId: SeatId | undefined;
   relPath: string;
@@ -140,7 +143,7 @@ interface FileBodyProps extends FileFocus {
   target: LineCommentTarget;
 }
 
-function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, seatId, relPath, workspaceRelPath, external, frameRun, reviewKey, target, focusLine, focusEndLine, focusNonce }: FileBodyProps): ReactElement {
+function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, limitBytes, projectId, seatId, relPath, workspaceRelPath, external, frameRun, reviewKey, target, focusLine, focusEndLine, focusNonce }: FileBodyProps): ReactElement {
   const { t } = useI18n();
   const title = pathBasename(file.relPath);
   const baseDir = workspaceDocumentDirectory(workspaceRelPath) ?? undefined;
@@ -227,9 +230,11 @@ function FileBody({ file, preview, mode, mediaUrl, fullscreenOpen, projectId, se
       );
     case "tooLarge":
       return (
-        <CenteredNote
-          icon={<FileWarning size={28} aria-hidden="true" className="text-oak-light" />}
-          message={preview.media === "image" ? t("fileViewer.imageTooLarge") : t("fileViewer.mediaTooLarge")}
+        <TooLargeNote
+          file={{ kind: "file", projectId, ...(seatId ? { seatId } : {}), path: relPath }}
+          name={title}
+          byteSize={file.byteSize}
+          limitBytes={limitBytes}
         />
       );
     case "binary":
@@ -306,8 +311,6 @@ function FileFullscreen({
   );
 }
 
-const MEDIA_KINDS: ReadonlySet<WorkspaceFilePreview["kind"]> = new Set(["image", "video", "audio"]);
-
 export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const { t } = useI18n();
   const canRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
@@ -317,17 +320,24 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const seatId = tab.seatId;
   const contentGen = useGuildStore((state) => state.contentGen);
   const enabled = canRead && projectId !== undefined && relPath !== undefined;
-  const query = useClientQuery(`workspace-file\u0001${projectId ?? ""}\u0001${seatId ?? ""}\u0001${relPath ?? ""}`, enabled, (client) =>
-    projectId !== undefined && relPath !== undefined
-      ? readFileForPreview(relPath, (maxBytes) =>
-          client.readWorkspaceFile(projectId, relPath, { ...(seatId ? { seatId } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }),
-        )
-      : Promise.reject(new Error("missing file target")),
+  const limitBytes = useGuildStore((state) => previewLimitBytes(state.settings));
+  const query = useClientQuery(
+    `workspace-file\u0001${projectId ?? ""}\u0001${seatId ?? ""}\u0001${relPath ?? ""}\u0001${limitBytes}`,
+    enabled,
+    async (client) => {
+      if (projectId === undefined || relPath === undefined) throw new Error("missing file target");
+      const scope = seatId ? { seatId } : {};
+      const view = await readFileForPreview(relPath, (maxBytes) =>
+        client.readWorkspaceFile(projectId, relPath, { ...scope, ...(maxBytes !== undefined ? { maxBytes } : {}) }),
+      );
+      const media = await readMediaBytes(view, limitBytes, () => client.readFileContent({ kind: "file", projectId, ...scope, path: relPath }));
+      return { view, media };
+    },
     { retainOnHide: true },
   );
-  const file = query.data;
+  const file = query.data?.view;
   const shownPath = relPath ?? tab.title;
-  const preview = useMemo(() => (file ? classifyWorkspaceFile(file) : null), [file]);
+  const preview = useMemo(() => (query.data ? classifyWorkspaceFile(query.data.view, query.data.media) : null), [query.data]);
   const isFolder = preview?.kind === "directory";
   // Files outside the workspace have no project to vouch for them, so they stay offline and unscoped.
   const workspaceRelPath = relPath === undefined || normalizeAbsoluteLocalPath(relPath) ? undefined : (file?.relPath ?? relPath);
@@ -358,10 +368,10 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   // A refresh can turn the file into something that no longer goes full screen: drop the modal then.
   const showFullscreen = fullscreenOpen && canFullscreen;
 
-  const mediaBase64 = preview !== null && MEDIA_KINDS.has(preview.kind) && "base64" in preview ? preview.base64 : null;
-  const mediaObjectUrl = useBase64ObjectUrl(mediaBase64, file?.mimeType ?? "application/octet-stream");
-  const svgUrl = useTextObjectUrl(preview?.kind === "svg" && preview.renderable ? preview.text : null, "image/svg+xml");
-  const mediaUrl = preview?.kind === "svg" ? svgUrl : mediaObjectUrl;
+  const mediaUrl = useObjectUrl(
+    preview?.kind === "svg" ? (preview.renderable ? preview.text : null) : preview !== null && "bytes" in preview ? preview.bytes : null,
+    preview?.kind === "svg" ? "image/svg+xml" : (file?.mimeType ?? "application/octet-stream"),
+  );
 
   const reviewKey = projectId !== undefined && relPath !== undefined ? fileReviewKey(projectId, seatId, relPath) : "";
   const target = useMemo<LineCommentTarget>(() => ({ targetKind: "file", relPath, seatId, title: pathBasename(relPath ?? "") }), [relPath, seatId]);
@@ -428,6 +438,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
           mode={mode}
           mediaUrl={mediaUrl}
           fullscreenOpen={showFullscreen}
+          limitBytes={limitBytes}
           projectId={projectId}
           seatId={seatId}
           relPath={relPath}

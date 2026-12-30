@@ -18,6 +18,7 @@ pub mod config;
 pub mod dev_log;
 pub mod diagnostics;
 pub mod doctor;
+pub mod downloads;
 pub mod events;
 pub mod file_mentions;
 pub mod git_actions;

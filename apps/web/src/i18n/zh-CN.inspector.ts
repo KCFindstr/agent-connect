@@ -293,7 +293,7 @@ export const zhCNInspector = {
   "composer.files.empty": "文件为空。",
   "composer.files.tooLarge": "超过 {max} MB。",
   "composer.files.tooMany": "每条提示词最多 {count} 个文件。",
-  "composer.files.tooMuch": "每条提示词最多 100 MB。",
+  "composer.files.tooMuch": "每条提示词最多 {total} MB。",
   "composer.files.addFailed": "无法添加这些文件",
   "composer.files.folder": "不能添加项目外的文件夹。",
   "composer.queue.title": "排队中：{count}",

@@ -771,30 +771,16 @@ pub fn read_contained_workspace_prefix_verified<F>(
 where
     F: FnOnce(&Path) -> CoreResult<()>,
 {
-    if !workspace_root.is_absolute() {
-        return Err(CoreError::rejected(
-            RejectionCode::InvalidInput,
-            "workspace_root must be an absolute path",
-        ));
-    }
-    let clean_segments = validate_relative_artifact_segments(rel_path)?;
-    let mut file = open_contained_regular_file(workspace_root, &clean_segments)?;
-    let opened_meta = file
-        .metadata()
-        .map_err(|e| CoreError::Storage(format!("failed to stat opened workspace handle: {e}")))?;
-    if !is_regular_disk_file(&file, &opened_meta) {
-        return Err(CoreError::rejected(
-            RejectionCode::Forbidden,
-            "opened workspace handle is not a regular non-reparse file",
-        ));
-    }
-    let opened_final_path = resolved_path_for_opened_file(&file, workspace_root, &clean_segments)?;
-    verify_opened_path(&opened_final_path)?;
+    let ContainedWorkspaceFile {
+        normalized_rel_path,
+        mut file,
+        byte_size,
+    } = open_contained_workspace_file(workspace_root, rel_path, verify_opened_path)?;
 
     let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(max_usize).min(65536));
+    let mut bytes = Vec::with_capacity((byte_size as usize).min(max_usize).min(65536));
     let mut chunk = [0u8; 16384];
-    let mut truncated = opened_meta.len() > max_bytes;
+    let mut truncated = byte_size > max_bytes;
     let mut total_read: u64 = 0;
 
     loop {
@@ -823,7 +809,7 @@ where
         total_read = total_read.saturating_add(n_u64);
     }
 
-    let total_byte_size = i64::try_from(opened_meta.len().max(total_read)).map_err(|_| {
+    let total_byte_size = i64::try_from(byte_size.max(total_read)).map_err(|_| {
         CoreError::rejected(
             RejectionCode::InvalidInput,
             "workspace file byte size overflow",
@@ -831,10 +817,55 @@ where
     })?;
 
     Ok(ContainedWorkspaceFilePrefix {
-        normalized_rel_path: clean_segments.join("/"),
+        normalized_rel_path,
         total_byte_size,
         truncated,
         bytes,
+    })
+}
+
+/// A workspace file opened after the containment check, for callers that read it in pieces.
+#[derive(Debug)]
+pub struct ContainedWorkspaceFile {
+    pub normalized_rel_path: String,
+    pub file: fs::File,
+    pub byte_size: u64,
+}
+
+/// Opens a relative file strictly inside `workspace_root` (rejecting traversal, symlinks and reparse
+/// points) and runs `verify_opened_path` against the opened handle's resolved final path before
+/// anything is read from it.
+pub fn open_contained_workspace_file<F>(
+    workspace_root: &Path,
+    rel_path: &str,
+    verify_opened_path: F,
+) -> CoreResult<ContainedWorkspaceFile>
+where
+    F: FnOnce(&Path) -> CoreResult<()>,
+{
+    if !workspace_root.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace_root must be an absolute path",
+        ));
+    }
+    let clean_segments = validate_relative_artifact_segments(rel_path)?;
+    let file = open_contained_regular_file(workspace_root, &clean_segments)?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| CoreError::Storage(format!("failed to stat opened workspace handle: {e}")))?;
+    if !is_regular_disk_file(&file, &opened_meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "opened workspace handle is not a regular non-reparse file",
+        ));
+    }
+    let opened_final_path = resolved_path_for_opened_file(&file, workspace_root, &clean_segments)?;
+    verify_opened_path(&opened_final_path)?;
+    Ok(ContainedWorkspaceFile {
+        normalized_rel_path: clean_segments.join("/"),
+        file,
+        byte_size: opened_meta.len(),
     })
 }
 
@@ -3634,19 +3665,7 @@ pub fn is_regular_disk_file(file: &fs::File, meta: &fs::Metadata) -> bool {
 /// the opened handle is a regular non-reparse disk file, and reads at most `max_bytes` directly
 /// from that handle.
 pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> CoreResult<Vec<u8>> {
-    let file = open_file_no_follow_walk(path)?;
-    let meta = file.metadata().map_err(|err| {
-        CoreError::rejected(
-            RejectionCode::InvalidInput,
-            format!("failed inspecting file `{}`: {err}", path.display()),
-        )
-    })?;
-    if !is_regular_disk_file(&file, &meta) {
-        return Err(CoreError::rejected(
-            RejectionCode::InvalidInput,
-            "source path must be a regular non-symlink file",
-        ));
-    }
+    let (file, meta) = open_regular_file_no_follow(path)?;
     let cap = (max_bytes as u64).saturating_add(1);
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take(cap).read_to_end(&mut bytes).map_err(|err| {
@@ -3662,6 +3681,24 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> CoreResult<Ve
         ));
     }
     Ok(bytes)
+}
+
+/// Opens `path` the way [`read_regular_file_bounded`] does, for callers that read it in pieces.
+pub fn open_regular_file_no_follow(path: &Path) -> CoreResult<(fs::File, fs::Metadata)> {
+    let file = open_file_no_follow_walk(path)?;
+    let meta = file.metadata().map_err(|err| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("failed inspecting file `{}`: {err}", path.display()),
+        )
+    })?;
+    if !is_regular_disk_file(&file, &meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "source path must be a regular non-symlink file",
+        ));
+    }
+    Ok((file, meta))
 }
 
 /// Compares two single filename components using OS filename equivalence rules:

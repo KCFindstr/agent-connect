@@ -4,13 +4,14 @@
  * MIME type / extension picks the view. HTML artifacts render inside a strictly sandboxed iframe
  * without `allow-same-origin`, with a Rendered / Source toggle for safe inspection.
  */
-import type { WhiteboardArtifact } from "@acr/shared-types";
+import type { ArtifactVersion, WhiteboardArtifact } from "@acr/shared-types";
 import { Maximize2 } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
+import { previewLimitBytes } from "../../services/fileLimits";
 import { buildTauriArtifactFrameUrl } from "../../services/tauriBridge";
 import { detectExternalHtmlUrls } from "../../services/wireGuards";
 import { findPod, useGuildStore } from "../../stores";
@@ -27,6 +28,8 @@ import { classifyDocumentPreview, normalizeMime } from "./documentPreview";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
 import { PreviewModeTabs } from "./PreviewModeTabs";
+import type { TooLargeFile } from "./TooLargeNote";
+import { TooLargeNote } from "./TooLargeNote";
 import { useFrameRecovery } from "./useFrameRecovery";
 import { useSessionStableLoad } from "./useSessionStableLoad";
 import { ZoomableImageStage } from "./ZoomableImageStage";
@@ -41,6 +44,7 @@ export type ArtifactContent =
   | { kind: "markdown" | "text"; text: string }
   /** `source` is set for an SVG, which reads as text too. */
   | { kind: "image" | "video" | "audio"; url: string; source?: string }
+  | ({ kind: "tooLarge" } & TooLargeFile)
   | { kind: "unavailable" };
 
 export type HtmlViewMode = PreviewMode;
@@ -100,23 +104,38 @@ const UNAVAILABLE_CONTENT: ArtifactContent = Object.freeze({ kind: "unavailable"
 
 /**
  * Lazily loads and decodes an artifact once `enabled` turns true, keeping it warm until the artifact changes, the
- * daemon restarts or the viewer unmounts. `pastVersion` reads an older version instead of the newest.
+ * daemon restarts or the viewer unmounts. `past` reads an older version instead of the newest.
  */
-export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true, pastVersion: number | null = null): ArtifactContent {
-  const revision = pastVersion ?? artifact.sha256;
-  const key = `artifact\0${artifact.projectId}\0${artifact.artifactId}\0${artifact.sourceRelPath}\0${revision}`;
+export function useArtifactContent(
+  artifact: WhiteboardArtifact,
+  enabled = true,
+  past: Pick<ArtifactVersion, "version" | "byteSize"> | null = null,
+): ArtifactContent {
+  const { projectId, artifactId, title } = artifact;
+  const version = past?.version;
+  const byteSize = past?.byteSize ?? artifact.byteSize;
+  const limitBytes = useGuildStore((state) => previewLimitBytes(state.settings));
+  const tooLarge = useMemo<ArtifactContent | null>(
+    () =>
+      byteSize > limitBytes
+        ? { kind: "tooLarge", file: { kind: "artifact", projectId, artifactId, ...(version !== undefined ? { version } : {}) }, name: title, byteSize, limitBytes }
+        : null,
+    [byteSize, limitBytes, projectId, artifactId, version, title],
+  );
+  const key = `artifact\0${projectId}\0${artifactId}\0${artifact.sourceRelPath}\0${version ?? artifact.sha256}`;
   const [openedKey, setOpenedKey] = useState<string | null>(null);
   useEffect(() => {
     if (enabled) setOpenedKey(key);
   }, [enabled, key]);
   const load = useSessionStableLoad(
-    enabled || openedKey === key ? key : null,
+    tooLarge === null && (enabled || openedKey === key) ? key : null,
     async (client) => {
-      const { mime, bytes } = await client.readWhiteboardArtifact(artifact.projectId, artifact.artifactId, pastVersion ?? undefined);
+      const { mime, bytes } = await client.readWhiteboardArtifact(projectId, artifactId, version);
       return toLoadedPreview(mime, artifact.sourceRelPath, bytes);
     },
     { dispose: disposeLoadedPreview },
   );
+  if (tooLarge !== null) return tooLarge;
   return load.state === "ready" ? load.value.content : load.state === "failed" ? UNAVAILABLE_CONTENT : LOADING_CONTENT;
 }
 
@@ -378,6 +397,8 @@ export function ArtifactView({
       );
     case "audio":
       return <audio src={content.url} controls className="w-full" />;
+    case "tooLarge":
+      return <TooLargeNote file={content.file} name={content.name} byteSize={content.byteSize} limitBytes={content.limitBytes} />;
     case "unavailable":
       return (
         <p className="rounded-xl border border-dashed border-gold/50 bg-vellum/45 px-2.5 py-2 text-[12px] leading-snug text-ink-muted">
@@ -487,7 +508,8 @@ export function ArtifactPreviewBox({
     });
 
   // Audio has nothing to enlarge; a video plays in one place at a time, so the inline player steps aside.
-  const canExpand = showExpandButton && content.kind !== "loading" && content.kind !== "unavailable" && content.kind !== "audio";
+  const canExpand =
+    showExpandButton && content.kind !== "loading" && content.kind !== "unavailable" && content.kind !== "tooLarge" && content.kind !== "audio";
   const expandButton = canExpand ? (
     <GuildButton
       size="xs"

@@ -320,7 +320,7 @@ export const zhCNCampus = {
   "whiteboard.quests.editor.attach": "上传文件作为产物附件",
   "whiteboard.quests.editor.attachUnavailable": "上传文件需要桌面端或远程桌面连接。",
   "whiteboard.quests.editor.uploading": "正在上传…",
-  "whiteboard.quests.editor.fileTooLarge": "{name} 超过 10 MB 大小限制。",
+  "whiteboard.quests.editor.fileTooLarge": "{name} 超过 {max} MB。",
   "whiteboard.quests.bulkStatusHint": "修改状态（将同步应用到已选的 {count} 项任务）",
   "whiteboard.quests.bulkAssigneeHint": "修改负责人（将同步应用到已选的 {count} 项任务）",
   "whiteboard.quests.editor.descriptionFull": "任务详情剩余字数不足，无法插入 {name} 的附件链接。",

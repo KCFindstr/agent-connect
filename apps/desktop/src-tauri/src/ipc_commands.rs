@@ -38,6 +38,7 @@ use acr_core::management::{
     RestoreSeatRequest, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest,
 };
 use acr_core::policy::{DeviceGrant, PromptQueueOutcome, QueuedPrompt, UpdateQueuedPrompt};
+use acr_daemon::downloads::{FileSource, SaveFileOutcome};
 use acr_daemon::file_mentions::{ProjectFiles, SearchProjectFiles};
 
 #[derive(Debug, Clone, Serialize)]
@@ -2019,6 +2020,65 @@ pub async fn read_workspace_file(
         )
         .await
         .map_err(|error| error.to_wire_rejection())
+}
+
+/// The bytes of a picture, video or audio file that a viewer shows.
+#[tauri::command]
+pub async fn read_file_content(
+    daemon: State<'_, DaemonHandle>,
+    source: FileSource,
+) -> Result<tauri::ipc::Response, CoreRejection> {
+    let (mime, bytes) = daemon
+        .read_file_content(&Principal::Desktop, &source)
+        .await
+        .map_err(|error| error.to_wire_rejection())?;
+    Ok(mime_framed(&mime, &bytes))
+}
+
+/// Asks where to save a copy of a file, then writes it there.
+#[tauri::command]
+pub async fn save_file(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    source: FileSource,
+) -> Result<SaveFileOutcome, CoreRejection> {
+    use acr_core::error::CoreError;
+    use tauri_plugin_dialog::DialogExt;
+
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
+    let info = daemon
+        .download_info(&Principal::Desktop, &source)
+        .await
+        .map_err(|error| error.to_wire_rejection())?;
+    if info.byte_size > info.limit_bytes {
+        return Ok(SaveFileOutcome::TooLarge {
+            byte_size: info.byte_size,
+            limit_bytes: info.limit_bytes,
+        });
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_file_name(info.name)
+        .save_file(move |path| {
+            let _ = sender.send(path);
+        });
+    let storage = |message: String| CoreError::Storage(message).to_wire_rejection();
+    let Some(target) = receiver.await.map_err(|error| storage(error.to_string()))? else {
+        return Ok(SaveFileOutcome::Cancelled);
+    };
+    let target = target
+        .into_path()
+        .map_err(|error| storage(error.to_string()))?;
+    let path = target.to_string_lossy().into_owned();
+    daemon
+        .save_file(&source, target)
+        .await
+        .map_err(|error| error.to_wire_rejection())?;
+    Ok(SaveFileOutcome::Saved { path })
 }
 
 #[tauri::command]

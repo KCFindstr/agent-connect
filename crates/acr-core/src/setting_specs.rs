@@ -1184,6 +1184,28 @@ fn build_setting_catalog() -> Vec<SettingSpec> {
     );
     s.push(
         SpecBuilder::new(
+            "limits.previewMb",
+            None,
+            SettingKind::Number,
+            SettingValue::int(8),
+            SettingApplies::Now,
+        )
+        .range(2.0, 128.0, 2.0)
+        .build(),
+    );
+    s.push(
+        SpecBuilder::new(
+            "limits.downloadMb",
+            None,
+            SettingKind::Number,
+            SettingValue::int(128),
+            SettingApplies::Now,
+        )
+        .range(2.0, 4096.0, 2.0)
+        .build(),
+    );
+    s.push(
+        SpecBuilder::new(
             "limits.toolOutputKb",
             None,
             SettingKind::Number,

@@ -6,6 +6,8 @@
 import { MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
 import type { WorkspaceFileView } from "@acr/shared-types";
 
+import { base64ToBytes } from "./richMedia";
+
 export type DocumentPreviewKind = "markdown" | "html" | "svg" | "image" | "video" | "audio" | "text";
 
 /** Rendered preview or line-numbered source. */
@@ -80,8 +82,9 @@ export type WorkspaceFilePreview =
   /** `renderable` is false when the source was cut short or is over the inline preview limit. */
   | { kind: "html" | "svg"; text: string; renderable: boolean }
   | { kind: "text"; text: string }
-  | { kind: "image" | "video" | "audio"; base64: string }
-  | { kind: "tooLarge"; media: "image" | "video" | "audio" }
+  | { kind: "image" | "video" | "audio"; bytes: Uint8Array }
+  /** A picture, video or sound over the preview limit. */
+  | { kind: "tooLarge" }
   | { kind: "binary" };
 
 /**
@@ -102,11 +105,23 @@ export async function readFileForPreview(path: string, read: (maxBytes: number |
   return whole !== undefined && file.byteSize <= whole ? read(whole) : file;
 }
 
+/**
+ * The bytes of a picture, video or sound of up to `maxBytes`: small ones came with `file`, larger ones are read on
+ * their own. `null` for any other file and above the limit.
+ */
+export async function readMediaBytes(file: WorkspaceFileView, maxBytes: number, readRest: () => Promise<{ bytes: Uint8Array }>): Promise<Uint8Array | null> {
+  const kind = classifyDocumentPreview(file.mimeType, file.relPath);
+  if (file.isDirectory === true || !file.binary || (kind !== "image" && kind !== "video" && kind !== "audio")) return null;
+  if (file.base64 !== undefined && !file.truncated) return base64ToBytes(file.base64);
+  return file.byteSize <= maxBytes ? (await readRest()).bytes : null;
+}
+
 function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
 
-export function classifyWorkspaceFile(file: WorkspaceFileView): WorkspaceFilePreview {
+/** `media` is what `readMediaBytes` read. */
+export function classifyWorkspaceFile(file: WorkspaceFileView, media: Uint8Array | null = null): WorkspaceFilePreview {
   if (file.isDirectory === true) return { kind: "directory" };
   const kind = classifyDocumentPreview(file.mimeType, file.relPath);
   if (!file.binary && file.text !== undefined) {
@@ -117,7 +132,7 @@ export function classifyWorkspaceFile(file: WorkspaceFileView): WorkspaceFilePre
     return { kind: "text", text };
   }
   if (kind === "image" || kind === "video" || kind === "audio") {
-    return file.base64 !== undefined && !file.truncated ? { kind, base64: file.base64 } : { kind: "tooLarge", media: kind };
+    return media !== null ? { kind, bytes: media } : { kind: "tooLarge" };
   }
   return { kind: "binary" };
 }

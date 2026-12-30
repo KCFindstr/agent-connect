@@ -702,6 +702,11 @@ export function createTauriClient(): DaemonClient {
       }
       return view;
     },
+    readFileContent: async (source) => splitMimePayload(new Uint8Array(await invokeFenced("read_file_content", { source }))),
+    downloadFile: async (source) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("save_file", { expectedDaemonEpoch, source }, expectedDaemonEpoch);
+    },
     checkWorkspacePaths: async (projectId, relPaths, seatId) => {
       if (relPaths.length === 0) return [];
       if (relPaths.length > MAX_CHECK_WORKSPACE_PATHS) {
@@ -810,7 +815,7 @@ export function createTauriClient(): DaemonClient {
       const expectedDaemonEpoch = await epoch();
       const raw = await invokeFenced("read_prompt_attachment", { expectedDaemonEpoch, attachmentId }, expectedDaemonEpoch);
       const { mime, bytes } = splitMimePayload(new Uint8Array(raw));
-      if (!isAttachmentMime(mime) || bytes.length > 25 * 1024 * 1024) {
+      if (!isAttachmentMime(mime)) {
         throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed binary attachment response");
       }
       return { mime, bytes };

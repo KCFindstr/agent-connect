@@ -12,6 +12,7 @@ import { useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { rejectionMessage, toDaemonClientError } from "../../services";
+import { previewLimitBytes } from "../../services/fileLimits";
 import { useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { GuildButton, GuildModal, pushToast } from "../../ui";
@@ -50,16 +51,23 @@ function usePromptAttachmentContent(
   attachmentId: string | undefined,
   name: string,
   mimeHint: string | undefined,
+  sizeBytes: number | undefined,
   enabled: boolean,
 ): { content: ArtifactContent; resolvedMime: string | null; byteSize: number | null } {
+  const limitBytes = useGuildStore((state) => previewLimitBytes(state.settings));
+  const tooLarge = sizeBytes !== undefined && sizeBytes > limitBytes;
   const load = useSessionStableLoad(
-    enabled && attachmentId ? `attachment\0${attachmentId}\0${name}\0${mimeHint ?? ""}` : null,
+    enabled && attachmentId && !tooLarge ? `attachment\0${attachmentId}\0${name}\0${mimeHint ?? ""}` : null,
     async (client) => {
       const { mime, bytes } = await client.readPromptAttachment(attachmentId ?? "");
       return toLoadedPreview(mime || mimeHint || "application/octet-stream", name, bytes);
     },
     { dispose: disposeLoadedPreview },
   );
+  if (attachmentId && tooLarge) {
+    const file = { kind: "attachment", attachmentId } as const;
+    return { content: { kind: "tooLarge", file, name, byteSize: sizeBytes, limitBytes }, resolvedMime: mimeHint ?? null, byteSize: sizeBytes };
+  }
   if (load.state === "ready") {
     return { content: load.value.content, resolvedMime: load.value.mime, byteSize: load.value.byteSize };
   }
@@ -142,6 +150,7 @@ export function PromptAttachmentViewerPane({ tab }: { tab: WorkbenchTab }): Reac
     attachmentId,
     title,
     tab.attachmentMime,
+    tab.attachmentSizeBytes,
     Boolean(attachmentId),
   );
   const [mode, setMode] = useState<HtmlViewMode>("rendered");
@@ -237,6 +246,7 @@ export function PromptAttachmentPreviewModal({
     attachment.attachmentId,
     attachment.name,
     attachment.mime,
+    attachment.sizeBytes,
     open,
   );
   const [mode, setMode] = useState<HtmlViewMode>("rendered");

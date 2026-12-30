@@ -46,6 +46,15 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+/// Where a page downloads `source` from, or asks about it first.
+fn download_uri(source: &Value, check: bool) -> String {
+    format!(
+        "/api/v1/downloads?source={}{}",
+        percent_encode(&source.to_string()),
+        if check { "&check=true" } else { "" }
+    )
+}
+
 async fn read_json(resp: axum::response::Response) -> Value {
     let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
@@ -183,6 +192,22 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
             &format!(
                 "/api/v1/projects/{}/files/read?relPath=README.md",
                 created.id
+            ),
+            Body::empty(),
+        ),
+        (
+            Method::GET,
+            &download_uri(
+                &json!({ "kind": "file", "projectId": created.id, "path": "README.md" }),
+                false,
+            ),
+            Body::empty(),
+        ),
+        (
+            Method::GET,
+            &download_uri(
+                &json!({ "kind": "artifact", "projectId": created.id, "artifactId": "art-1" }),
+                true,
             ),
             Body::empty(),
         ),
@@ -371,6 +396,101 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
         StatusCode::FORBIDDEN,
         "ACR data_dir/vault.json must be blocked for Remote PC"
     );
+
+    // 4b. Downloads: whole files of any type with their name, under the same access rules as reading,
+    //     and only up to the download limit.
+    let get = |uri: String| {
+        let request = req_for(Method::GET, &uri)
+            .header(header::COOKIE, &desktop_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+    let video: Vec<u8> = (0..700_001u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(project_dir.join("片段 1.mp4"), &video).unwrap();
+    let video_source =
+        json!({ "kind": "file", "projectId": created.id, "seatId": null, "path": "片段 1.mp4" });
+    let info = get(download_uri(&video_source, true)).await;
+    assert_eq!(info.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(info).await,
+        json!({ "name": "片段 1.mp4", "byteSize": video.len(), "limitBytes": 128u64 << 20 })
+    );
+    let file = get(download_uri(&video_source, false)).await;
+    assert_eq!(file.status(), StatusCode::OK);
+    assert_eq!(
+        file.headers()[header::CONTENT_LENGTH],
+        video.len().to_string()
+    );
+    assert_eq!(
+        file.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"__ 1.mp4\"; filename*=UTF-8''%E7%89%87%E6%AE%B5%201.mp4"
+    );
+    assert_eq!(file.headers()["x-acr-attachment-mime"], "video/mp4");
+    assert_eq!(to_bytes(file.into_body(), usize::MAX).await.unwrap(), video);
+
+    let artifact = daemon
+        .pin_uploaded_artifact(
+            &Principal::Desktop,
+            &created.id,
+            "report.zip",
+            None,
+            b"PK\x03\x04 report".to_vec(),
+            None,
+        )
+        .await
+        .unwrap();
+    let artifact_source = json!({ "kind": "artifact", "projectId": created.id, "artifactId": artifact.artifact_id });
+    let file = get(download_uri(&artifact_source, false)).await;
+    assert_eq!(file.status(), StatusCode::OK);
+    assert!(file.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .contains("filename=\"report.zip\""));
+    assert_eq!(
+        to_bytes(file.into_body(), usize::MAX).await.unwrap(),
+        b"PK\x03\x04 report".as_slice()
+    );
+
+    for blocked in [&sensitive_file, &ipc_token_file, &vault_file] {
+        for check in [true, false] {
+            let source = json!({ "kind": "file", "projectId": created.id, "path": blocked });
+            let refused = get(download_uri(&source, check)).await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{blocked:?}");
+        }
+    }
+    let unknown = get("/api/v1/downloads?source=README.md".into()).await;
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+
+    daemon
+        .patch_settings(
+            &Principal::Desktop,
+            acr_core::setting_specs::PatchSettingsRequest {
+                harness: None,
+                set: [(
+                    "limits.downloadMb".into(),
+                    acr_core::setting_specs::SettingValue::int(2),
+                )]
+                .into(),
+                reset: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::File::create(project_dir.join("huge.bin"))
+        .unwrap()
+        .set_len((2 << 20) + 1)
+        .unwrap();
+    let huge = json!({ "kind": "file", "projectId": created.id, "path": "huge.bin" });
+    let info = read_json(get(download_uri(&huge, true)).await).await;
+    assert_eq!(info["byteSize"], json!((2u64 << 20) + 1));
+    assert_eq!(info["limitBytes"], json!(2u64 << 20));
+    assert_eq!(
+        get(download_uri(&huge, false)).await.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    std::fs::remove_file(project_dir.join("huge.bin")).unwrap();
 
     // 5. Inline HTML preview creation & confined artifact-frame serving.
     let preview_create = router

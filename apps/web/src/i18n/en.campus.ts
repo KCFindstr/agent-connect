@@ -318,7 +318,7 @@ export const enCampus = {
   "whiteboard.quests.editor.attach": "Attach file as artifact",
   "whiteboard.quests.editor.attachUnavailable": "File upload requires Desktop or Remote PC access.",
   "whiteboard.quests.editor.uploading": "Uploading…",
-  "whiteboard.quests.editor.fileTooLarge": "{name} exceeds the 10 MB limit.",
+  "whiteboard.quests.editor.fileTooLarge": "{name} is larger than {max} MB.",
   "whiteboard.quests.editor.descriptionFull": "Not enough space left in the description to insert the link for {name}.",
   "whiteboard.quests.editor.dropHint": "Drop files to attach as artifacts",
   "whiteboard.quests.bulkStatusHint": "Change status (applies to {count} selected quests)",

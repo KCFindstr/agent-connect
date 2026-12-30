@@ -6,6 +6,7 @@ import { DEMO_SETTING_SPECS } from "../../services/demo/settingSpecs";
 import { DEVICE_PREF_SPECS, parseDevicePrefs } from "../../stores/devicePrefs";
 import { withPatchedOptions } from "../../stores/guild/adminActions";
 import { clampSettingNumber, normalizeSettingValue, stepSettingNumber } from "../../stores/settingValues";
+import { freeCut, moveCut } from "../../ui/lib/zoneCuts";
 import { BOUND_ROWS } from "./boundRows";
 import { CUSTOM_ROWS } from "./customRows";
 import { withProgram } from "./listControls";
@@ -38,7 +39,7 @@ export function runSettingsLayoutTests(): { passed: number } {
     for (const page of ALL_SETTINGS_PAGES) {
       for (const section of page.sections) assert(new Set(section.rows).size === section.rows.length, `${page.id} repeats a row`);
     }
-    const placed = new Set(rows);
+    const placed = new Set(rows.flatMap((row) => [row, ...(CUSTOM_ROWS[row]?.edits ?? [])]));
     for (const key of [...daemon.keys(), ...Object.keys(DEVICE_PREF_SPECS)]) assert(placed.has(key), `${key} is on no page`);
     for (const key of [...Object.keys(SETTING_UNITS), ...Object.keys(SETTING_SHOWN_WHEN)]) assert(placed.has(key), `${key} is described but on no page`);
     passed += 1;
@@ -100,6 +101,18 @@ export function runSettingsLayoutTests(): { passed: number } {
   {
     assert(withProgram("", "C:/Tools/code.exe") === "C:/Tools/code.exe", "the first pick stands alone");
     assert(withProgram('"C:/Old Apps/a.exe" -n {path}', "C:/New Apps/b.exe") === '"C:/New Apps/b.exe" -n {path}', "quotes follow the spaces");
+    passed += 1;
+  }
+
+  // 8. Two handles on one bar meet but never pass, and of two in one place the free one follows the drag.
+  {
+    const same = (actual: readonly number[], expected: readonly number[], message: string): void => assert(actual.join() === expected.join(), `${message}: ${actual.join()}`);
+    same(moveCut([3, 7], 0, 9, 1, 7), [7, 7], "the lower handle stops at the upper one");
+    same(moveCut([3, 7], 1, 1, 1, 12), [3, 3], "the upper handle stops at the lower one");
+    same(moveCut([3, 11], 0, 9, 1, 7), [7, 11], "a handle stops at its own end");
+    same(moveCut([3, 7], 0, -4, 1, 7), [1, 7], "and at the start of the bar");
+    assert(freeCut([7, 7], 0, 9) === 1 && freeCut([7, 7], 1, 5) === 0, "of two in one place, the one with room moves");
+    assert(freeCut([3, 7], 0, 9) === 0 && freeCut([3, 7], 1, 2) === 1, "a handle that stands alone moves itself");
     passed += 1;
   }
   return { passed };

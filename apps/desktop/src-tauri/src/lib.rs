@@ -268,6 +268,8 @@ pub fn run() {
             ipc_commands::set_artifact_pinned,
             ipc_commands::list_artifact_versions,
             ipc_commands::read_workspace_file,
+            ipc_commands::read_file_content,
+            ipc_commands::save_file,
             ipc_commands::check_workspace_paths,
             ipc_commands::pin_generated_artifact,
             ipc_commands::pin_uploaded_artifact,

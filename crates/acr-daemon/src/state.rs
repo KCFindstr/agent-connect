@@ -284,17 +284,21 @@ pub enum WorkspacePathMode {
 }
 
 #[derive(Debug, Clone)]
-struct DesktopFileTarget {
-    root: PathBuf,
-    rel_path: String,
-    enforce_remote_host_blocklist: bool,
+pub(crate) struct DesktopFileTarget {
+    pub(crate) root: PathBuf,
+    pub(crate) rel_path: String,
+    pub(crate) enforce_remote_host_blocklist: bool,
 }
 
 /// MIME type reported for a folder in a `WorkspaceFileView`.
 const WORKSPACE_DIRECTORY_MIME: &str = "inode/directory";
 
-/// Images, video and audio that viewers play from bytes share the pinned-artifact byte budget;
-/// text-like media (SVG) stays on the text budget.
+/// Media up to this size comes inside a `WorkspaceFileView`. Larger media would take several copies of
+/// base64 text in memory, so viewers read it as plain bytes ([`DaemonHandle::read_file_content`]).
+const MAX_INLINE_MEDIA_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Images, video and audio that viewers play from bytes have their own budget; text-like media (SVG)
+/// stays on the text budget.
 fn is_previewable_media_mime(mime: &str) -> bool {
     let base = mime
         .split(';')
@@ -652,6 +656,28 @@ impl DaemonHandle {
             .ok()
             .map(|s| s.effective_u64("limits.artifactMb", None).clamp(5, 100) * 1024 * 1024)
             .unwrap_or(MAX_UPLOADED_ARTIFACT_BYTES)
+    }
+
+    /// Largest picture, video or audio file a viewer shows (`limits.previewMb`), in bytes.
+    pub async fn configured_preview_limit_bytes(&self) -> u64 {
+        self.store
+            .load_guild_settings()
+            .await
+            .map_or(8, |s| s.effective_u64("limits.previewMb", None).clamp(2, 128))
+            * 1024
+            * 1024
+    }
+
+    /// Largest file that can be downloaded (`limits.downloadMb`), in bytes.
+    pub async fn configured_download_limit_bytes(&self) -> u64 {
+        self.store
+            .load_guild_settings()
+            .await
+            .map_or(128, |s| {
+                s.effective_u64("limits.downloadMb", None).clamp(2, 4096)
+            })
+            * 1024
+            * 1024
     }
 
     /// Starts the supervised durable operation dispatch worker and tracks its join handle (P0-01, P1-17).
@@ -2877,7 +2903,7 @@ impl DaemonHandle {
 
     /// Resolves file viewer targets. Raw reads for HTML subresources and project artifacts use the
     /// workspace root directly, so they cannot use this desktop-only absolute path branch.
-    async fn resolve_desktop_file_target(
+    pub(crate) async fn resolve_desktop_file_target(
         &self,
         principal: &Principal,
         project_id: &ProjectId,
@@ -2971,7 +2997,8 @@ impl DaemonHandle {
     }
 
     /// Reads a workspace file or an explicit desktop file path into a text/binary `WorkspaceFileView`,
-    /// returning `truncated: true` cleanly when the file exceeds `max_bytes`.
+    /// returning `truncated: true` cleanly when the file exceeds `max_bytes`. Media over
+    /// `MAX_INLINE_MEDIA_BYTES` comes back that way too, without its bytes.
     pub async fn read_workspace_file(
         &self,
         principal: &Principal,
@@ -2994,10 +3021,10 @@ impl DaemonHandle {
             .as_ref()
             .map(|s| s.effective_u64("limits.previewKb", None).clamp(128, 4096) * 1024)
             .unwrap_or(DEFAULT_WORKSPACE_FILE_BYTES);
-        let media_cap = settings
-            .as_ref()
-            .map(|s| s.effective_u64("limits.artifactMb", None).clamp(5, 100) * 1024 * 1024)
-            .unwrap_or(MAX_PINNED_ARTIFACT_BYTES);
+        let media_cap = self
+            .configured_preview_limit_bytes()
+            .await
+            .min(MAX_INLINE_MEDIA_BYTES);
         let default_cap = if is_previewable_media_mime(&path_mime) {
             media_cap
         } else {
@@ -5736,7 +5763,48 @@ mod acp_control_command_tests {
         let text_view = read("notes.txt").await;
         assert!(text_view.truncated, "text stays on the small text budget");
         let huge = read("huge.webm").await;
-        assert!(huge.truncated && huge.base64.is_none(), "media over the budget is not sent");
+        assert!(huge.truncated && huge.base64.is_none(), "larger media is not sent as text");
+        assert_eq!(huge.byte_size as usize, oversized_video.len());
+
+        // Its viewer reads the bytes themselves, up to the preview limit.
+        let content = |name: &str| crate::downloads::FileSource::File {
+            project_id: project.clone(),
+            seat_id: None,
+            path: outside_dir.join(name).to_string_lossy().into_owned(),
+        };
+        let refused = daemon
+            .read_file_content(&Principal::Desktop, &content("huge.webm"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_wire_rejection().code,
+            RejectionCode::AttachmentTooLarge
+        );
+        daemon
+            .patch_settings(
+                &Principal::Desktop,
+                acr_core::setting_specs::PatchSettingsRequest {
+                    harness: None,
+                    set: [(
+                        "limits.previewMb".into(),
+                        acr_core::setting_specs::SettingValue::int(16),
+                    )]
+                    .into(),
+                    reset: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let (mime, bytes) = daemon
+            .read_file_content(&Principal::Desktop, &content("huge.webm"))
+            .await
+            .unwrap();
+        assert_eq!(mime, "video/webm");
+        assert!(bytes == oversized_video);
+        assert!(
+            read("huge.webm").await.base64.is_none(),
+            "a higher limit still sends larger media on its own"
+        );
 
         let _ = std::fs::remove_dir_all(&outside_dir);
     }

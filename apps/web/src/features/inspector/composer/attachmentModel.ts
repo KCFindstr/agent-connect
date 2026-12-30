@@ -1,11 +1,7 @@
 /** Pure rules for files in a prompt: what can be added, how it reaches the CLI, and which mentioned files the draft still names. */
 import type { AttachmentHandover, AttachmentKind, PromptAttachment, PromptOptions } from "@acr/shared-types";
 
-export const MAX_FILES = 20;
-export const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
-export const MAX_FILE_BYTES = 25 * 1024 * 1024;
-/** Sent through the remote link. */
-export const MAX_FILE_BYTES_REMOTE = 10 * 1024 * 1024;
+import type { AttachmentLimits } from "../../../services/fileLimits";
 import { mentionText, namesFileAt } from "../../../services/mentions";
 
 export interface DraftFile {
@@ -33,14 +29,14 @@ export function guessKind(mime: string, name: string): AttachmentKind {
   return mime.startsWith("text/") || mime === "application/json" ? "text" : "other";
 }
 
-export function sortFiles<T extends { name: string; size: number }>(current: readonly Pick<DraftFile, "sizeBytes" | "state">[], added: readonly T[], maxFile: number): { take: T[]; refused: RefusedFile[] } {
+export function sortFiles<T extends { name: string; size: number }>(current: readonly Pick<DraftFile, "sizeBytes" | "state">[], added: readonly T[], limits: AttachmentLimits): { take: T[]; refused: RefusedFile[] } {
   const live = current.filter(({ state }) => state !== "failed");
   let count = live.length;
   let total = live.reduce((sum, { sizeBytes }) => sum + sizeBytes, 0);
   const take: T[] = [];
   const refused: RefusedFile[] = [];
   for (const file of added) {
-    const reason = file.size === 0 ? "empty" : file.size > maxFile ? "too_large" : count >= MAX_FILES ? "too_many" : total + file.size > MAX_TOTAL_BYTES ? "too_much" : null;
+    const reason = file.size === 0 ? "empty" : file.size > limits.fileBytes ? "too_large" : count >= limits.count ? "too_many" : total + file.size > limits.totalBytes ? "too_much" : null;
     if (reason !== null) {
       refused.push({ name: file.name, reason });
       continue;

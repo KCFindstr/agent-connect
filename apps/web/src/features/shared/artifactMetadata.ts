@@ -14,7 +14,7 @@ export function canOpenArtifactFullscreen(
   content?: ArtifactContent,
 ): boolean {
   if (content) {
-    if (content.kind === "audio" || content.kind === "unavailable") return false;
+    if (content.kind === "audio" || content.kind === "unavailable" || content.kind === "tooLarge") return false;
     if (content.kind !== "loading") return true;
   }
   const mime = normalizeMime(artifact.mimeType);

@@ -18,6 +18,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { DaemonClient } from "../../services";
+import { previewLimitBytes } from "../../services/fileLimits";
 import { useGuildStore } from "../../stores";
 import { useDevicePref } from "../../stores/devicePrefs";
 import { cx } from "../../ui";
@@ -77,9 +78,15 @@ export async function loadWorkspaceFile(
     const whole = mediaBytes(file.mimeType);
     if (file.byteSize <= whole) file = await read(whole);
   }
-  const kind = file.truncated ? null : inlineMediaKind(file.mimeType, "");
-  // SVG may come back as text; inside `<img>` its scripts never run.
-  const bytes = file.base64 !== undefined ? base64ToBytes(file.base64) : file.text !== undefined ? new TextEncoder().encode(file.text) : null;
+  const kind = inlineMediaKind(file.mimeType, "");
+  let bytes: Uint8Array | null = null;
+  if (!file.truncated) {
+    // SVG may come back as text; inside `<img>` its scripts never run.
+    bytes = file.base64 !== undefined ? base64ToBytes(file.base64) : file.text !== undefined ? new TextEncoder().encode(file.text) : null;
+  } else if (kind !== null && file.byteSize <= maxMediaBytes && wholeDocumentBytes(relPath, file.mimeType) === undefined) {
+    // Larger media does not come along with the answer.
+    ({ bytes } = await client.readFileContent({ kind: "file", projectId, ...(seatId ? { seatId } : {}), path: relPath }));
+  }
   return { mime: file.mimeType, byteSize: file.byteSize, folder: file.isDirectory === true, media: toMedia(kind, bytes, file.mimeType) };
 }
 
@@ -149,7 +156,8 @@ function LocalFileEmbed({ label, source, projectId: contextProjectId, seatId, in
   const fileName = pathBasename(relPath ?? artifact?.sourceRelPath ?? "");
   const name = label.trim() || artifact?.title || fileName || artifactId || "";
   const autoLoadMb = useDevicePref("chat.autoLoadMb");
-  const maxMediaBytes = autoLoadMb === null ? null : autoLoadMb * 1024 * 1024;
+  const previewLimit = useGuildStore((state) => previewLimitBytes(state.settings));
+  const maxMediaBytes = autoLoadMb === null ? null : Math.min(autoLoadMb * 1024 * 1024, previewLimit);
 
   // A pinned artifact's type and size are known up front, so only media that fits is ever read.
   const readable =

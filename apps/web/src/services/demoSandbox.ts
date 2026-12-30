@@ -28,6 +28,7 @@ import type {
   OperationAdmissionAck,
   QueuedPrompt,
   FileMention,
+  FileSource,
   SetupState,
   OperationAdmissionRequest,
   ProjectId,
@@ -90,6 +91,7 @@ import { DEMO_EPOCH, POD_CORE, SEAT_ARCHIVIST, SEAT_GEMINI, SEAT_GPT, MINUTE_MS,
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
 import { demoChatHistoryAround, searchDemoHistory } from "./demo/search";
 import { createDemoAttachments, demoAttachmentSupport } from "./demo/attachments";
+import { saveBlob } from "./downloadLink";
 import { createDemoHistory } from "./demo/history";
 import { createDemoSeatManagement, requireManagedDemoSeat } from "./demo/management";
 import { acceptDemoProjectSettingsChange, createDemoPod, inspectDemoProjectTrust, relocateDemoSeat, retireDemoSeat, setDemoProjectTrust, updateDemoProject, shelveDemoProject } from "./demo/podEdits";
@@ -100,6 +102,7 @@ import { DemoScheduler } from "./demo/scheduler";
 import { toFullPayloadView } from "./demo/seedApprovals";
 import { cloneOut, createDemoWorld, relocalizeDemoWorld, syncProjectWorkspaces, type DemoWorld } from "./demo/world";
 import { ClientEventEmitter } from "./emitter";
+import { artifactLimitBytes, attachmentLimits } from "./fileLimits";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
 import { hasDesktopProjectChanges } from "./projectPatch";
 import { randomId } from "./requestId";
@@ -265,7 +268,6 @@ function demoModels(harness: keyof typeof DEMO_MODEL_OPTIONS): HarnessHealth["mo
 const DEMO_FILES = ["README.md", "src", "src/main.ts", "src/config.ts", "docs", "docs/architecture.md", "tests", "tests/smoke.test.ts", "src/chat.ts", "src/composer.ts", "docs/setup.md", "docs/preview.png"];
 
 const MAX_DEMO_GENERATED_ARTIFACT_BYTES = 2 * 1024 * 1024;
-const MAX_DEMO_UPLOADED_ARTIFACT_BYTES = 10 * 1024 * 1024;
 const DEFAULT_DEMO_WORKSPACE_FILE_BYTES = 512 * 1024;
 const MAX_DEMO_WORKSPACE_FILE_BYTES = 5 * 1024 * 1024;
 const DEMO_1X1_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/D1sAAAAASUVORK5CYII=";
@@ -824,7 +826,43 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
   const draftFiles = createDemoAttachments((id) =>
     [...prompts.values()].some(({ record }) => record.attachments.some((file) => file.attachmentId === id)) ||
     Object.values(world.chat).some((entries) =>
-      entries.some((entry) => entry.attachments?.some((file) => file.attachmentId === id))));
+      entries.some((entry) => entry.attachments?.some((file) => file.attachmentId === id))),
+  () => attachmentLimits(world.settings, false));
+  const readWhiteboardArtifact: DaemonClient["readWhiteboardArtifact"] = (projectId, artifactId, version) => {
+    if (version !== undefined) {
+      const latest = findArtifact(projectId, artifactId)?.version ?? 1;
+      if (!Number.isInteger(version) || version < 1 || version > latest) {
+        return Promise.reject(new DaemonClientError("NOT_FOUND", `Artifact \`${artifactId}\` has no version ${version}`));
+      }
+    }
+    const generated = generatedArtifacts.get(artifactId);
+    if (generated) {
+      if (generated.projectId !== projectId) {
+        return Promise.reject(new DaemonClientError("CROSS_PROJECT_DENIED", `Artifact \`${artifactId}\` belongs to another project`));
+      }
+      return Promise.resolve({ mime: generated.mime, bytes: generated.bytes.slice() });
+    }
+    return readDemoArtifact(artifactId, useLocaleStore.getState().locale);
+  };
+  const readFileContent: DaemonClient["readFileContent"] = async (source) => {
+    if (source.kind === "attachment") return draftFiles.read(source.attachmentId);
+    if (preview !== undefined) return unsupported("the demo", "Reading a file");
+    if (source.kind === "artifact") return readWhiteboardArtifact(source.projectId, source.artifactId, source.version);
+    const entry = DEMO_WORKSPACE_FILES.get(normalizeDemoRelPath(source.path) ?? "");
+    if (!entry) throw new DaemonClientError("NOT_FOUND", `Workspace file not found: ${source.path}`);
+    return {
+      mime: entry.mimeType,
+      bytes: entry.binary
+        ? Uint8Array.from(atob(entry.base64 ?? ""), (char) => char.charCodeAt(0))
+        : new TextEncoder().encode(entry.text ?? ""),
+    };
+  };
+  const demoFileName = (source: FileSource): string => {
+    if (source.kind === "attachment") return draftFiles.nameOf(source.attachmentId);
+    if (source.kind === "file") return source.path.split(/[\\/]/).at(-1) || "file";
+    const artifact = findArtifact(source.projectId, source.artifactId);
+    return artifact?.sourceRelPath.split("/").at(-1) || artifact?.title || "artifact";
+  };
   const pickPromptFiles: DaemonClient["pickPromptFiles"] = (target) => respond(() => {
     const inWorkspace = target !== null && world.snapshot.projects.some((project) => project.id === target.projectId) &&
       (target.seatId === null || world.snapshot.seats.some((seat) => seat.seatId === target.seatId && seat.projectId === target.projectId));
@@ -1671,22 +1709,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           hasMore,
         };
       }),
-    readWhiteboardArtifact: (projectId, artifactId, version) => {
-      if (version !== undefined) {
-        const latest = findArtifact(projectId, artifactId)?.version ?? 1;
-        if (!Number.isInteger(version) || version < 1 || version > latest) {
-          return Promise.reject(new DaemonClientError("NOT_FOUND", `Artifact \`${artifactId}\` has no version ${version}`));
-        }
-      }
-      const generated = generatedArtifacts.get(artifactId);
-      if (generated) {
-        if (generated.projectId !== projectId) {
-          return Promise.reject(new DaemonClientError("CROSS_PROJECT_DENIED", `Artifact \`${artifactId}\` belongs to another project`));
-        }
-        return Promise.resolve({ mime: generated.mime, bytes: generated.bytes.slice() });
-      }
-      return readDemoArtifact(artifactId, useLocaleStore.getState().locale);
-    },
+    readWhiteboardArtifact,
     readWorkspaceFile: (projectId, relPath, options) =>
       respond((): WorkspaceFileView => {
         if (preview !== undefined) {
@@ -1743,6 +1766,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           text: sliced.text,
         };
       }),
+    readFileContent,
+    downloadFile: async (source) => {
+      const { mime, bytes } = await readFileContent(source);
+      saveBlob(new Blob([new Uint8Array(bytes)], { type: mime }), demoFileName(source));
+      return { state: "started" };
+    },
     checkWorkspacePaths: (projectId, relPaths, seatId) =>
       respond(() => {
         if (preview !== undefined) return [];
@@ -1863,8 +1892,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         } catch {
           throw new DaemonClientError("INVALID_INPUT", "Invalid base64 artifact payload");
         }
-        if (binary.length > MAX_DEMO_UPLOADED_ARTIFACT_BYTES) {
-          throw new DaemonClientError("INVALID_INPUT", `Uploaded artifact exceeds ${MAX_DEMO_UPLOADED_ARTIFACT_BYTES} bytes`);
+        const maxBytes = artifactLimitBytes(world.settings);
+        if (binary.length > maxBytes) {
+          throw new DaemonClientError("INVALID_INPUT", `Uploaded artifact exceeds ${maxBytes} bytes`);
         }
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i += 1) {

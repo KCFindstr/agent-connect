@@ -168,9 +168,17 @@ function ExistingRow({ row }: { row: BoundRow }): ReactElement {
 function OwnRow({ row, harness }: { row: Extract<CustomRow, { Tile?: undefined }>; harness: HarnessKind | null }): ReactElement {
   const { t } = useI18n();
   const id = useId();
-  const { label, hint, wide, Control } = row;
+  const { label, hint, wide, Control, edits = [] } = row;
+  const changed = useGuildStore((state) => state.capabilities.settingsEdit && edits.some((key) => storedSettingValue(state.settings, key, null) !== undefined));
+  const patchSettings = useGuildStore((state) => state.patchSettings);
   return (
-    <SettingRow htmlFor={wide ? undefined : id} label={t(label)} hint={hint === undefined ? null : t(hint)} wide={wide}>
+    <SettingRow
+      htmlFor={wide ? undefined : id}
+      label={t(label)}
+      hint={hint === undefined ? null : t(hint)}
+      wide={wide}
+      onReset={changed ? () => void patchSettings({ harness: null, reset: [...edits] }) : null}
+    >
       <Control id={id} harness={harness} />
     </SettingRow>
   );
@@ -179,7 +187,7 @@ function OwnRow({ row, harness }: { row: Extract<CustomRow, { Tile?: undefined }
 /** A daemon setting on a CLI's page is that CLI's own; elsewhere it is the guild's. */
 export function isSettingShown(name: string, context: RowContext, settings: GuildSettings | null): boolean {
   const custom = CUSTOM_ROWS[name];
-  if (custom) return custom.shown?.(context) ?? true;
+  if (custom) return (custom.edits ?? []).every((key) => findSettingSpec(context.specs, key, null) !== null) && (custom.shown?.(context) ?? true);
   const bound = BOUND_ROWS[name];
   if (bound) return bound.shown?.(context) ?? true;
   if (isDevicePrefKey(name)) return true;
@@ -198,7 +206,7 @@ export function isTile(name: string, { specs, harness }: Pick<RowContext, "specs
 /** The words search looks through for one setting. */
 export function settingSearchText(t: TranslateFn, name: string): string {
   const custom = CUSTOM_ROWS[name];
-  if (custom) return [t(custom.label), custom.hint === undefined ? "" : t(custom.hint)].join(" ");
+  if (custom) return [t(custom.label), custom.hint === undefined ? "" : t(custom.hint), ...(custom.edits ?? [])].join(" ");
   const bound = BOUND_ROWS[name];
   if (bound) return t(bound.label);
   return [settingLabel(t, name), settingHint(t, name) ?? "", name].join(" ");

@@ -158,6 +158,7 @@
     min-width: 0;
     place-items: center;
     overflow: hidden;
+    color: var(--tone-on);
     background: linear-gradient(180deg, var(--tone-hi), var(--tone) 60%, var(--tone-deep));
     opacity: 0.88;
   }

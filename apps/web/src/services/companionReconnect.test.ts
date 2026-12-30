@@ -46,16 +46,25 @@ class FakeSocket {
 
 export async function runCompanionReconnectTests(): Promise<{ passed: number }> {
   let passed = 0;
-  const names = ["window", "WebSocket", "fetch"] as const;
+  const names = ["window", "WebSocket", "fetch", "document"] as const;
   const before = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
   let releaseArtifact = (): void => undefined;
   let releaseUpload = (): void => undefined;
+  let downloadSize = 0;
+  const saved: string[] = [];
+  const link = { href: "", download: "", rel: "", remove: () => undefined, click: () => saved.push(`${link.download} ${link.href}`) };
   const reply = (body: BodyInit, headers: Record<string, string>): Response =>
     new Response(body, { status: 200, headers: { "x-acr-daemon-epoch": String(EPOCH), ...headers } });
   const values: Record<(typeof names)[number], unknown> = {
     window: { location: { protocol: "https:", hostname: "guild.example", origin: "https://guild.example" }, addEventListener: () => undefined, removeEventListener: () => undefined },
     WebSocket: FakeSocket,
+    document: { createElement: () => link, body: { appendChild: () => undefined }, addEventListener: () => undefined, removeEventListener: () => undefined },
     fetch: async (url: string) => {
+      if (url.includes("/downloads?")) {
+        return url.includes("check=true")
+          ? reply(JSON.stringify({ name: "clip.mp4", byteSize: downloadSize, limitBytes: 100 }), { "content-type": "application/json" })
+          : reply(new Uint8Array(3), { "x-acr-attachment-mime": "video/mp4" });
+      }
       if (url.endsWith("/auth/session")) return reply(JSON.stringify({ deviceId: "ipad", csrfToken: "key", expiresAt: "2026-12-11T00:00:00Z" }), {});
       if (url.endsWith("/attachments")) {
         await new Promise<void>((resolve) => {
@@ -130,6 +139,26 @@ export async function runCompanionReconnectTests(): Promise<{ passed: number }> 
       assert(outcome === "file-1", `the file is added although the socket dropped (${outcome})`);
       client.dispose();
       clearCompanionSession();
+      passed += 1;
+    }
+
+    // 4. A download is asked about first, then left to the browser; one over the limit is not started.
+    {
+      const client = createCompanionClient();
+      await client.getCampusSnapshot();
+      const file = { kind: "file", projectId: "pod-1", path: "out/片头 clip.mp4" } as const;
+      downloadSize = 101;
+      const refused = await client.downloadFile(file);
+      assert(refused.state === "too_large" && refused.limitBytes === 100 && saved.join() === "", "a file over the limit is not downloaded");
+      downloadSize = 100;
+      const started = await client.downloadFile(file);
+      const [name, href] = saved[0]?.split(" ") ?? [];
+      const asked = new URL(href ?? "", "https://guild.example");
+      assert(started.state === "started" && saved.length === 1 && name === "clip.mp4", "the browser downloads it");
+      assert(asked.pathname === "/api/v1/downloads" && asked.searchParams.get("source") === JSON.stringify(file) && !asked.searchParams.has("check"), "the link names the file");
+      const read = await client.readFileContent(file);
+      assert(read.mime === "video/mp4" && read.bytes.length === 3, "a preview reads the same file");
+      client.dispose();
       passed += 1;
     }
   } finally {

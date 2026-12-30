@@ -25,6 +25,8 @@ import type {
   CliEnvVar,
   DevLogPage,
   DevLogQuery,
+  FileSource,
+  SaveFileOutcome,
   PatchSettingsRequest,
   QuotaResets,
   SettingSpec,
@@ -486,6 +488,9 @@ export interface PromptCalls {
   openPromptAttachment(attachmentId: string): Promise<void>;
 }
 
+/** `started`: the browser took the download over and shows how it goes. */
+export type DownloadOutcome = SaveFileOutcome | { state: "started" };
+
 export interface ActionCalls {
   listProjectActions(projectId: ProjectId): Promise<ProjectAction[]>;
   saveProjectAction(action: SaveProjectAction): Promise<ProjectAction>;
@@ -613,6 +618,10 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
     relPath: string,
     options?: { seatId?: SeatId; maxBytes?: number },
   ): Promise<WorkspaceFileView>;
+  /** All bytes of a file, for a preview. Refused above the `limits.previewMb` setting. */
+  readFileContent(source: FileSource): Promise<{ mime: string; bytes: Uint8Array }>;
+  /** Saves a copy of a file: the desktop app asks where, a browser downloads it. */
+  downloadFile(source: FileSource): Promise<DownloadOutcome>;
   /** Batch-checks up to `MAX_CHECK_WORKSPACE_PATHS` (32) relative workspace paths, returning verified paths. */
   checkWorkspacePaths(projectId: ProjectId, relPaths: readonly string[], seatId?: SeatId): Promise<string[]>;
   /** Pins an in-memory generated artifact into the project's whiteboard blob store without touching Git. */

@@ -9,12 +9,13 @@ import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
-import { useThumbnail } from "../shared/useThumbnail";
+import { thumbnailFits, useThumbnail } from "../shared/useThumbnail";
 import { cx } from "../../ui";
 import { ArtifactPreviewModal } from "../shared/ArtifactPreviewModal";
 import { FILE_CARD, FileCardBody } from "../shared/FileCard";
 import { formatBytes } from "../shared/format";
-import { openRichContextMenu } from "../shared/RichContextMenu";
+import { RichMenuButton, openRichContextMenu } from "../shared/RichContextMenu";
+import type { RichMenuTarget } from "../shared/richMenu";
 import { openRichTarget } from "../workbench/openRichTarget";
 import type { QuestAttachmentRef } from "./questAttachments";
 import { inferAttachmentKind } from "./questAttachments";
@@ -62,11 +63,12 @@ function QuestAttachmentCard({
   const workbenchHosted = useUiStore((state) => state.workbenchHosted);
   const name = artifact?.title || attachment.label;
   const kind = inferAttachmentKind(artifact?.mimeType, artifact?.sourceRelPath || name);
+  const fits = useGuildStore((state) => artifact !== null && thumbnailFits(state.settings, artifact.byteSize));
   const thumbUrl = useArtifactThumbnail(
     projectId,
     attachment.artifactId,
     artifact?.mimeType ?? "image/png",
-    kind === "image" && artifact !== null,
+    kind === "image" && fits,
   );
   const canOpen = artifact !== null || workbenchHosted;
 
@@ -84,14 +86,9 @@ function QuestAttachmentCard({
     }
   };
 
+  const menuTarget: RichMenuTarget = { kind: "artifact", artifactId: attachment.artifactId, projectId, ...(artifact ? { artifact } : {}), title: name };
   return (
-    <li
-      className="min-w-0"
-      data-touch-menu=""
-      onContextMenu={(event) =>
-        openRichContextMenu(event, { kind: "artifact", artifactId: attachment.artifactId, projectId, ...(artifact ? { artifact } : {}), title: name })
-      }
-    >
+    <li className="min-w-0" data-touch-menu="" onContextMenu={(event) => openRichContextMenu(event, menuTarget)}>
       <div
         className={cx(
           FILE_CARD,
@@ -126,7 +123,11 @@ function QuestAttachmentCard({
           >
             <X size={13} aria-hidden="true" />
           </button>
-        ) : null}
+        ) : (
+          <span className="-me-1 flex-none empty:hidden">
+            <RichMenuButton target={menuTarget} omit={["openPreview"]} />
+          </span>
+        )}
       </div>
     </li>
   );

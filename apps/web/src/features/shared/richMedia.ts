@@ -60,43 +60,20 @@ export function base64ToBytes(base64: string): Uint8Array | null {
 }
 
 /**
- * `blob:` URL for a base64 payload, created only while `base64` is set and revoked whenever the
- * payload changes or the caller unmounts.
- */
-export function useBase64ObjectUrl(base64: string | null, mimeType: string): string | null {
-  const [url, setUrl] = useState<string | null>(null);
-  useViewResource(() => {
-    if (base64 === null) {
-      setUrl(null);
-      return undefined;
-    }
-    const bytes = base64ToBytes(base64);
-    if (!bytes) {
-      setUrl(null);
-      return undefined;
-    }
-    const next = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mimeType }));
-    setUrl(next);
-    return () => URL.revokeObjectURL(next);
-  }, [base64, mimeType]);
-  return url;
-}
-
-/**
- * `blob:` URL for text content such as an SVG document, created only while `text` is set and
+ * `blob:` URL for bytes or text such as an SVG document, created only while `content` is set and
  * revoked whenever it changes or the caller unmounts. An SVG shown through `<img>` never runs scripts.
  */
-export function useTextObjectUrl(text: string | null, mimeType: string): string | null {
+export function useObjectUrl(content: Uint8Array | string | null, mimeType: string): string | null {
   const [url, setUrl] = useState<string | null>(null);
   useViewResource(() => {
-    if (text === null) {
+    if (content === null) {
       setUrl(null);
       return undefined;
     }
-    const next = URL.createObjectURL(new Blob([text], { type: mimeType }));
+    const next = URL.createObjectURL(new Blob([typeof content === "string" ? content : new Uint8Array(content)], { type: mimeType }));
     setUrl(next);
     return () => URL.revokeObjectURL(next);
-  }, [text, mimeType]);
+  }, [content, mimeType]);
   return url;
 }
 

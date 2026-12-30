@@ -29,6 +29,7 @@ import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention, sortMentionDirectory } from "../../../services";
+import { attachmentLimits } from "../../../services/fileLimits";
 import type { BtwAskOptions, BtwState } from "../../../stores";
 import { openBtw, originSeatForTarget, seatBtws, useBtwStore, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
 import { getDevicePref, useDevicePref } from "../../../stores/devicePrefs";
@@ -40,7 +41,7 @@ import { isAnnotatableRasterMime, renderAnnotatedImageFiles } from "../../review
 import { conversationForTarget } from "../../shared/conversations";
 import { applyText, handleListKey } from "../../shared/listEditing";
 import { isSeatTurnRunning, resolveStopTarget } from "../seatStopTarget";
-import { MAX_FILES, MAX_TOTAL_BYTES, handover, keptMentions, withMentions } from "./attachmentModel";
+import { handover, keptMentions, withMentions } from "./attachmentModel";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
 import type { SelectedCommand } from "./composerModel";
 import {
@@ -138,8 +139,9 @@ async function uploadReviewImages(
   const uploaded: PromptAttachment[] = [];
   let totalBytes = attached.reduce((sum, file) => sum + file.sizeBytes, 0);
   const { client } = origin;
-  const canUpload = () => attached.length + uploaded.length < MAX_FILES &&
-    totalBytes < MAX_TOTAL_BYTES && isScopeOriginActive(useGuildStore.getState, origin);
+  const limits = attachmentLimits(useGuildStore.getState().settings, false);
+  const canUpload = () => attached.length + uploaded.length < limits.count &&
+    totalBytes < limits.totalBytes && isScopeOriginActive(useGuildStore.getState, origin);
   for (const [artifactId, group] of byArtifact) {
     if (!canUpload()) break;
     const ownerProjectId = resolveArtifactProjectId(artifactId, artifactMentions, fallbackProjectId);
@@ -149,7 +151,7 @@ async function uploadReviewImages(
     const files = await renderAnnotatedImageFiles({ bytes: source.bytes, mimeType: source.mime, title: group[0]!.title }, group);
     for (const file of files) {
       if (!canUpload()) break;
-      if (totalBytes + file.size > MAX_TOTAL_BYTES) continue;
+      if (totalBytes + file.size > limits.totalBytes) continue;
       const attachment = await file.arrayBuffer()
         .then((buffer) => client.addPromptAttachment({ name: file.name, bytes: new Uint8Array(buffer) }))
         .catch(() => null);
