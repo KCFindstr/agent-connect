@@ -10,8 +10,7 @@ import { ClipboardCopy, FolderOpen, SquareArrowOutUpRight, type LucideIcon } fro
 import { translateCurrent, type TranslationKey } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
-import { pushToast } from "../../ui";
-import { showManualCopy, writeClipboardText } from "./clipboard";
+import { copyToClipboard } from "./clipboard";
 
 export interface WorkspacePathTarget {
   projectId: ProjectId;
@@ -54,13 +53,10 @@ export async function runWorkspacePathAction(action: WorkspacePathActionId, targ
   try {
     const client = getClient();
     if (action === "copyFullPath") {
-      const fullPath = await client.resolveWorkspaceFullPath(target.projectId, target.relPath, target.seatId);
-      try {
-        await writeClipboardText(fullPath);
-        pushToast({ tone: "success", title: translateCurrent("artifacts.copiedFullPath") });
-      } catch {
-        showManualCopy(fullPath);
-      }
+      await copyToClipboard(
+        client.resolveWorkspaceFullPath(target.projectId, target.relPath, target.seatId),
+        translateCurrent("artifacts.copiedFullPath"),
+      );
       return;
     }
     await client.openWorkspacePath(target.projectId, target.relPath, OPEN_MODE[action], target.seatId);

@@ -8,8 +8,8 @@ import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
-import { GuildBadge, GuildButton, GuildModal, GuildTabPanel, GuildTabs, pushToast } from "../../ui";
-import { writeClipboardText } from "../shared/clipboard";
+import { GuildBadge, GuildButton, GuildModal, GuildTabPanel, GuildTabs } from "../../ui";
+import { copyToClipboard } from "../shared/clipboard";
 import { formatBytes } from "../shared/format";
 import { useClientQuery } from "../shared/useClientQuery";
 
@@ -30,19 +30,11 @@ function Block({ title, icon, actions, children }: { title: string; icon: ReactN
 
 function TextBlock({ title, value, empty }: { title: string; value: BriefingText | null; empty: string }): ReactElement {
   const { t } = useI18n();
-  const copy = async (text: string): Promise<void> => {
-    try {
-      await writeClipboardText(text);
-      pushToast({ tone: "success", title: t("data.copied") });
-    } catch {
-      pushToast({ tone: "danger", title: t("data.copyFailed") });
-    }
-  };
   return (
     <Block
       title={title}
       icon={<ScrollText size={15} />}
-      actions={value === null ? null : <GuildButton size="xs" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => void copy(value.text)}>{t("briefing.copy")}</GuildButton>}
+      actions={value === null ? null : <GuildButton size="xs" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => void copyToClipboard(value.text)}>{t("briefing.copy")}</GuildButton>}
     >
       {value === null ? (
         <p className="text-[12.5px] text-ink-muted">{empty}</p>

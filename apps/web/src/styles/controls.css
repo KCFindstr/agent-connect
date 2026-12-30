@@ -30,7 +30,11 @@
     --pcr-quiet-opacity: 1;
     --pcr-quiet-events: auto;
   }
-  @media (any-hover: hover) {
+  /*
+   * Not `any-hover`, which is also true on an iPad with a trackpad. Safari hovers what a finger taps first, and
+   * when that reveals a button it takes the tap for a hover: the copy button of a code block got no click.
+   */
+  @media (hover: hover) {
     .pcr-quiet-host:hover {
       --pcr-quiet-opacity: 1;
       --pcr-quiet-events: auto;

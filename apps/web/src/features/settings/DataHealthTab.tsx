@@ -7,9 +7,9 @@ import { useState } from "react";
 import type { TranslationKey } from "../../i18n";
 import { en, useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
-import { GuildBadge, GuildButton, pushToast } from "../../ui";
+import { GuildBadge, GuildButton } from "../../ui";
 import type { ToneName } from "../../ui";
-import { writeClipboardText } from "../shared/clipboard";
+import { copyToClipboard } from "../shared/clipboard";
 import { formatBytes, useFormatters } from "../shared/format";
 import { useClientQuery } from "../shared/useClientQuery";
 import { SettingsSection } from "./SettingsSection";
@@ -90,14 +90,6 @@ function TableRows({ tables }: { tables: readonly GrowingTable[] }): ReactElemen
 function Report({ report, loading, onReload }: { report: AppDiagnostics; loading: boolean; onReload: () => void }): ReactElement {
   const { t, locale } = useI18n();
   const [tablesOpen, setTablesOpen] = useState(false);
-  const copy = async (): Promise<void> => {
-    try {
-      await writeClipboardText(JSON.stringify(report, null, 2));
-      pushToast({ tone: "success", title: t("data.copied") });
-    } catch {
-      pushToast({ tone: "danger", title: t("data.copyFailed") });
-    }
-  };
   const size = (bytes: number | null): string => (bytes === null ? t("data.unknown") : formatBytes(locale, bytes));
   return (
     <>
@@ -106,7 +98,7 @@ function Report({ report, loading, onReload }: { report: AppDiagnostics; loading
         icon={<HeartPulse size={16} />}
         actions={
           <>
-            <GuildButton size="xs" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => void copy()}>{t("data.copy")}</GuildButton>
+            <GuildButton size="xs" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => void copyToClipboard(JSON.stringify(report, null, 2))}>{t("data.copy")}</GuildButton>
             <GuildButton size="xs" variant="ghost" iconOnly loading={loading} aria-label={t("common.refresh")} title={t("common.refresh")} onClick={onReload}><RefreshCw /></GuildButton>
           </>
         }

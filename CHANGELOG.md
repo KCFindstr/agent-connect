@@ -125,6 +125,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Fork and branch names, commit messages and the inputs of a project quest are safe from an Enter that only picks a Chinese or Japanese word, like the other fields.
 - Claude Code and Codex agents show their task list again. Newer versions of both CLIs offer it only on request. A Claude Code list now also continues in later turns, after a restart, and in turns the agent starts by itself.
 - Uploading a file over a slow connection no longer fails after 30 seconds. An upload that is cut off says so and asks you to add the file again.
+- Copying a conversation or a full path no longer fails in Safari because the text takes a moment to load. When a browser refuses any copy, the text opens in a dialog to copy by hand, instead of nothing happening.
 
 ## [0.1.1] - 2026-12-15
 

@@ -42,6 +42,9 @@ try {
   const touchMenuMod = await server.ssrLoadModule("/src/hooks/touchMenu.test.ts");
   console.log(`PASS touchMenu.test.ts (${touchMenuMod.runTouchMenuTests().passed} groups)`);
 
+  const clipboardMod = await server.ssrLoadModule("/src/features/shared/clipboard.test.ts");
+  console.log(`PASS clipboard.test.ts (${(await clipboardMod.runClipboardTests()).passed} groups)`);
+
   const keptTextMod = await server.ssrLoadModule("/src/hooks/useKeptText.test.ts");
   console.log(`PASS useKeptText.test.ts (${keptTextMod.runKeptTextTests()} groups)`);
 

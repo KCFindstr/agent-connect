@@ -13,7 +13,7 @@ import { useViewAction } from "../../hooks/useViewAction";
 import { useI18n } from "../../i18n";
 import { cx, useLatestRef } from "../../ui";
 import { BidiSafeText, hasHiddenControls } from "./bidiSafe";
-import { writeClipboardText } from "./clipboard";
+import { copyText } from "./clipboard";
 import type { CodeDocument, PackedTokens } from "./codeDocument";
 import { codeDocument, documentLine, documentLineTokens } from "./codeDocument";
 import type { FindMark, FindRange, FindRow } from "./codeFind";
@@ -59,17 +59,15 @@ export function useCopyFeedback(): { copied: boolean; copy: (text: string) => vo
     [],
   );
   const copy = useCallback((text: string) => {
-    void writeClipboardText(text).then(
-      () => {
-        setCopied(true);
-        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-        timerRef.current = window.setTimeout(() => {
-          timerRef.current = null;
-          setCopied(false);
-        }, COPIED_RESET_MS);
-      },
-      () => undefined,
-    );
+    void copyText(text).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, COPIED_RESET_MS);
+    });
   }, []);
   return { copied, copy };
 }

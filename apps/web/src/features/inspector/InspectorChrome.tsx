@@ -24,7 +24,7 @@ import {
   loadFullConversationEntries,
   mergeConversationEntries,
 } from "../shared/exportConversation";
-import { showManualCopy, writeClipboardText } from "../shared/clipboard";
+import { copyToClipboard } from "../shared/clipboard";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
 import type { WorkbenchTabKind } from "../workbench/workbenchTypes";
 import { INSPECTOR_NAVIGATION } from "./inspectorNavigation";
@@ -227,14 +227,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
     const title = exportTitle;
     const subtitle = exportSubtitle;
     try {
-      const md = await buildFullMarkdown("copy", targetThreadKey, title, subtitle);
-      if (!md) return;
-      try {
-        await writeClipboardText(md);
-        pushToast({ tone: "success", title: t("chat.menu.copied") });
-      } catch {
-        showManualCopy(md);
-      }
+      await copyToClipboard(buildFullMarkdown("copy", targetThreadKey, title, subtitle), t("chat.menu.copied"));
     } finally {
       exportInFlightRef.current = false;
       setExporting(false);

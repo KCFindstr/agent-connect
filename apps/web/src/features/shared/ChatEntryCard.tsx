@@ -40,19 +40,10 @@ import { useCanOpenRichTargets } from "./useCanOpenRichTargets";
 import { useNow } from "./useNow";
 import { ActivityView, LiveElapsed, LiveLabel, ThinkingView } from "./WorkViews";
 import type { WorkEntry } from "./workSummary";
-import { writeClipboardText } from "./clipboard";
+import { copyText } from "./clipboard";
 import { countWork, describeWork, formatElapsed, liveStatus, liveStatusText } from "./workSummary";
 
 const RESULT_TONE: Readonly<Record<ChatTone, JewelTone>> = { info: "sky", success: "mint", warning: "gold", danger: "rose" };
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    await writeClipboardText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export const MESSAGE_ACTION_BTN_CLASS =
   "inline-flex cursor-pointer items-center gap-1 rounded-md border border-gold/40 bg-parchment-elevated/90 px-1.5 py-0.5 text-[10px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink";
@@ -131,8 +122,7 @@ function MessageView({
   }, []);
 
   const handleCopy = useCallback(async () => {
-    const ok = await copyTextToClipboard(entry.text);
-    if (!ok) return;
+    if (!(await copyText(entry.text))) return;
     setCopied(true);
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);

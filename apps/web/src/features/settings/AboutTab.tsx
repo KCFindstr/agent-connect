@@ -8,7 +8,7 @@ import { useI18n } from "../../i18n";
 import { openExternalUrl } from "../../services/externalLinks";
 import { useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton, GuildPanel, cx, pushToast } from "../../ui";
-import { writeClipboardText } from "../shared/clipboard";
+import { copyText, copyToClipboard } from "../shared/clipboard";
 import { useClientQuery } from "../shared/useClientQuery";
 import { AppUpdateSection } from "./AppUpdateSection";
 import { SettingsSection } from "./SettingsSection";
@@ -120,23 +120,10 @@ export function AboutTab(): ReactElement {
   };
 
   const copyFullCommit = async (): Promise<void> => {
-    try {
-      await writeClipboardText(APP_INFO.commitFull);
-      setCommitCopied(true);
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
-      copyTimer.current = window.setTimeout(() => setCommitCopied(false), 1800);
-    } catch {
-      pushToast({ tone: "danger", title: t("about.copyFailed") });
-    }
-  };
-
-  const copyBuildInfo = async (): Promise<void> => {
-    try {
-      await writeClipboardText(formatBuildSummary({ daemonVersion, transport: runtimeLabel }));
-      pushToast({ tone: "success", title: t("about.copied") });
-    } catch {
-      pushToast({ tone: "danger", title: t("about.copyFailed") });
-    }
+    if (!(await copyText(APP_INFO.commitFull))) return;
+    setCommitCopied(true);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => setCommitCopied(false), 1800);
   };
 
   const designer = APP_INFO.credits.characterDesigner;
@@ -188,7 +175,7 @@ export function AboutTab(): ReactElement {
           <GuildButton size="sm" variant="ghost" leadingIcon={<UserRound />} onClick={() => openLink(APP_INFO.authorUrl)}>
             {`@${APP_INFO.authorHandle}`}
           </GuildButton>
-          <GuildButton size="sm" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => void copyBuildInfo()}>
+          <GuildButton size="sm" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => void copyToClipboard(formatBuildSummary({ daemonVersion, transport: runtimeLabel }), t("about.copied"))}>
             {t("about.action.copyInfo")}
           </GuildButton>
         </div>

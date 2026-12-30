@@ -20,7 +20,7 @@ import { getClient } from "../../stores/guild/support";
 import type { GuildMenuItem } from "../../ui";
 import { GuildBadge, GuildButton } from "../../ui";
 import { splitWorkingTreeFiles, useGitActionRunner } from "../inspector/GitActionsBar";
-import { writeClipboardText } from "../shared/clipboard";
+import { copyToClipboard } from "../shared/clipboard";
 import type { DiffCommands, DiffLayout, DiffSideContents } from "../shared/DiffBlock";
 import { DiffBlock, diffKeyCommand } from "../shared/DiffBlock";
 import { RichMenuButton } from "../shared/RichContextMenu";
@@ -234,11 +234,11 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const copyExtras: GuildMenuItem[] = [];
   if (contents?.newText != null) {
     const text = contents.newText;
-    copyExtras.push({ id: "copyModified", label: t("diffViewer.copyModified"), icon: <Copy size={13} className="text-oak" />, onSelect: () => void writeClipboardText(text) });
+    copyExtras.push({ id: "copyModified", label: t("diffViewer.copyModified"), icon: <Copy size={13} className="text-oak" />, onSelect: () => void copyToClipboard(text) });
   }
   if (contents?.oldText != null) {
     const text = contents.oldText;
-    copyExtras.push({ id: "copyOriginal", label: t("diffViewer.copyOriginal"), icon: <Copy size={13} className="text-oak" />, onSelect: () => void writeClipboardText(text) });
+    copyExtras.push({ id: "copyOriginal", label: t("diffViewer.copyOriginal"), icon: <Copy size={13} className="text-oak" />, onSelect: () => void copyToClipboard(text) });
   }
 
   const header = (

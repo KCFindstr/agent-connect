@@ -15,7 +15,7 @@ import { getClient } from "../../stores/guild/support";
 import type { ToneName } from "../../ui";
 import { GuildBadge, GuildButton, cx, pushToast } from "../../ui";
 import { commitDiffReviewKey } from "../review/reviewDraftStore";
-import { showManualCopy, writeClipboardText } from "../shared/clipboard";
+import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
 import { FileRow } from "./ChangesFileRow";
 
@@ -314,15 +314,6 @@ export function CommitRow({ projectId, seatId, commit, hasUpstream, last }: { pr
   const fullDate = Number.isNaN(when.getTime()) ? commit.authoredAt : when.toLocaleString(locale);
   const hasSubject = commit.subject.trim().length > 0;
   const subjectLabel = hasSubject ? commit.subject : t("git.commits.noSubject");
-  const copy = async (): Promise<void> => {
-    try {
-      await writeClipboardText(commit.sha);
-    } catch {
-      showManualCopy(commit.sha);
-      return;
-    }
-    pushToast({ tone: "success", title: t("common.copied") });
-  };
   return (
     <li className="relative min-w-0 ps-[18px]" data-commit-sha={commit.shortSha}>
       <span aria-hidden="true" className={cx("absolute start-[8px] w-[2px] bg-gold-deep/25", last ? "top-0 h-[14px]" : "inset-y-0")} />
@@ -345,7 +336,7 @@ export function CommitRow({ projectId, seatId, commit, hasUpstream, last }: { pr
           iconOnly
           aria-label={t("git.commits.copySha")}
           title={t("git.commits.copySha")}
-          onClick={() => void copy()}
+          onClick={() => void copyToClipboard(commit.sha)}
           className="pcr-quiet flex-none"
         >
           <Copy />

@@ -6,8 +6,8 @@ import { useRef, useState } from "react";
 import { translateCurrent, useI18n, type TranslationKey } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
-import { GuildButton, GuildMenu, cx, pushToast } from "../../ui";
-import { showManualCopy, writeClipboardText } from "../shared/clipboard";
+import { GuildButton, GuildMenu, cx } from "../../ui";
+import { copyToClipboard } from "../shared/clipboard";
 
 type CheckoutActionId = "openEditor" | "openTerminal" | "reveal" | "copyPath" | "copyBranch";
 
@@ -54,16 +54,10 @@ export function WorkspaceCheckoutActionsMenu({ projectId, seatId, label, path, b
       const client = getClient();
       if (action.mode) {
         await client.openWorkspacePath(projectId, ".", action.mode, seatId);
+      } else if (action.id === "copyBranch") {
+        if (branch) await copyToClipboard(branch);
       } else {
-        const text = action.id === "copyBranch" ? branch : await client.resolveWorkspaceFullPath(projectId, ".", seatId);
-        if (!text) return;
-        try {
-          await writeClipboardText(text);
-        } catch {
-          showManualCopy(text);
-          return;
-        }
-        pushToast({ tone: "success", title: translateCurrent(action.id === "copyBranch" ? "common.copied" : "changes.workspace.copiedPath") });
+        await copyToClipboard(client.resolveWorkspaceFullPath(projectId, ".", seatId), translateCurrent("changes.workspace.copiedPath"));
       }
     } catch (error) {
       reportError(error);

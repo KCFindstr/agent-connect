@@ -1,7 +1,10 @@
 import { translateCurrent } from "../../i18n";
 import { pushToast } from "../../ui";
 
-export async function writeClipboardText(text: string): Promise<void> {
+/** Text to copy, or a promise when it still has to load (null when there turned out to be nothing to copy). */
+type Copyable = string | Promise<string | null>;
+
+async function writeClipboardText(text: string): Promise<void> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
@@ -35,8 +38,27 @@ export async function writeClipboardText(text: string): Promise<void> {
   }
 }
 
+/**
+ * Safari only lets a page copy while it handles the tap, and loading takes longer than that. So the clipboard
+ * gets the promise during the tap. False when the browser cannot do this, or refused.
+ */
+async function writePendingClipboardText(text: Promise<string | null>): Promise<boolean> {
+  if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) return false;
+  const content = text.then((value) => {
+    if (!value) throw new Error("Nothing to copy");
+    return new Blob([value], { type: "text/plain" });
+  });
+  content.catch(() => undefined);
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ "text/plain": content })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Keep the text selectable even when clipboard permission is denied or the host is HTTP. */
-export function showManualCopy(text: string): void {
+function showManualCopy(text: string): void {
   const dialog = document.createElement("dialog");
   dialog.className = "m-auto w-[min(90vw,32rem)] rounded-xl border border-gold/60 bg-parchment p-4 text-sm text-ink shadow-xl backdrop:bg-dusk/50";
   const label = document.createElement("label");
@@ -60,8 +82,24 @@ export function showManualCopy(text: string): void {
   field.select();
 }
 
-export function copyToClipboard(text: string): void {
-  void writeClipboardText(text)
-    .then(() => pushToast({ tone: "success", title: translateCurrent("common.copied") }))
-    .catch(() => showManualCopy(text));
+/**
+ * Copies `text` and returns whether it worked. When the browser refuses, the text opens in a dialog to copy by
+ * hand. Call it straight from the click, without awaiting anything first. Rejects only when `text` does.
+ */
+export async function copyText(text: Copyable): Promise<boolean> {
+  if (typeof text !== "string" && (await writePendingClipboardText(text))) return true;
+  const value = await text;
+  if (!value) return false;
+  try {
+    await writeClipboardText(value);
+    return true;
+  } catch {
+    showManualCopy(value);
+    return false;
+  }
+}
+
+/** `copyText` for buttons without feedback of their own: a toast confirms the copy. */
+export async function copyToClipboard(text: Copyable, copiedTitle: string = translateCurrent("common.copied")): Promise<void> {
+  if (await copyText(text)) pushToast({ tone: "success", title: copiedTitle });
 }
