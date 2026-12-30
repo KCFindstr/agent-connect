@@ -463,8 +463,6 @@ impl CodexDriver {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         const MAX_PRE_BIND_FRAMES: usize = 128;
-        const MAX_PUBLISHER_FRAMES: usize = 512;
-        const MAX_PUBLISHER_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
 
         let (control_tx, control_rx) = mpsc::channel(128);
         let (delta_tx, display) = DriverDeltaSender::channel(512);
@@ -493,7 +491,10 @@ impl CodexDriver {
         type RawPublisher = crate::transport::BoundedEventPublisher<
             (SessionFence, Vec<CodexInboundFrame>), CodexInboundFrame, std::convert::Infallible,
         >;
-        use crate::transport::{EventPublisherMsg as PublisherMsg, TryPushBatchErr};
+        use crate::transport::{
+            EventPublisherMsg as PublisherMsg, TryPushBatchErr, MAX_EVENT_PUBLISHER_BATCHES,
+            MAX_LIVE_PUBLISHER_BYTES,
+        };
 
         // Lock hierarchy (strictly non-blocking `std::sync::Mutex`, zero `.await` while held):
         // `bind_gate` -> `pub_queue`. Guarantees:
@@ -508,7 +509,11 @@ impl CodexDriver {
             overflowed: false,
             early_fault: None,
         }));
-        let pub_queue = RawPublisher::with_limits(MAX_PUBLISHER_FRAMES, MAX_PUBLISHER_BYTES, "codex");
+        let pub_queue = RawPublisher::with_limits(
+            MAX_EVENT_PUBLISHER_BATCHES,
+            MAX_LIVE_PUBLISHER_BYTES,
+            "codex",
+        );
 
         let pending_rpcs = PendingRpcTable::<CodexRequestId>::default();
         let fault_pending = pending_rpcs.clone();

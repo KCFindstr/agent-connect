@@ -7077,6 +7077,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
     {
         let (client_stdout, mut server_stdout) = tokio::io::duplex(512 * 1024);
         let (mut server_stdin, client_stdin) = tokio::io::duplex(32 * 1024);
+        let (burst_tx, burst_rx) = tokio::sync::oneshot::channel::<()>();
         let (flood_tx, flood_rx) = tokio::sync::oneshot::channel::<()>();
         let (hold_open_tx, hold_open_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
@@ -7124,10 +7125,47 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                     _ => {}
                 }
             }
-            // Wait until caller has `(session, channels)` without draining `ch.control`, then flood
-            // 700 live frames (exceeding 128 control_tx + 512 bounded publisher cap).
+            // A tool result with an image is one frame of several MiB, and a busy turn queues
+            // hundreds of frames. Neither may close the connection.
+            let _ = burst_rx.await;
+            let image = serde_json::json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "thr-ovf",
+                    "turnId": "turn-ovf",
+                    "item": {
+                        "type": "mcpToolCall",
+                        "id": "item-image",
+                        "server": "viewer",
+                        "tool": "view",
+                        "status": "completed",
+                        "result": { "content": [{ "type": "image", "mimeType": "image/png", "data": "A".repeat(5 * 1024 * 1024) }] }
+                    }
+                }
+            });
+            let _ = server_stdout
+                .write_all(format!("{image}\n").as_bytes())
+                .await;
+            for idx in 0..600usize {
+                let notif = serde_json::json!({
+                    "method": "account/rateLimits/updated",
+                    "params": {
+                        "rateLimitsByLimitId": {
+                            format!("burst_{idx}"): {
+                                "limitId": format!("burst_{idx}"),
+                                "primary": { "usedPercent": 10.0, "windowDurationMins": 60 }
+                            }
+                        }
+                    }
+                });
+                let _ = server_stdout
+                    .write_all(format!("{notif}\n").as_bytes())
+                    .await;
+            }
+            let _ = server_stdout.flush().await;
+            // Wait until the caller stops draining `ch.control`, then flood past the queue cap.
             let _ = flood_rx.await;
-            for idx in 0..700usize {
+            for idx in 0..acr_drivers::transport::MAX_EVENT_PUBLISHER_BATCHES + 256 {
                 let notif = serde_json::json!({
                     "method": "account/rateLimits/updated",
                     "params": {
@@ -7176,11 +7214,32 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
             .spawn_with_duplex(req, "0.167.0".into(), 1, client_stdout, client_stdin, None)
             .await
             .expect("bootstrap must succeed before live flood");
+        let _ = burst_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut seen = 0;
+            while seen < 600 {
+                let ev = ch.control.recv().await.expect("control stays open");
+                match ev.event {
+                    DriverEvent::AccountQuotaUpdated { quota }
+                        if quota.limit_bucket.contains("burst_") =>
+                    {
+                        seen += 1;
+                    }
+                    DriverEvent::TransportFaulted { reason, .. } => {
+                        panic!("a normal burst must not fault the connection: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("every frame behind a 5 MiB tool result must arrive");
+        assert!(ch.fault.borrow().is_none());
         let _ = flood_tx.send(());
 
         // R8 P1 #2: WITHOUT draining `ch.control` at all AND with `server_stdout` held OPEN/idle,
         // the persistent out-of-band `ch.fault` signal MUST immediately report the overflow!
-        let fault_observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let fault_observed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(reason) = ch.fault.borrow().clone() {
                     return reason;
@@ -8821,7 +8880,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                         // Wait until `spawn_with_duplex` has flipped `g.bound = true` and `publisher_task`
                         // is mid-publication of the 240 StartupFlush events against the 128-slot control_tx!
                         let _ = flood_rx.await;
-                        for i in 0..700usize {
+                        for i in 0..acr_drivers::transport::MAX_EVENT_PUBLISHER_BATCHES + 256 {
                             let live = serde_json::json!({
                                 "method": "account/rateLimits/updated",
                                 "params": { "rateLimitsByLimitId": { format!("live_flood_{i}"): { "limitId": format!("live_flood_{i}"), "primary": { "usedPercent": 10.0, "windowDurationMins": 60 } } } }
@@ -8872,7 +8931,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
         let _ = flood_tx.send(());
 
         // 1. Reader task MUST exit (dropping `tracked_stdout`) even while `server_stdout` is held OPEN!
-        tokio::time::timeout(std::time::Duration::from_secs(2), reader_dropped_rx)
+        tokio::time::timeout(std::time::Duration::from_secs(10), reader_dropped_rx)
             .await
             .expect(
                 "reader_task MUST exit promptly on overflow even while server_stdout stays open",
@@ -9698,6 +9757,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                 let (client_stdout, mut server_stdout) = tokio::io::duplex(512 * 1024);
                 let (mut server_stdin, client_stdin) = tokio::io::duplex(32 * 1024);
                 let (flood_tx, flood_rx) = tokio::sync::oneshot::channel::<()>();
+                let (reader_closed_tx, reader_closed_rx) = tokio::sync::oneshot::channel::<()>();
                 tokio::spawn(async move {
                     let mut flood_rx = Some(flood_rx);
                     let mut reader = BufReader::new(&mut server_stdin).lines();
@@ -9754,13 +9814,14 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                                     .await;
                                 let _ = server_stdout.flush().await;
                                 // Wait until `spawn_with_duplex` flips `g.bound = true` and
-                                // `publisher_task` fills `control_tx` (128/240), THEN flood 700
-                                // live events so reader overflows and closes writer (failing
+                                // `publisher_task` fills `control_tx` (128/240), THEN flood live
+                                // events until the reader overflows and closes writer (failing
                                 // `send_fenced` with `Closed`) while `StartupFlush` is mid-loop!
                                 if let Some(rx) = flood_rx.take() {
                                     let _ = rx.await;
                                 }
-                                for i in 0..700usize {
+                                for i in 0..2 * acr_drivers::transport::MAX_EVENT_PUBLISHER_BATCHES
+                                {
                                     let live = serde_json::json!({
                                         "method": "account/rateLimits/updated",
                                         "params": { "rateLimitsByLimitId": { format!("live_r10_{i}"): { "limitId": format!("live_r10_{i}"), "primary": { "usedPercent": 5.0, "windowDurationMins": 60 } } } }
@@ -9770,10 +9831,10 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                                         .await
                                         .is_err()
                                     {
+                                        let _ = reader_closed_tx.send(());
                                         break;
                                     }
                                 }
-                                let _ = server_stdout.flush().await;
                                 break;
                             }
                             "skills/extraRoots/set" => {
@@ -9796,12 +9857,14 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                     .spawn_with_duplex(req, "0.167.0".into(), 1, client_stdout, client_stdin, None)
                     .await?;
                 // Let `publisher_task` saturate the 128-slot `control_tx` mid-StartupFlush, then
-                // trigger the live overflow and give the reader a tick to close the writer BEFORE
+                // trigger the live overflow and wait until the reader has closed BEFORE
                 // returning to `runtime_manager`, guaranteeing `send_fenced` fails while
                 // `StartupFlush` is still actively publishing events 129..240!
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 let _ = flood_tx.send(());
-                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                reader_closed_rx
+                    .await
+                    .expect("the flood must overflow the publisher queue");
                 Ok((Box::new(ReapWrap(inner)), ch))
             }
         }

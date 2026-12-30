@@ -1309,7 +1309,7 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
     base.saturating_add(body)
 }
 
-/// Maximum queued live batches in `BoundedEventPublisher` (shared by Claude & ACP adapters, R9 P1 #4).
+/// Maximum queued live batches in `BoundedEventPublisher` (shared by every adapter, R9 P1 #4).
 pub const MAX_EVENT_PUBLISHER_BATCHES: usize = 16_384;
 
 pub(crate) type EventBatch = Vec<(bool, FencedDriverEvent)>;
@@ -1584,8 +1584,8 @@ impl<S, L, O> BoundedEventPublisher<S, L, O> {
             || g.live_bytes.saturating_add(approx_bytes) > g.max_bytes
         {
             let reason = format!(
-                "{} publisher queue exceeded budget ({} batches / {} bytes)",
-                g.label, g.max_batches, g.max_bytes
+                "{} publisher queue exceeded budget ({} batches / {} bytes): {} batches / {} bytes waiting, next batch {} bytes",
+                g.label, g.max_batches, g.max_bytes, g.live_batches, g.live_bytes, approx_bytes
             );
             g.faulted = true;
             g.queue
@@ -1703,13 +1703,17 @@ mod publisher_tests {
             let fence = event("live").fence;
             queue.enqueue_startup("bound");
             queue.enqueue_live(1, 1, &fence).unwrap();
-            assert!(matches!(
-                queue.enqueue_live(2, 1, &fence),
-                Err(TryPushBatchErr::Overflow {
-                    startup_active: true,
-                    ..
-                })
-            ));
+            let Err(TryPushBatchErr::Overflow {
+                reason,
+                startup_active: true,
+            }) = queue.enqueue_live(2, 1, &fence)
+            else {
+                panic!("the second frame must overflow while startup is queued");
+            };
+            assert_eq!(
+                reason,
+                format!("raw publisher queue exceeded budget ({count} batches / {bytes} bytes): 1 batches / 1 bytes waiting, next batch 1 bytes")
+            );
             assert!(matches!(
                 queue.enqueue_live(3, 1, &fence),
                 Err(TryPushBatchErr::AlreadyFaulted)
