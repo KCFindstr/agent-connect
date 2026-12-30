@@ -1094,7 +1094,7 @@ mod fork_seat_tests {
                     text: "Hello world".into(),
                     client_request_id: Some("client-req-1".into()),
                     delivery: None,
-                    btw_mentions: Vec::new(),
+                    refs: Default::default(),
                 },
             },
             ChatEntry {

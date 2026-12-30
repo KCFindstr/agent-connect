@@ -68,13 +68,17 @@ function useTurnChanges(seatId: SeatId): { turns: readonly TurnChangeSet[] | nul
   return state.key === key ? { turns: state.turns, failed: state.failed } : { turns: null, failed: false };
 }
 
+/** One folder: agents without a worktree of their own share the project's. */
+function useCheckoutKey(projectId: ProjectId, seatId: SeatId | undefined): string {
+  return useGuildStore((state) =>
+    seatId && findRuntime(state.snapshot, seatId)?.workspace?.kind === "worktree" ? `${projectId}\u0000${seatId}` : projectId,
+  );
+}
+
 /** The folder's uncommitted changes, loaded when shown and on request. */
 export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined, active: boolean): { tree: WorkingTreeChanges | null; loading: boolean; revision: number; refresh: () => void } {
   const session = useGuildStore((state) => `${state.sessionGen}:${state.confirmedEpoch ?? "-"}`);
-  const checkoutKey = useGuildStore((state) => {
-    if (!seatId) return projectId;
-    return findRuntime(state.snapshot, seatId)?.workspace?.kind === "worktree" ? `${projectId}\u0000${seatId}` : projectId;
-  });
+  const checkoutKey = useCheckoutKey(projectId, seatId);
   const key = `${session}:${checkoutKey}:${seatId ?? ""}`;
   const [state, setState] = useState<{ key: string; tree: WorkingTreeChanges | null; revision: number }>({ key: "", tree: null, revision: 0 });
   const [loading, setLoading] = useState(false);
@@ -474,13 +478,14 @@ export function WorkingTreeBody({
   compact?: boolean;
 }): ReactElement {
   const { t } = useI18n();
+  const checkoutKey = useCheckoutKey(projectId, seatId);
   const note = (text: string): ReactElement => <p className={cx("text-center text-[12.5px] text-ink-muted", compact ? "py-4" : "py-6")}>{text}</p>;
   if (tree === null) return note(loading ? t("common.loading") : t("changes.failed"));
   if (!tree.git) return note(t("changes.noGit"));
   if (tree.files.length === 0 && !tree.truncated) return note(t("changes.clean"));
   return (
     <>
-      <GitCommitBox tree={tree} busy={busy} onRunAction={onRunAction} />
+      <GitCommitBox checkoutKey={checkoutKey} tree={tree} busy={busy} onRunAction={onRunAction} />
       <WorkingTreeScopedSections projectId={projectId} seatId={seatId} tree={tree} revision={revision} busy={busy} onRunAction={onRunAction} />
     </>
   );

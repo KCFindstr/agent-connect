@@ -188,6 +188,7 @@ export function useViewerLineComments({
           anchor={popover.anchor}
           title={lineBadgeText(t, popover.resolvedRange)}
           selectedText={popover.selectedText}
+          draftKey={reviewKey}
           onSubmit={submit}
           onClose={close}
         />

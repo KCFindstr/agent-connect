@@ -1,16 +1,22 @@
 /** Prompts waiting for the running turn: steer one into it, change it or remove it. */
 import type { CancelQueuedPromptResult, PromptOptions, QueuedPrompt, SeatId, SteerQueuedPromptResult, UpdateQueuedPromptResult } from "@acr/shared-types";
 import { Check, CornerDownRight, Pencil, RotateCw, SendHorizontal, Trash2 } from "lucide-react";
-import type { ReactElement, ReactNode } from "react";
-import { useCallback, useEffect, useState } from "react";
+import type { KeyboardEvent, ReactElement, ReactNode, RefObject } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import { isImeComposing } from "../../../hooks";
 import { useI18n } from "../../../i18n";
 import { rejectionMessage, toDaemonClientError } from "../../../services";
-import { useGuildStore } from "../../../stores";
+import { useGuildStore, useUiStore } from "../../../stores";
 import { getClient } from "../../../stores/guild/support";
 import { GuildButton, pushToast } from "../../../ui";
+import { handleListKey } from "../../shared/listEditing";
+import { CommandChip } from "../../shared/RichChips";
 import { SentFiles } from "../../shared/SentFiles";
+import { keptMentions } from "./attachmentModel";
+import { shouldSendOnKeyDown } from "./composerKeyPolicy";
 import { queueOutcomeNotice, type QueueOutcomeContext } from "./queueOutcomeNotice";
+import { useAutosizeTextarea } from "./useAutosizeTextarea";
 
 export function useQueuedPrompts(seatId: SeatId | null): readonly QueuedPrompt[] {
   const supported = useGuildStore((state) => state.capabilities.promptQueue);
@@ -55,10 +61,71 @@ function IconAction({ label, icon, disabled, onClick }: { label: string; icon: R
   );
 }
 
-export function QueuedPrompts({ prompts, running, options }: { prompts: readonly QueuedPrompt[]; running: boolean; options: PromptOptions | null }): ReactElement | null {
+interface QueuedPromptEditorProps {
+  text: string;
+  canSave: boolean;
+  onChange: (text: string) => void;
+  onCancel: () => void;
+  onSave: () => void;
+}
+
+function QueuedPromptEditor({ text, canSave, onChange, onCancel, onSave }: QueuedPromptEditorProps): ReactElement {
+  const { t } = useI18n();
+  const enterToSend = useUiStore((state) => state.enterToSend);
+  const fieldRef = useRef<HTMLTextAreaElement>(null);
+  useAutosizeTextarea(fieldRef, text);
+  useEffect(() => {
+    const field = fieldRef.current;
+    field?.focus();
+    field?.setSelectionRange(field.value.length, field.value.length);
+  }, []);
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (isImeComposing(event)) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onCancel();
+    } else if (!handleListKey(event, enterToSend ? "shift-enter" : "enter") && shouldSendOnKeyDown(event, enterToSend)) {
+      event.preventDefault();
+      if (canSave) onSave();
+    }
+  };
+  return (
+    <div className="flex min-w-0 items-end gap-1.5">
+      <textarea
+        ref={fieldRef}
+        value={text}
+        rows={1}
+        aria-label={t("composer.queue.edit")}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={onKeyDown}
+        className="pcr-scroll max-h-[9rem] min-w-0 flex-1 resize-none rounded-xl border-[1.5px] border-gold bg-parchment-elevated px-2 py-1 text-[13px] text-ink outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
+      />
+      <GuildButton size="xs" variant="gold" iconOnly aria-label={t("common.save")} title={t("common.save")} disabled={!canSave} onClick={onSave}>
+        <Check />
+      </GuildButton>
+    </div>
+  );
+}
+
+export interface QueuedPromptsProps {
+  prompts: readonly QueuedPrompt[];
+  running: boolean;
+  options: PromptOptions | null;
+  /** The message box: it takes the focus an edit leaves behind. */
+  fieldRef: RefObject<HTMLTextAreaElement | null>;
+}
+
+export function QueuedPrompts({ prompts, running, options, fieldRef }: QueuedPromptsProps): ReactElement | null {
   const { t } = useI18n();
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const isEditing = editing !== null;
+  const wasEditing = useRef(false);
+  useEffect(() => {
+    if (wasEditing.current && !isEditing && document.activeElement === document.body) fieldRef.current?.focus();
+    wasEditing.current = isEditing;
+  }, [isEditing, fieldRef]);
   const run = useCallback(
     async (
       task: () => Promise<UpdateQueuedPromptResult | CancelQueuedPromptResult | SteerQueuedPromptResult>,
@@ -89,7 +156,7 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
         expectedRevision: prompt.revision,
         text,
         attachmentIds: prompt.attachments.map(({ attachmentId }) => attachmentId),
-        mentions: prompt.mentions,
+        mentions: keptMentions(text, prompt.mentions.map(({ path }) => path)).map((path) => ({ path })),
       }),
     ).then((done) => {
       if (done) setEditing(null);
@@ -100,6 +167,7 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
       {prompts.map((prompt) => {
         const draft = editing?.id === prompt.operationId ? editing : null;
         const isCommand = prompt.isCommand === true;
+        const command = isCommand ? (/^\S+/.exec(prompt.text)?.[0] ?? "") : "";
         const retryingLimit = !running && prompt.held === "usage_limit";
         const canSteer =
           prompt.held !== "cli_restart" &&
@@ -116,37 +184,20 @@ export function QueuedPrompts({ prompts, running, options }: { prompts: readonly
         return (
           <li key={prompt.operationId} className="flex min-w-0 flex-col gap-1 rounded-xl border-[1.5px] border-dashed border-gold/60 bg-parchment-elevated/80 px-2 py-1">
             {draft ? (
-              <div className="flex min-w-0 items-end gap-1.5">
-                <textarea
-                  value={draft.text}
-                  rows={2}
-                  autoFocus
-                  aria-label={t("composer.queue.edit")}
-                  onChange={(event) => setEditing({ id: draft.id, text: event.target.value })}
-                  onKeyDown={(event) => {
-                    if (event.key !== "Escape") return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setEditing(null);
-                  }}
-                  className="pcr-scroll min-w-0 flex-1 resize-none rounded-xl border-[1.5px] border-gold bg-parchment-elevated px-2 py-1 text-[13px] text-ink outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
-                />
-                <GuildButton
-                  size="xs"
-                  variant="gold"
-                  iconOnly
-                  aria-label={t("common.save")}
-                  title={t("common.save")}
-                  disabled={busy || (draft.text.trim() === "" && prompt.attachments.length === 0)}
-                  onClick={() => save(prompt, draft.text.trim())}
-                >
-                  <Check />
-                </GuildButton>
-              </div>
+              <QueuedPromptEditor
+                text={draft.text}
+                canSave={!busy && (draft.text.trim() !== "" || prompt.attachments.length > 0)}
+                onChange={(text) => setEditing({ id: draft.id, text })}
+                onCancel={() => setEditing(null)}
+                onSave={() => save(prompt, draft.text.trim())}
+              />
             ) : (
               <div className="flex min-w-0 items-center gap-1">
                 <span className="flex min-w-0 flex-1 flex-col" title={prompt.text}>
-                  <span className="truncate text-[13px] text-ink">{prompt.text}</span>
+                  <span className="truncate text-[13px] text-ink">
+                    {command === "" ? null : <CommandChip label={command} />}
+                    {prompt.text.slice(command.length)}
+                  </span>
                   {note === "" ? null : <span className="truncate text-[11px] text-ink-muted">{note}</span>}
                 </span>
                 {canSteer ? (

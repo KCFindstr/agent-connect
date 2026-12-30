@@ -3,6 +3,7 @@ import type { CommandInvokeResponse } from "@acr/shared-types";
 
 import { rejectionMessage } from "../../services/errors";
 import { chatEntryKey } from "../../services/chatHistory";
+import { messageRefs, sentCommentBlock } from "../../services/messageRefs";
 import { translateCurrent } from "../../i18n";
 import type { ChatTone } from "../../services";
 import {
@@ -75,6 +76,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         btwMentions: extras.btwMentions,
         lineComments: extras.lineComments,
         imageAnnotations: extras.imageAnnotations,
+        extraAttributedContext: extras.sentComments?.map(sentCommentBlock),
       });
       if (!contextFits) {
         pushToast({ tone: "warning", title: translateCurrent("review.composer.limit") });
@@ -97,7 +99,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         ...humanMessage(trimmed, "sending"),
         clientRequestId,
         ...(attachments.length > 0 ? { attachments } : {}),
-        ...(extras.btwMentions?.length ? { btwMentions: extras.btwMentions } : {}),
+        ...messageRefs(request, extras.artifactMentions, extras.btwMentions),
       };
       upsert(threadKey, optimistic);
       const targetProjectId =
@@ -177,7 +179,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       const origin = captureScopeOrigin(get);
       const threadKey = seatThreadKey(seatId);
       const label = `${command.nativeSpelling}${args.trim() ? ` ${args.trim()}` : ""}`;
-      upsert(threadKey, humanMessage(label, "delivered"));
+      upsert(threadKey, { ...humanMessage(label, "delivered"), isCommand: true });
       playSound("send");
       try {
         const response = await origin.client.invokeCommand({

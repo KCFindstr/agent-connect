@@ -31,8 +31,8 @@ import { MarkdownLite } from "./MarkdownLite";
 import { QuotaResumeNotice } from "./QuotaResumeNotice";
 import { AgentChip } from "./RichChips";
 import { pathBasename } from "./richMedia";
-import { SentBtwMentions } from "./SentBtwMentions";
 import { SentFiles } from "./SentFiles";
+import { SentRefs } from "./SentRefs";
 import { ToolCallCard } from "./ToolCallCard";
 import { useCanOpenRichTargets } from "./useCanOpenRichTargets";
 import { useNow } from "./useNow";
@@ -279,11 +279,11 @@ function MessageView({
             rightAligned ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated",
           )}
         >
-          <MarkdownLite text={entry.text} richContext={richContext} />
+          <MarkdownLite text={entry.text} richContext={richContext} {...(human ? { typed: { command: entry.isCommand, files: entry.fileMentions, everyProject: true } } : {})} />
         </div>
       )}
       <SentFiles attachments={attachments} className={rightAligned ? "justify-end" : undefined} />
-      <SentBtwMentions mentions={entry.btwMentions} />
+      <SentRefs refs={entry} projectId={richContext?.projectId} />
       {human && entry.delivery && entry.delivery !== "delivered" ? <DeliveryLabel state={entry.delivery} className="px-1" /> : null}
       {activeQuotaResume ? (
         <QuotaResumeNotice

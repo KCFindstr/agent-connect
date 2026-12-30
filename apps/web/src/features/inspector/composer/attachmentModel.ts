@@ -6,6 +6,7 @@ export const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 /** Sent through the remote link. */
 export const MAX_FILE_BYTES_REMOTE = 10 * 1024 * 1024;
+import { mentionText, namesFileAt } from "../../../services/mentions";
 
 export interface DraftFile {
   key: string;
@@ -55,11 +56,6 @@ export function handover(options: PromptOptions | null, kind: AttachmentKind): A
   return options?.attachments?.[kind] ?? null;
 }
 
-/** `@path`, quoted when the path has spaces. */
-export function mentionText(path: string): string {
-  return /\s/.test(path) ? `@"${path}"` : `@${path}`;
-}
-
 /**
  * `text` with `@path` mentions written over `from..to`: separated by spaces, with one space after, and one
  * before when the character ahead is not already whitespace. The caret lands after them.
@@ -70,16 +66,6 @@ export function withMentions(text: string, from: number, to: number, paths: read
   const before = text[start - 1];
   const insert = `${before !== undefined && !/\s/u.test(before) ? " " : ""}${paths.map(mentionText).join(" ")} `;
   return { value: `${text.slice(0, start)}${insert}${text.slice(end)}`, caret: start + insert.length };
-}
-
-/** True when the text at `at` names this whole file. */
-export function namesFileAt(text: string, at: number, path: string): boolean {
-  const token = mentionText(path);
-  return (
-    text.startsWith(token, at) &&
-    /\s|[([{"'，。（]/u.test(text[at - 1] ?? " ") &&
-    /[\s.,;:!?)\]}"'，。；：！？）]/u.test(text[at + token.length] ?? " ")
-  );
 }
 
 /** Files picked from the list that the draft still names. */

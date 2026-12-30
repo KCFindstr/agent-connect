@@ -3,12 +3,13 @@ import { Folder, Plus, X } from "lucide-react";
 import type { ReactElement } from "react";
 import { useState } from "react";
 
+import { isImeComposing } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { GuildButton } from "../../ui";
 import { RepoPathInput } from "../shared/RepoPathInput";
 import type { ControlProps } from "./settingControls";
 import { noneText } from "./settingText";
-import { useDraft } from "./useSettled";
+import { useDraft, useSaveOnLeave } from "./useSettled";
 
 /** One entry with a way to take it out. */
 export function SettingTag({ name, disabled, onRemove }: { name: string; disabled: boolean; onRemove: () => void }): ReactElement {
@@ -34,11 +35,11 @@ export function TagsControl({ id, binding }: ControlProps): ReactElement {
   const { disabled, set } = binding;
   const items = entriesOf(binding);
   const [draft, setDraft] = useState("");
-  const add = (): void => {
+  const add = useSaveOnLeave(draft, () => {
     const text = draft.trim();
     setDraft("");
     if (text !== "" && !items.includes(text)) set([...items, text]);
-  };
+  });
   return (
     <div className="pcr-tags" data-disabled={disabled || undefined}>
       {items.map((item) => (
@@ -53,7 +54,7 @@ export function TagsControl({ id, binding }: ControlProps): ReactElement {
         spellCheck={false}
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+          if (event.key !== "Enter" || isImeComposing(event)) return;
           event.preventDefault();
           add();
         }}
@@ -123,6 +124,7 @@ export function FolderControl({ id, binding }: ControlProps): ReactElement {
   const save = (path: string): void => {
     if (path !== stored) set(path === "" ? null : path);
   };
+  const leave = useSaveOnLeave(draft, () => save(draft.trim()));
   return (
     <RepoPathInput
       inputId={id}
@@ -131,7 +133,7 @@ export function FolderControl({ id, binding }: ControlProps): ReactElement {
       placeholder={noneText(t, spec.key)}
       onChange={setDraft}
       onChoose={save}
-      onBlur={() => save(draft.trim())}
+      onBlur={leave}
     />
   );
 }
@@ -156,6 +158,7 @@ export function CommandControl({ id, binding }: ControlProps): ReactElement {
     setDraft(command);
     if (command !== stored) set(command);
   };
+  const leave = useSaveOnLeave(draft, () => save(draft.trim()));
   return (
     <RepoPathInput
       mode="files"
@@ -165,7 +168,7 @@ export function CommandControl({ id, binding }: ControlProps): ReactElement {
       placeholder={COMMAND_EXAMPLES[spec.key]}
       onChange={setDraft}
       onChoose={(path, picked) => save(picked ? withProgram(stored, path) : path)}
-      onBlur={() => save(draft.trim())}
+      onBlur={leave}
     />
   );
 }

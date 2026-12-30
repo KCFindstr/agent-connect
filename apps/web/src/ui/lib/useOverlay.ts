@@ -83,7 +83,7 @@ export function useOverlay({
     const trapKinds: readonly FocusScope[] = scope === "modal" ? ["modal"] : ["modal", "drawer"];
     const handleKeyDown = (event: KeyboardEvent): void => {
       const container = containerRef.current;
-      if (event.key !== "Tab" || !container || !isTopmostScopeOfKind(scopeId, trapKinds)) return;
+      if (event.key !== "Tab" || event.defaultPrevented || !container || !isTopmostScopeOfKind(scopeId, trapKinds)) return;
       const focusables = getFocusableElements(container);
       const first = focusables.at(0);
       const last = focusables.at(-1);

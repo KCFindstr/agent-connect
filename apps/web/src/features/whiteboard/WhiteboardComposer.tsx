@@ -15,7 +15,9 @@ import { GuildButton, cx } from "../../ui";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "../inspector/composer/composerKeyPolicy";
 import { detectToken, filterMentions, replaceRange } from "../inspector/composer/composerModel";
 import { MentionSuggestions } from "../inspector/composer/MentionSuggestions";
+import { useAutosizeTextarea } from "../inspector/composer/useAutosizeTextarea";
 import { CaretMenu } from "../shared/CaretMenu";
+import { applyText, handleListKey } from "../shared/listEditing";
 import { DEFAULT_COMMS_DRAFT, useWhiteboardDraftStore } from "./whiteboardDrafts";
 
 export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): ReactElement {
@@ -38,20 +40,13 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
   const [dismissed, setDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
   useRegisterFocusScope("composer", focused);
+  useAutosizeTextarea(textareaRef, value);
 
   const podDirectory = useMemo(() => directory.filter((entry) => entry.seat.projectId === projectId), [directory, projectId]);
   const token = detectToken(value, caret);
   const items = token.kind === "mention" && !dismissed ? filterMentions(podDirectory, token.query) : [];
   const open = items.length > 0;
   const index = Math.min(activeIndex, Math.max(items.length - 1, 0));
-
-  const placeCaret = (next: number): void => {
-    setCaret(next);
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(next, next);
-    });
-  };
 
   const update = (next: string, nextCaret: number): void => {
     setValue(next);
@@ -60,19 +55,19 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
     setActiveIndex(0);
   };
 
+  /** Typed into the field, so Ctrl+Z takes it back. */
+  const type = (start: number, end: number, insert: string): void => {
+    const { value: next, caret: nextCaret } = replaceRange(value, start, end, insert);
+    if (textareaRef.current) applyText(textareaRef.current, next, nextCaret);
+  };
+
   const acceptMention = (entry: MentionDirectoryEntry): void => {
-    if (token.kind !== "mention") return;
-    const replaced = replaceRange(value, token.start, token.end, `@${entry.handle} `);
-    setValue(replaced.value);
-    placeCaret(replaced.caret);
+    if (token.kind === "mention") type(token.start, token.end, `@${entry.handle} `);
   };
 
   const insertAt = (): void => {
     const before = value.slice(0, caret);
-    const insert = before === "" || /\s$/u.test(before) ? "@" : " @";
-    const replaced = replaceRange(value, caret, caret, insert);
-    update(replaced.value, replaced.caret);
-    placeCaret(replaced.caret);
+    type(caret, caret, before === "" || /\s$/u.test(before) ? "@" : " @");
   };
 
   const submit = async (): Promise<void> => {
@@ -105,6 +100,7 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
         return;
       }
     }
+    if (handleListKey(event, enterToSend ? "shift-enter" : "enter")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       if (open) setDismissed(true);
@@ -144,7 +140,8 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
           aria-activedescendant={open ? `${listId}-${index}` : undefined}
-          disabled={busy}
+          // Not `disabled`: that would take the focus away with every post.
+          readOnly={busy}
           onChange={(event) => update(event.target.value, event.target.selectionStart)}
           onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onKeyDown={onKeyDown}
@@ -164,6 +161,8 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
           title={t(enterToSend ? "whiteboard.composer.post.enter" : "whiteboard.composer.post.ctrlEnter")}
           loading={busy}
           disabled={!value.trim()}
+          // The field keeps the focus, ready for the next post.
+          onMouseDown={(event) => event.preventDefault()}
           onClick={() => void submit()}
         >
           <SendHorizontal />

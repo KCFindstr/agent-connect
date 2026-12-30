@@ -38,6 +38,7 @@ import { pushToast } from "../../../ui";
 import { subscribeComposerFocus } from "../../review/composerFocus";
 import { isAnnotatableRasterMime, renderAnnotatedImageFiles } from "../../review/imageAnnotationCanvas";
 import { conversationForTarget } from "../../shared/conversations";
+import { applyText, handleListKey } from "../../shared/listEditing";
 import { isSeatTurnRunning, resolveStopTarget } from "../seatStopTarget";
 import { MAX_FILES, MAX_TOTAL_BYTES, handover, keptMentions, withMentions } from "./attachmentModel";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
@@ -55,6 +56,7 @@ import {
   firstReviewBatch,
   reviewContextFits,
   insertArtifactChipReference,
+  isNativeTurnCommandId,
   matchCommandInvocation,
   replaceRange,
   selectionStillApplies,
@@ -69,6 +71,7 @@ import {
   addDraftArtifactMention,
   addDraftBtwMention,
   btwDraftKey,
+  clearDraft,
   consumeDraftContext,
   draftKey,
   hasDraftContent,
@@ -88,7 +91,6 @@ import {
   popStashedDraft,
   popStashedFullDraft,
   recordPromptHistory,
-  stashDraft,
   stashFullDraft,
   subscribeStashedDraft,
 } from "./promptHistory";
@@ -105,10 +107,6 @@ const NO_BTWS: BtwState["byId"] = Object.freeze({});
 
 function hasReviewContext(draft: Draft): boolean {
   return draft.lineComments.length > 0 || draft.imageAnnotations.length > 0;
-}
-
-function isNativeTurnCommandId(commandId: string): boolean {
-  return commandId === "plan" || /^(skill|plugin):/.test(commandId);
 }
 
 function resolveArtifactProjectId(
@@ -451,17 +449,19 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
   }, [spotlightSeatId, originSeatId, setMentionTarget]);
   useEffect(() => () => setMentionTarget(null), [setMentionTarget]);
 
+  /** Set while the composer itself types into the field. */
+  const applyingRef = useRef(false);
   const applyValue = useCallback((next: string, nextCaret: number, dismissSuggestions = false): void => {
+    const field = textareaRef.current;
+    if (field) {
+      applyingRef.current = true;
+      applyText(field, next, nextCaret);
+      applyingRef.current = false;
+    }
     writeDraft(draft, { text: next });
     setCaret(nextCaret);
     setActiveIndex(0);
     setDismissed(dismissSuggestions);
-    requestAnimationFrame(() => {
-      const element = textareaRef.current;
-      if (!element) return;
-      element.focus();
-      element.setSelectionRange(nextCaret, nextCaret);
-    });
   }, [draft]);
 
   const acceptCommand = useCallback(
@@ -499,9 +499,8 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
       if (paths.length === 0) return;
       const { value: text, caret: at } = latest.current;
       const next = withMentions(text, from ?? at, to ?? from ?? at, paths);
-      // Written at once: the panel may have closed while the file dialog was open.
       resetHistoryBrowse();
-      writeDraft(draft, { text: next.value, mentions: [...readDraft(draft).mentions, ...paths] });
+      writeDraft(draft, { mentions: [...readDraft(draft).mentions, ...paths] });
       applyValue(next.value, next.caret);
     },
     [applyValue, draft, resetHistoryBrowse],
@@ -788,12 +787,15 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
     if (ime.isComposing(event)) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s") {
       event.preventDefault();
-      if (value.trim().length > 0) {
-        stashDraft(threadKey, value);
+      const current = readDraft(draft);
+      // There is one stash: a draft put away while it is full changes places with it, so none is lost.
+      if (stashedDraft !== null) restoreStashedDraft();
+      else if (hasDraftContent(current)) {
+        stashFullDraft(threadKey, current);
         resetHistoryBrowse();
         setSelected(null);
         setAmbiguous(null);
-        applyValue("", 0);
+        clearDraft(draft);
       }
       return;
     }
@@ -857,6 +859,7 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
         }
       }
     }
+    if (handleListKey(event, enterToSend ? "shift-enter" : "enter")) return;
     if (
       !(suggestions && itemCount > 0) &&
       !event.ctrlKey &&
@@ -972,8 +975,9 @@ export function useComposer({ target, commandSeatId, surface: place, sideChat = 
       value,
       onChange: (event) => {
         const nextValue = event.target.value;
-        resetHistoryBrowse();
         writeDraft(draft, { text: nextValue });
+        if (applyingRef.current) return;
+        resetHistoryBrowse();
         setCaret(event.target.selectionStart);
         setActiveIndex(0);
         setDismissed(false);

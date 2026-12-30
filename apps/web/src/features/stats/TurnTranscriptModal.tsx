@@ -31,7 +31,7 @@ function Item({ item, agent }: { item: TranscriptItem; agent: string }): ReactEl
         <div className={cx("flex max-w-[92%] flex-col gap-1", prompt ? "items-end self-end" : "self-start")}>
           <span className="px-1 text-[11px] font-bold leading-none text-ink-muted">{prompt ? t("transcript.prompt") : <IsolatedLabel text={agent} />}</span>
           <div className={cx("min-w-0 rounded-2xl border-2 px-2.5 py-1.5 shadow-xs [overflow-wrap:anywhere]", prompt ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated")}>
-            <MarkdownLite text={item.text} />
+            <MarkdownLite text={item.text} {...(prompt ? { typed: {} } : {})} />
           </div>
         </div>
       );

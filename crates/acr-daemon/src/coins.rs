@@ -1215,7 +1215,7 @@ mod tests {
             text: "next".into(),
             client_request_id: None,
             delivery: None,
-            btw_mentions: Vec::new(),
+            refs: Default::default(),
         };
         state.note_output(&chat("a", "a", prompt), 6);
         assert_eq!(state.clock.seats.get("a"), None, "a queued prompt is not output");

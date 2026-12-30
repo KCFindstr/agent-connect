@@ -11,7 +11,7 @@ import type { CancelQueuedPromptResult, PromptAttachment, QueuedPrompt, SeatId }
 import { translateCurrent } from "../../../i18n";
 import type { ChatMessageEntry } from "../../../services";
 import { rejectionMessage, toDaemonClientError } from "../../../services";
-import { useGuildStore } from "../../../stores";
+import { openBtwMentions, useGuildStore } from "../../../stores";
 import type { ScopeOrigin } from "../../../stores/guild/support";
 import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/support";
 import { pushToast } from "../../../ui";
@@ -142,15 +142,15 @@ export async function editResendChatMessage(
   const deps: EditResendDeps = { ...DEFAULT_DEPS, ...overrides };
 
   if (entry.delivery !== "queued") {
-    // Non-queued history entries only restore text; refuse attachment-only entries so we never
-    // stash and clear the user's current draft into an empty composer.
+    // Non-queued history entries restore the text and what it named; refuse attachment-only entries so we
+    // never stash and clear the user's current draft into an empty composer.
     if (!entry.text.trim()) return false;
     const nextDraft: Draft = {
       text: entry.text,
       files: [],
-      mentions: [],
-      artifactMentions: [],
-      btwMentions: [],
+      mentions: [...(entry.fileMentions ?? [])],
+      artifactMentions: [...(entry.artifactMentions ?? [])],
+      btwMentions: [...openBtwMentions(entry.btwMentions)],
       lineComments: [],
       imageAnnotations: [],
     };

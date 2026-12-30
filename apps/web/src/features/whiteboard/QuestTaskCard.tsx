@@ -209,7 +209,10 @@ export function QuestTaskCard({
             ariaLabel={t("whiteboard.quests.descriptionLabel")}
             placeholder={t("whiteboard.quests.descriptionPlaceholder")}
             onSubmit={() => void saveEdit()}
-            onCancel={cancelEdit}
+            onCancel={() => {
+              // Escape leaves the editor only when that loses nothing.
+              if (editDraft && buildTaskEditSavePlan(task, editDraft).kind === "noop") cancelEdit();
+            }}
             onUploadingChange={setUploading}
             className="bg-parchment"
           />

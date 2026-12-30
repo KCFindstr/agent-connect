@@ -41,7 +41,7 @@ export class DemoBtw {
     return chat;
   }
 
-  start(seat: SeatInstance, question: string, { btwId: askedId, create, replaceNewest }: BtwStartRequest, attachments: PromptAttachment[] = []): BtwStartResult {
+  start(seat: SeatInstance, question: string, { btwId: askedId, create, replaceNewest, mentions = [] }: BtwStartRequest, attachments: PromptAttachment[] = []): BtwStartResult {
     const btwId = askedId ?? randomId("btw");
     const isNew = askedId === undefined || create === true;
     if (isNew && this.open.has(btwId)) throw new DaemonClientError("CONFLICT", "This side chat is already open");
@@ -88,7 +88,7 @@ export class DemoBtw {
       ...reply.map((_, index) => show(5, { kind: "assistant", text: reply.slice(0, index + 1).join(""), authorLabel: seat.displayName })),
       () => chat.stop?.("completed"),
     ];
-    emit("starting", [entry(1, { kind: "user", text: question, clientRequestId: null }, attachments.length > 0 ? { attachments } : {})], replaced.map(([, item]) => item.id));
+    emit("starting", [entry(1, { kind: "user", text: question, clientRequestId: null, fileMentions: mentions.map(({ path }) => path) }, attachments.length > 0 ? { attachments } : {})], replaced.map(([, item]) => item.id));
     steps.forEach((step, index) => timers.push(setTimeout(step, STEP_MS * (index + 1))));
     return { btwId, seatId: seat.seatId, forkedFromSession: FORKED, turn };
   }

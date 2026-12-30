@@ -26,7 +26,8 @@ use acr_core::ids::{DaemonEpoch, ProjectId, SeatId};
 use acr_core::policy::Principal;
 use acr_core::sqlite::btw::{FinishBtwTurnRecord, FollowupBtwTurnRecord, NewBtwChatRecord};
 use acr_core::sqlite::chat::{
-    bounded_chat_text, ChatContent, ChatEntry, ChatTurnStatus, ChatUserDelivery, CHAT_TEXT_BYTES,
+    bounded_chat_text, ChatContent, ChatEntry, ChatMessageRefs, ChatTurnStatus, ChatUserDelivery,
+    CHAT_TEXT_BYTES,
 };
 use acr_core::sqlite::seats::SeatWorkspaceLookup;
 use acr_drivers::btw::{BtwDriverEvent, BtwSession, BtwSessionOpenRequest, BtwTurnRequest};
@@ -180,6 +181,18 @@ fn turn_key_for(btw_id: &str, turn_number: u32) -> String {
     }
 }
 
+/// The files and artifacts a question names, for its chat entry.
+fn btw_message_refs(
+    mentions: &[acr_core::policy::FileMention],
+    artifact_blocks_json: Option<&str>,
+) -> ChatMessageRefs {
+    let blocks: Vec<acr_core::commands::AttributedContextBlock> = artifact_blocks_json
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default();
+    ChatMessageRefs::new(mentions, &blocks)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_btw_user_entry(
     btw_id: &str,
     seat: &SeatInstance,
@@ -187,6 +200,7 @@ fn build_btw_user_entry(
     seq: i64,
     raw_trimmed_prompt: &str,
     attachments: Vec<acr_core::policy::PromptAttachment>,
+    refs: ChatMessageRefs,
     now: chrono::DateTime<Utc>,
 ) -> ChatEntry {
     let (text, truncated) = bounded_chat_text(raw_trimmed_prompt, CHAT_TEXT_BYTES);
@@ -208,7 +222,7 @@ fn build_btw_user_entry(
             text,
             client_request_id: None,
             delivery: Some(ChatUserDelivery::Delivered),
-            btw_mentions: Vec::new(),
+            refs,
         },
     }
 }
@@ -807,6 +821,7 @@ impl RuntimeManager {
         artifact_blocks_json: Option<String>,
     ) -> CoreResult<BtwStartResult> {
         let _opening = BtwOpeningGuard::try_acquire(&self.opening_btws, &btw_id)?;
+        let refs = btw_message_refs(&mentions, artifact_blocks_json.as_deref());
 
         // Reject duplicate client-supplied btwId before touching driver or storage.
         if self.active_btws.lock().await.contains_key(&btw_id)
@@ -885,8 +900,16 @@ impl RuntimeManager {
         let now = Utc::now();
         let title = btw_title_from_prompt(&display_prompt);
         let entry_attachments: Vec<_> = staged_attachments.iter().map(|f| f.file.clone()).collect();
-        let user_entry =
-            build_btw_user_entry(&btw_id, seat, 1, 1, &display_prompt, entry_attachments, now);
+        let user_entry = build_btw_user_entry(
+            &btw_id,
+            seat,
+            1,
+            1,
+            &display_prompt,
+            entry_attachments,
+            refs,
+            now,
+        );
 
         // Persist ONLY after all checks, staging, and fork open succeeded so failures never leave
         // an empty side chat in SQLite.
@@ -994,6 +1017,7 @@ impl RuntimeManager {
         mentions: Vec<acr_core::policy::FileMention>,
         artifact_blocks_json: Option<String>,
     ) -> CoreResult<BtwStartResult> {
+        let refs = btw_message_refs(&mentions, artifact_blocks_json.as_deref());
         // If a live fork is currently cancelling its prior turn, wait outside locks for it to
         // settle cleanly so immediate follow-up after Stop does not fail with Conflict.
         let maybe_live = self.active_btws.lock().await.get(btw_id).cloned();
@@ -1208,6 +1232,7 @@ impl RuntimeManager {
                 user_seq,
                 &display_prompt,
                 entry_attachments,
+                refs,
                 now,
             );
 
@@ -1381,6 +1406,7 @@ impl RuntimeManager {
             user_seq,
             &display_prompt,
             entry_attachments,
+            refs,
             now,
         );
 
@@ -4334,8 +4360,16 @@ mod tests {
         // B: Unfinished (still streaming in SQLite when daemon exits abruptly).
         let crashed_id = format!("btw-{}", Uuid::new_v4());
         let now = Utc::now();
-        let crashed_user =
-            build_btw_user_entry(&crashed_id, &seat, 1, 1, "Mid-flight crash Q", vec![], now);
+        let crashed_user = build_btw_user_entry(
+            &crashed_id,
+            &seat,
+            1,
+            1,
+            "Mid-flight crash Q",
+            vec![],
+            Default::default(),
+            now,
+        );
         daemon1
             .store()
             .create_btw_chat(&NewBtwChatRecord {
@@ -4942,7 +4976,16 @@ mod tests {
         // 1) Seed a completed side chat with thinking + tool call + user + assistant entries.
         let chat_id = format!("btw-{}", Uuid::new_v4());
         let now = Utc::now();
-        let u1 = build_btw_user_entry(&chat_id, &seat_b, 1, 1, "How is auth checked?", vec![], now);
+        let u1 = build_btw_user_entry(
+            &chat_id,
+            &seat_b,
+            1,
+            1,
+            "How is auth checked?",
+            vec![],
+            Default::default(),
+            now,
+        );
         daemon
             .store()
             .create_btw_chat(&NewBtwChatRecord {
@@ -5153,6 +5196,7 @@ mod tests {
                     i64::from(turn * 2 - 1),
                     &format!("Old Q{turn} for chat {idx} {}", "x".repeat(2000)),
                     vec![],
+                    Default::default(),
                     now,
                 );
                 u.turn_status = ChatTurnStatus::Completed;

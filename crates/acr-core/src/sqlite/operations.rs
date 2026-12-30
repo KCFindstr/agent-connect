@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::project_actions::ActionAdmission;
 use super::prompt_attachments::{link_prompt_files, validate_prompt_files};
 use crate::attachments::{attachment_support, AttachmentSupport};
-use crate::commands::PromptInputEnvelope;
+use crate::commands::{CommandArgs, PromptInputEnvelope};
 use crate::domain::HarnessKind;
 use crate::domain::{ChildAddressHandle, DispatchTarget};
 use crate::error::{CoreError, CoreResult, RejectionCode};
@@ -144,6 +144,26 @@ pub struct PersistedDispatchIntent {
 impl PersistedDispatchIntent {
     pub fn prompt_text(&self) -> String {
         extract_payload_text(&self.input)
+    }
+
+    /// What the chat shows next to the message, without the side chats.
+    fn chat_refs(&self) -> super::chat::ChatMessageRefs {
+        let (is_command, blocks) = match &self.input {
+            PromptInputEnvelope::LiteralPrompt {
+                attributed_context, ..
+            } => (false, attributed_context.as_slice()),
+            PromptInputEnvelope::RegistryCommand { request } => (
+                true,
+                match &request.structured_args {
+                    Some(CommandArgs::Context { blocks }) => blocks.as_slice(),
+                    _ => &[],
+                },
+            ),
+        };
+        super::chat::ChatMessageRefs {
+            is_command,
+            ..super::chat::ChatMessageRefs::new(&self.mentions, blocks)
+        }
     }
 
     pub fn attributed_context_json(&self) -> Option<String> {
@@ -594,8 +614,8 @@ impl SqliteStore {
         }
         if !matches!(principal, Principal::SeatMcp { .. }) {
             use super::chat::{
-                bounded_chat_text, write_chat_entry, ChatContent, ChatEntry, ChatTurnStatus,
-                CHAT_TEXT_BYTES,
+                bounded_chat_text, write_chat_entry, ChatContent, ChatEntry, ChatMessageRefs,
+                ChatTurnStatus, CHAT_TEXT_BYTES,
             };
             let (text, truncated) = bounded_chat_text(&intent.prompt_text(), CHAT_TEXT_BYTES);
             if !text.is_empty() || !files.is_empty() {
@@ -607,8 +627,11 @@ impl SqliteStore {
                     }
                     _ => seat_id.clone(),
                 };
-                let btw_mentions =
-                    super::btw::name_btw_mentions(&mut tx, &request.btw_mentions).await?;
+                let refs = ChatMessageRefs {
+                    btw_mentions: super::btw::name_btw_mentions(&mut tx, &request.btw_mentions)
+                        .await?,
+                    ..intent.chat_refs()
+                };
                 write_chat_entry(
                     &mut tx,
                     &op_id,
@@ -633,7 +656,7 @@ impl SqliteStore {
                             text,
                             client_request_id: None,
                             delivery: None,
-                            btw_mentions,
+                            refs,
                         },
                     },
                 )

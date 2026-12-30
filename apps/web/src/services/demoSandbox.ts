@@ -21,7 +21,7 @@ import type {
   BuildEditRequest,
   BuildUndoEntry,
   CampusLayoutExport,
-  ChatBtwMention,
+  ChatMessageRefs,
   DerivedAnimationState,
   HarnessHealth,
   HostPathCompletionEntry,
@@ -53,6 +53,7 @@ import { parkedCli, projectCoordinator } from "../stores/selectors";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { pushToast } from "../ui";
 import { humanMessage, systemMessage } from "./chatFactory";
+import { messageRefs } from "./messageRefs";
 import { DemoBtw } from "./demo/btw";
 import { DemoDevLog } from "./demo/devLog";
 import { DemoQuotaResets } from "./demo/quotaResets";
@@ -835,7 +836,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       refused: [],
     };
   });
-  const admissions = new Map<string, { input: string; ack: OperationAdmissionAck; btwMentions: ChatBtwMention[] }>();
+  const admissions = new Map<string, { input: string; ack: OperationAdmissionAck; refs: ChatMessageRefs }>();
   const cancelled = new Set<string>();
   const publishedQueues = new Map<string, string>();
   const findRuntime = (seatId: SeatId) => world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId);
@@ -874,10 +875,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     delivery: "delivered" | "canceled" | "failed" = "delivered",
   ): void => {
     if (request.input.kind !== "literal_prompt") return;
-    const btwMentions = admissions.get(request.clientRequestId)?.btwMentions ?? [];
     scheduler.upsertChat(threadKeyForTarget(request.target), {
       ...humanMessage(request.input.text, delivery), id: operationId, turnId, clientRequestId: request.clientRequestId, attachments,
-      ...(btwMentions.length > 0 ? { btwMentions } : {}),
+      ...admissions.get(request.clientRequestId)?.refs,
     });
   };
 
@@ -998,7 +998,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     if (!nativeTurn && request.input.kind !== "literal_prompt" && (request.artifactMentions?.length ?? 0) + (request.btwMentions?.length ?? 0) > 0) {
       throw new DaemonClientError("INVALID_INPUT", "artifactMentions and btwMentions are only supported on literal prompts");
     }
-    const resolvedBlocks = [...validateDemoArtifactMentions(world, seat.projectId, request.artifactMentions ?? []), ...btw.contextFor(seat.projectId, request.btwMentions ?? [])];
+    const artifactBlocks = validateDemoArtifactMentions(world, seat.projectId, request.artifactMentions ?? []);
+    const resolvedBlocks = [...artifactBlocks, ...btw.contextFor(seat.projectId, request.btwMentions ?? [])];
     if (request.input.kind === "literal_prompt") {
       validateDemoAttributedContext([...request.input.attributedContext, ...resolvedBlocks]);
     }
@@ -1028,7 +1029,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       attachments: attachments.map((file) => ({ attachmentId: file.attachmentId,
         handedOver: support[file.kind] === "native" ? "native" : "path" })),
     };
-    admissions.set(request.clientRequestId, { input, ack, btwMentions: btw.named(request.btwMentions ?? []) });
+    const artifacts = artifactBlocks.map(({ sourceLabel, content }) => ({ artifactId: (JSON.parse(content) as { artifactId: string }).artifactId, title: sourceLabel }));
+    const refs = messageRefs(request, artifacts, btw.named(request.btwMentions ?? []));
+    admissions.set(request.clientRequestId, { input, ack, refs });
     if (shouldQueue && request.input.kind === "literal_prompt") {
       const positions = [...prompts.values()].filter(({ record }) => record.seatId === seatId)
         .map(({ record }) => record.position);

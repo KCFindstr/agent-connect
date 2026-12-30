@@ -186,6 +186,7 @@ function PostCard({
             text={post.contentMd}
             className="text-[13px] leading-relaxed text-ink"
             richContext={resolvedSeatId ? { projectId: post.projectId, seatId: resolvedSeatId } : { projectId: post.projectId }}
+            {...(!native && post.authorSeatId === null ? { typed: {} } : {})}
           />
         )}
         {undelivered.length > 0 ? (

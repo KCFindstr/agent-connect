@@ -5,6 +5,8 @@
  */
 import type { ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 
+import { isAllowedExternalUrl } from "./externalLinks";
+
 export const MENTION_SEPARATOR = "·";
 
 // Scripts written without spaces between words: an `@` right after them still starts a mention.
@@ -52,6 +54,37 @@ export function urlEnd(text: string, from: number): number {
     else if (ch === ")" && (depth -= 1) < 0) break;
   }
   return at;
+}
+
+const WEB_ADDRESS = /https?:\/\//iy;
+
+/**
+ * The web address written out at `at`, without the punctuation of the sentence around it. `url` is `null`
+ * when it cannot be opened. `end` is where to read on.
+ */
+export function webAddressAt(text: string, at: number): { url: string | null; end: number } | null {
+  WEB_ADDRESS.lastIndex = at;
+  if (!WEB_ADDRESS.test(text) || /[A-Za-z0-9]/.test(text[at - 1] ?? "")) return null;
+  const whole = urlEnd(text, WEB_ADDRESS.lastIndex);
+  let end = whole;
+  while (end > at && ".,!?;:]}*_~".includes(text[end - 1] ?? "")) end -= 1;
+  const url = text.slice(at, end);
+  return isAllowedExternalUrl(url) ? { url, end } : { url: null, end: whole };
+}
+
+/** `@path`, quoted when the path has spaces. */
+export function mentionText(path: string): string {
+  return /\s/.test(path) ? `@"${path}"` : `@${path}`;
+}
+
+/** True when the text at `at` names this whole file. */
+export function namesFileAt(text: string, at: number, path: string): boolean {
+  const token = mentionText(path);
+  return (
+    text.startsWith(token, at) &&
+    /\s|[([{"'，。（]/u.test(text[at - 1] ?? " ") &&
+    /[\s.,;:!?)\]}"'，。；：！？）]/u.test(text[at + token.length] ?? " ")
+  );
 }
 
 /** Offsets of every `@` that may start a mention: outside URLs, and not inside a word, path, or address. */

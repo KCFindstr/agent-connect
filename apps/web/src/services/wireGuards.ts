@@ -8,7 +8,7 @@ import type {
   ApprovalFullPayloadView, ApprovalMode, ApprovalModeOutcome, ApprovalRiskClass, ArtifactMention,
   ArtifactVersion, AttributedContextBlock, CancelQueuedPromptResult, CliEnvVar, DevLogEntry, DevLogPage, QuotaResetCredit, QuotaResets,
   SettingSpec, SettingValue, SettingValues, UseQuotaResetResult,
-  CausalChain, ChatBtwMention, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
+  CausalChain, ChatArtifactMention, ChatBtwMention, ChatHistoryAroundWireResult, ChatHistoryPage, ChatSentComment, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, SetQuotaResumeResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
@@ -473,13 +473,21 @@ function isParsedToolOutput(v: unknown): boolean {
   }
 }
 
+const isChatArtifactMention: Guard<ChatArtifactMention> = (v): v is ChatArtifactMention => isRecord(v) && isNeStr(v.artifactId) && isStr(v.title);
+const isChatSentComment: Guard<ChatSentComment> = (v): v is ChatSentComment => isRecord(v) && isStr(v.label) && isStr(v.text);
 const isChatBtwMention: Guard<ChatBtwMention> = (v): v is ChatBtwMention => isRecord(v) && isNeStr(v.btwId) && isStr(v.title);
+const hasChatMessageRefs = (v: Record<string, unknown>): boolean =>
+  (v.isCommand === undefined || isBool(v.isCommand)) &&
+  (v.fileMentions === undefined || arrayOf(isStr)(v.fileMentions)) &&
+  (v.artifactMentions === undefined || arrayOf(isChatArtifactMention)(v.artifactMentions)) &&
+  (v.comments === undefined || arrayOf(isChatSentComment)(v.comments)) &&
+  (v.btwMentions === undefined || arrayOf(isChatBtwMention)(v.btwMentions));
 
 export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
   isRecord(v) && isNeStr(v.id) && isPos(v.seq) && isNeStr(v.seatId) && isNeStr(v.projectId) &&
   isNeStr(v.threadKey) && isNeStr(v.turnId) && isTime(v.createdAt) && isTime(v.updatedAt) &&
   isStr(v.turnStatus) && isBool(v.truncated) && (
-    (v.kind === "user" && isStr(v.text) && (v.btwMentions === undefined || arrayOf(isChatBtwMention)(v.btwMentions))) ||
+    (v.kind === "user" && isStr(v.text) && hasChatMessageRefs(v)) ||
     (v.kind === "assistant" && isStr(v.text) && isStr(v.authorLabel)) ||
     (v.kind === "tool_call" && isStr(v.toolName) && isStr(v.input) &&
       (v.category === undefined || isStr(v.category)) &&

@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { childThreadKey, seatThreadKey } from "../../services";
-import { childSessionContextFor, dispatchTargetFor, openBtwMentions, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
+import { childSessionContextFor, dispatchTargetFor, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
@@ -21,6 +21,7 @@ import { ContextFillPillView, contextPercent } from "./composer/ContextFillPill"
 import { UsageCard } from "./composer/UsageCard";
 import { draftKey } from "./composer/drafts";
 import { editResendChatMessage } from "./composer/editResendMessage";
+import { resendChatMessage } from "./composer/resendMessage";
 import type { ApprovalSurface } from "./approvals/useApprovalSurface";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
 import { BackgroundTasksBar } from "./BackgroundTasksBar";
@@ -47,7 +48,6 @@ export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatPr
   const hasOlder = useGuildStore((state) => (state.chatCursorByThread[threadKey] ?? null) !== null);
   const loadingOlder = useGuildStore((state) => state.loadingOlderByThread[threadKey] === true);
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
-  const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const setQuotaResume = useGuildStore((state) => state.setQuotaResume);
   const canInterruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
   const target = useMemo(() => dispatchTargetFor(seat.seatId, child), [seat.seatId, child]);
@@ -72,13 +72,9 @@ export function QuestChatTab({ seat, child, surface = "inspector" }: QuestChatPr
   }, [loadOlderChatHistory, threadKey]);
   const handleRetryMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!target) return;
-      const availableAttachments = (entry.attachments ?? []).filter((item) => item.available !== false);
-      const attachmentIds = availableAttachments.map((item) => item.attachmentId);
-      if (!entry.text.trim() && attachmentIds.length === 0) return;
-      void submitPrompt(target, entry.text, { attachmentIds, btwMentions: openBtwMentions(entry.btwMentions) }, availableAttachments);
+      if (target) void resendChatMessage(entry, target, childId ? null : seat.seatId);
     },
-    [submitPrompt, target],
+    [target, childId, seat.seatId],
   );
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {

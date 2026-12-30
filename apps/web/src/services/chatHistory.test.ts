@@ -13,6 +13,7 @@ import {
   reconcileAuthoritativeChatThreads,
   reconcileRewoundThreadEntries,
 } from "./chatHistory";
+import { messageRefs } from "./messageRefs";
 import { mergeCompanionProject, toCompanionPod } from "./companionSnapshot";
 import { dispatchDaemonEvent } from "./daemonEvents";
 import { createDemoChains } from "./demo/chains";
@@ -152,9 +153,25 @@ export function runChatHistoryTests(): number {
   check(mergeThreads({ [threadKey]: [settled] }, local)[threadKey]?.length === 1, "history hydration also reconciles the prompt");
   check(settled.seq === user.seq, "chatEntryForUi preserves positive finite seq");
   const btwMentions = [{ btwId: "btw-1", title: "Why three?" }];
-  const mentioning: ChatWireEntry = { ...user, btwMentions };
+  const refs = {
+    isCommand: true,
+    fileMentions: ["src/app.ts"],
+    artifactMentions: [{ artifactId: "art-1", title: "Plan" }],
+    comments: [{ label: "app.ts (L3)", text: "Rename this,\nplease" }],
+    btwMentions,
+  };
+  const mentioning: ChatWireEntry = { ...user, ...refs };
   const mentioned = chatEntryForUi(mentioning);
-  check(mentioned.kind === "message" && mentioned.btwMentions === btwMentions && isChatEntry(mentioning), "a sent message names the side chats that went along");
+  check(mentioned.kind === "message" && Object.entries(refs).every(([key, value]) => mentioned[key as keyof typeof refs] === value) && isChatEntry(mentioning), "a sent message keeps what it named and took along");
+  // The entry shown while it is being sent is read from the request, and has to say the same.
+  const block = { sourceKind: "file_comment", sourceLabel: "app.ts (L3)", content: "Target: file app.ts (L3)\nComment: Rename this,\nplease" };
+  const other = { sourceKind: "btw_mention", sourceLabel: "Why three?", content: "Q: Why three?" };
+  const command = { commandId: "plan", catalogRevision: 1, args: "", targetSeatId: "seat-1", clientRequestId: "req", structuredArgs: { kind: "context" as const, blocks: [block, other] } };
+  check(
+    JSON.stringify(messageRefs({ input: { kind: "registry_command", request: command }, mentions: [{ path: "src/app.ts" }] }, refs.artifactMentions, btwMentions)) === JSON.stringify(refs),
+    "a command's references are read from its request",
+  );
+  check(JSON.stringify(messageRefs({ input: { kind: "literal_prompt", text: "Hi", attributedContext: [] } })) === "{}", "a plain message has none");
   check(isChatEntry(user) && !isChatEntry({ ...user, btwMentions: [{ btwId: "btw-1" }] }), "a side chat without a title is refused, none at all is fine");
 
   // Timeline ordering: seq takes precedence over timestamps, and whole-second Z sorts before fractional .123Z.

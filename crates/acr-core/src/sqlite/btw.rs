@@ -543,7 +543,7 @@ mod tests {
     use crate::commands::PromptInputEnvelope;
     use crate::domain::DispatchTarget;
     use crate::policy::{OperationAdmissionRequest, Principal};
-    use crate::sqlite::chat::{ChatContent, ChatTurnStatus, ChatUserDelivery};
+    use crate::sqlite::chat::{ChatContent, ChatMessageRefs, ChatTurnStatus, ChatUserDelivery};
     use std::path::Path;
 
     fn sample_user_entry(btw_id: &str, turn: u32, seq: i64, text: &str) -> ChatEntry {
@@ -570,7 +570,7 @@ mod tests {
                 text: text.into(),
                 client_request_id: None,
                 delivery: Some(ChatUserDelivery::Delivered),
-                btw_mentions: Vec::new(),
+                refs: ChatMessageRefs::default(),
             },
         }
     }
@@ -684,11 +684,11 @@ mod tests {
             .operation_id;
         store.delete_btw_chat(btw_id).await.unwrap().unwrap();
         let sent = store.chat_user_entry(&op_id).await.unwrap().unwrap();
-        let ChatContent::User { btw_mentions, .. } = &sent.content else {
+        let ChatContent::User { refs, .. } = &sent.content else {
             panic!("expected the user message");
         };
         assert_eq!(
-            *btw_mentions,
+            refs.btw_mentions,
             [ChatBtwMention {
                 btw_id: btw_id.into(),
                 title: "Second Q".into(),

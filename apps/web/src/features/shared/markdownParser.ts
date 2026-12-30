@@ -13,7 +13,7 @@
 import { MAX_AUTO_EXPANDED_HTML_EMBEDS, MAX_MARKDOWN_CHARS } from "@acr/shared-types";
 
 import { isAllowedExternalUrl } from "../../services/externalLinks";
-import { MENTION_SEPARATOR, mentionStarts, mentionToken } from "../../services/mentions";
+import { MENTION_SEPARATOR, mentionStarts, mentionText, mentionToken, namesFileAt, webAddressAt } from "../../services/mentions";
 
 export { MAX_AUTO_EXPANDED_HTML_EMBEDS, MAX_MARKDOWN_CHARS };
 
@@ -60,6 +60,8 @@ export type TableAlignment = "left" | "center" | "right" | null;
 
 export interface MarkdownListItem {
   checked: boolean | null;
+  /** The number a person typed. Markdown itself counts on from the first item. */
+  number?: number;
   children: MarkdownInlineNode[];
   blocks?: MarkdownAstBlock[];
 }
@@ -382,6 +384,10 @@ export function classifyLinkTarget(rawHref: string, options?: MarkdownParseOptio
 export interface MarkdownParseOptions {
   /** Workspace-relative directory of the source document (e.g. `docs` for `docs/guide.md`). */
   baseDir?: string;
+  /** What a person typed, shown line by line and numbered as written. Its `@path` mentions of these files are links. */
+  typed?: { files?: readonly string[] };
+  /** The text of a link, where an address is no link of its own. */
+  linkText?: boolean;
 }
 
 /** Classifies a markdown image `src` into an allowlisted `MarkdownImageSource`, or `null` if unsafe. */
@@ -847,7 +853,7 @@ export function parseMarkdownInline(
       if (match) {
         const target = classifyLinkTarget(match.dest, options);
         if (target) {
-          const children = parseMarkdownInline(match.label, depth + 1, options);
+          const children = parseMarkdownInline(match.label, depth + 1, { ...options, linkText: true });
           nodes.push({ kind: "link", target, children });
         } else {
           // Downgrade disallowed schemes safely to plain text.
@@ -918,7 +924,16 @@ export function parseMarkdownInline(
       }
     }
 
-    // 8. Agent mentions: `@seat:<seatId>` or bare `@Handle`
+    // 8. Files a person mentioned (`@src/app.ts`), then agents: `@seat:<seatId>` or bare `@Handle`
+    if (ch === "@") {
+      const relPath = options?.typed?.files?.find((path) => namesFileAt(input, i, path));
+      if (relPath !== undefined) {
+        const raw = mentionText(relPath);
+        nodes.push({ kind: "link", target: { kind: "file", relPath }, children: [{ kind: "text", text: raw }] });
+        i += raw.length;
+        continue;
+      }
+    }
     if (ch === "@" && mentions.has(i)) {
       if (input.startsWith("@seat:", i)) {
         let j = i + "@seat:".length;
@@ -965,6 +980,20 @@ export function parseMarkdownInline(
       }
     }
 
+    // 11. Bare web address, also as `<https://...>`
+    if (!options?.linkText && (ch === "h" || ch === "H" || ch === "<")) {
+      const bracket = ch === "<" ? 1 : 0;
+      const address = webAddressAt(input, i + bracket);
+      if (address && (bracket === 0 || input[address.end] === ">")) {
+        const { url } = address;
+        const end = address.end + bracket;
+        if (url === null) pushText(nodes, input.slice(i, end));
+        else nodes.push({ kind: "link", target: { kind: "external", url }, children: [{ kind: "text", text: url }] });
+        i = end;
+        continue;
+      }
+    }
+
     // Bare absolute paths are also file references. Spaces in paths use a code span or link.
     if (i === 0 || /[\s("'[]/.test(input[i - 1] ?? "")) {
       ABSOLUTE_PATH_TOKEN_RE.lastIndex = i;
@@ -990,6 +1019,7 @@ export function parseMarkdownInline(
       if (
         next === "\\" || next === "`" || next === "!" || next === "[" ||
         next === "*" || next === "_" || next === "~" || next === "@" || next === "a" ||
+        next === "h" || next === "H" || next === "<" ||
         /[\s("'[]/.test(input[i - 1] ?? "")
       ) {
         break;
@@ -1608,8 +1638,9 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
             continue;
           }
 
-          // Unindented non-list line: stop on block boundaries or after nested blocks/blank lines.
-          if (sawBlankInItem || nestedLines.length > 0 || isBlockBoundary(index)) {
+          // Unindented non-list line: stop on block boundaries or after nested blocks/blank lines. A person
+          // who writes on below the list means a new paragraph.
+          if (ctx.inlineOptions?.typed || sawBlankInItem || nestedLines.length > 0 || isBlockBoundary(index)) {
             continueList = false;
             break;
           }
@@ -1638,6 +1669,7 @@ function parseLinesToBlocks(lines: readonly string[], ctx: ParseContext, depth: 
 
         items.push({
           checked,
+          ...(ctx.inlineOptions?.typed && current.start !== undefined ? { number: current.start } : {}),
           children: parseMarkdownInline(itemTextLines.join("\n"), 0, ctx.inlineOptions),
           ...(itemBlocks && itemBlocks.length > 0 ? { blocks: itemBlocks } : {}),
         });
@@ -1692,7 +1724,7 @@ export function parseMarkdown(
     htmlEmbedCount: 0,
     totalBlocks: 0,
     truncated: overCap,
-    ...(options?.baseDir ? { inlineOptions: { baseDir: options.baseDir } } : {}),
+    ...(options ? { inlineOptions: options } : {}),
   };
   const blocks = parseLinesToBlocks(lines, ctx, 0);
   return {

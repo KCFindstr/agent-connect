@@ -44,6 +44,11 @@ export function StatusChip({ family, status, label, title }: {
   );
 }
 
+/** The `/command` a message started with, as the message box marks it. */
+export function CommandChip({ label }: { label: ReactNode }): ReactElement {
+  return <span className="rc-chip border-gold/70 bg-gold/25 text-ink">{label}</span>;
+}
+
 interface ChipShellProps {
   interactive: boolean;
   onOpen?: ChipOpenHandler;

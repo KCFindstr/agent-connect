@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { GuildButton, cx } from "../../ui";
+import { applyTextEdit, handleListKey } from "../shared/listEditing";
 import { WAKE_PROMPT_PLACEHOLDERS } from "./autoWakeModel";
 
 export interface WakePromptEditorProps {
@@ -52,21 +53,10 @@ export function WakePromptEditor({
   const dirty = draft !== committed;
 
   const insertPlaceholder = (token: string): void => {
-    if (disabled) return;
-    const el = textareaRef.current;
-    if (!el) {
-      setDraft((prev) => `${prev}${token}`);
-      return;
-    }
-    const start = el.selectionStart ?? draft.length;
-    const end = el.selectionEnd ?? start;
-    const next = `${draft.slice(0, start)}${token}${draft.slice(end)}`;
-    setDraft(next);
-    window.requestAnimationFrame(() => {
-      el.focus();
-      const caret = start + token.length;
-      el.setSelectionRange(caret, caret);
-    });
+    const field = textareaRef.current;
+    if (disabled || !field) return;
+    const { selectionStart: start, selectionEnd: end } = field;
+    applyTextEdit(field, { start, end, insert: token, caret: start + token.length });
   };
 
   const commit = (): void => {
@@ -84,7 +74,7 @@ export function WakePromptEditor({
         {...ime.compositionHandlers}
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
-          if (ime.isComposing(event)) return;
+          if (ime.isComposing(event) || handleListKey(event)) return;
           if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
             event.preventDefault();
             commit();

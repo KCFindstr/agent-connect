@@ -4,9 +4,10 @@
  */
 import type { SeatInstance, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
 import { ArrowLeft, Copy, Download, GitFork, MoreHorizontal, OctagonX } from "lucide-react";
-import type { FormEvent, ReactElement } from "react";
+import type { ReactElement } from "react";
 import { useRef, useState } from "react";
 
+import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { childThreadKey, seatThreadKey, type ChatEntry } from "../../services";
 import { findPod, useGuildStore, useUiStore, useUserName, type InspectorTab } from "../../stores";
@@ -140,6 +141,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
   const [exporting, setExporting] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
   const [forkName, setForkName] = useState("");
+  const ime = useImeGuard();
   const [forking, setForking] = useState(false);
 
   const unsupported = t("inspector.controls.unsupported");
@@ -245,8 +247,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
     setForkOpen(true);
   };
 
-  const handleConfirmFork = async (e: FormEvent): Promise<void> => {
-    e.preventDefault();
+  const handleConfirmFork = async (): Promise<void> => {
     if (forking) return;
     setForking(true);
     try {
@@ -336,13 +337,13 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
             <GuildButton size="sm" variant="ghost" disabled={forking} onClick={() => setForkOpen(false)}>
               {t("chat.fork.cancel")}
             </GuildButton>
-            <GuildButton size="sm" variant="gold" disabled={forking} onClick={(e) => void handleConfirmFork(e)}>
+            <GuildButton size="sm" variant="gold" disabled={forking} onClick={() => void handleConfirmFork()}>
               {forking ? t("chat.fork.forking") : t("chat.fork.confirm")}
             </GuildButton>
           </div>
         }
       >
-        <form onSubmit={(e) => void handleConfirmFork(e)} className="flex flex-col gap-3">
+        <form {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void handleConfirmFork())} className="flex flex-col gap-3">
           <p className="text-[13px] leading-relaxed text-ink-soft">
             {t("chat.fork.description", { name: seat.displayName, project: pod?.name ?? seat.projectId })}
           </p>
@@ -350,6 +351,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
             <span className="text-[12px] font-bold text-ink">{t("chat.fork.nameLabel")}</span>
             <input
               type="text"
+              data-autofocus
               value={forkName}
               disabled={forking}
               onChange={(e) => setForkName(e.target.value)}

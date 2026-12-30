@@ -42,6 +42,9 @@ try {
   const touchMenuMod = await server.ssrLoadModule("/src/hooks/touchMenu.test.ts");
   console.log(`PASS touchMenu.test.ts (${touchMenuMod.runTouchMenuTests().passed} groups)`);
 
+  const keptTextMod = await server.ssrLoadModule("/src/hooks/useKeptText.test.ts");
+  console.log(`PASS useKeptText.test.ts (${keptTextMod.runKeptTextTests()} groups)`);
+
   const depthMod = await server.ssrLoadModule("/src/campus/depthOrdering3d.test.ts");
   const depthRes = depthMod.runDepthOrdering3dTests();
   console.log(`PASS depthOrdering3d.test.ts (${depthRes.passed} groups)`);
@@ -138,10 +141,16 @@ try {
   const editResendMod = await server.ssrLoadModule("/src/features/inspector/composer/editResendMessage.test.ts");
   console.log(`PASS editResendMessage.test.ts (${(await editResendMod.runEditResendMessageTests()).passed} groups)`);
 
+  const resendMod = await server.ssrLoadModule("/src/features/inspector/composer/resendMessage.test.ts");
+  console.log(`PASS resendMessage.test.ts (${await resendMod.runResendMessageTests()} groups)`);
+
   const promptHistoryMod = await server.ssrLoadModule("/src/features/inspector/composer/promptHistory.test.ts");
   console.log(`PASS promptHistory.test.ts (${promptHistoryMod.runPromptHistoryTests()} groups)`);
   const autosizeMod = await server.ssrLoadModule("/src/features/inspector/composer/autosize.test.ts");
   console.log(`PASS autosize.test.ts (${autosizeMod.runAutosizeTests()} groups)`);
+
+  const listEditingMod = await server.ssrLoadModule("/src/features/shared/listEditing.test.ts");
+  console.log(`PASS listEditing.test.ts (${listEditingMod.runListEditingTests()} groups)`);
 
   const largePasteMod = await server.ssrLoadModule("/src/features/inspector/composer/largePaste.test.ts");
   console.log(`PASS largePaste.test.ts (${largePasteMod.runLargePasteTests()} groups)`);

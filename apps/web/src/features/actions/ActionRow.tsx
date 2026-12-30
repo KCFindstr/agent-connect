@@ -1,9 +1,10 @@
 /** One project quest: send it, see how the last run went, change it. */
 import type { ActionRun, ActionRunState, ProjectAction } from "@acr/shared-types";
 import { ArrowDown, ArrowUp, Pencil, Play, Square, Swords, Trash2 } from "lucide-react";
-import type { FormEvent, ReactElement } from "react";
+import type { ReactElement } from "react";
 import { useState } from "react";
 
+import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, GuildButton, GuildTextField, cx } from "../../ui";
@@ -47,6 +48,7 @@ export function ActionRow({ action, editable, busy, first, last, onRun, onStop, 
   const { t } = useI18n();
   const [asking, setAsking] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const ime = useImeGuard();
   const [values, setValues] = useState<Record<string, string>>({});
   const run = action.lastRun;
   const running = run?.state === "running" ? run : null;
@@ -57,11 +59,6 @@ export function ActionRow({ action, editable, busy, first, last, onRun, onStop, 
     setAsking(false);
     onRun(Object.fromEntries(action.inputs.map(({ key, defaultValue }) => [key, values[key] ?? defaultValue])));
   };
-  const submit = (event: FormEvent): void => {
-    event.preventDefault();
-    start();
-  };
-
   return (
     <li className="flex min-w-0 flex-col gap-2 rounded-2xl border-2 border-gold/50 bg-parchment-elevated px-3 py-2">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -119,7 +116,7 @@ export function ActionRow({ action, editable, busy, first, last, onRun, onStop, 
         </div>
       ) : null}
       {asking && running === null ? (
-        <form onSubmit={submit} className="flex min-w-0 flex-wrap items-end gap-2 border-t border-gold/30 pt-2">
+        <form {...ime.compositionHandlers} onSubmit={ime.guardSubmit(start)} className="flex min-w-0 flex-wrap items-end gap-2 border-t border-gold/30 pt-2">
           {action.inputs.map(({ key, label, defaultValue }) => (
             <GuildTextField key={key} size="sm" className="min-w-[10rem] flex-1" label={label.trim() === "" ? key : label} value={values[key] ?? defaultValue} onValueChange={(value) => setValues((current) => ({ ...current, [key]: value }))} />
           ))}

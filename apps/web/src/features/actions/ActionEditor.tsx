@@ -6,6 +6,7 @@ import { Fragment, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { GuildButton, GuildSelect, GuildTextField, cx } from "../../ui";
+import { handleListKey } from "../shared/listEditing";
 import { familyName } from "../stats/ledgerMeta";
 import { ACTION_LIMITS, emptyStep, inputReference, keyError, movedSteps, targetChoices, targetOf, targetValue } from "./actionModel";
 
@@ -83,6 +84,7 @@ export function ActionEditor({ pod, seats, fields, onChange }: ActionEditorProps
                 value={step.text}
                 maxLength={ACTION_LIMITS.text}
                 onChange={(event) => setStep(index, { text: event.target.value })}
+                onKeyDown={(event) => void handleListKey(event)}
                 className={TEXTAREA}
               />
               {index > 0 ? (

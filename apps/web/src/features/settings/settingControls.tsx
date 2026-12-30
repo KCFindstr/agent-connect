@@ -11,11 +11,12 @@ import { isValidModelId } from "../agents/agentDraft";
 import { useModelChoices } from "../agents/modelChoices";
 import { ChoiceCards } from "../shared/ChoiceCards";
 import { ChoiceChips } from "../shared/ChoiceChips";
+import { handleListKey } from "../shared/listEditing";
 import { CommandControl, FolderControl, FoldersControl, TagsControl } from "./listControls";
 import { LadderControl, NumberControl, ZonesControl } from "./numberControls";
 import { cardFace, chipFace, lookOf } from "./settingLooks";
 import { choiceText, noneText, valueText } from "./settingText";
-import { useDraft } from "./useSettled";
+import { useDraft, useSaveOnLeave } from "./useSettled";
 
 /** Everything a row needs to show and change one setting, wherever it is stored. */
 export interface SettingBinding {
@@ -111,11 +112,11 @@ function TextControl({ id, binding }: ControlProps): ReactElement {
   const { spec, value, disabled, set } = binding;
   const stored = typeof value === "string" ? value : "";
   const [draft, setDraft] = useDraft(stored);
-  const commit = (): void => {
+  const commit = useSaveOnLeave(draft, () => {
     const text = draft.trim();
     setDraft(text);
     if (text !== stored) set(text === "" && spec.nullable ? null : text);
-  };
+  });
   return (
     <GuildTextField
       id={id}
@@ -138,6 +139,9 @@ function LongTextControl({ id, binding }: ControlProps): ReactElement {
   const { spec, value, disabled, set } = binding;
   const stored = typeof value === "string" ? value : "";
   const [draft, setDraft] = useDraft(stored);
+  const commit = useSaveOnLeave(draft, () => {
+    if (draft !== stored) set(draft);
+  });
   return (
     <textarea
       id={id}
@@ -146,9 +150,8 @@ function LongTextControl({ id, binding }: ControlProps): ReactElement {
       disabled={disabled}
       placeholder={noneText(t, spec.key)}
       onChange={(event) => setDraft(event.target.value)}
-      onBlur={() => {
-        if (draft !== stored) set(draft);
-      }}
+      onKeyDown={(event) => void handleListKey(event)}
+      onBlur={commit}
       className="w-full min-w-0 resize-y rounded-xl border-2 border-gold bg-parchment-elevated px-2.5 py-1.5 text-[13px] leading-snug text-ink outline-none placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40 disabled:opacity-60"
     />
   );

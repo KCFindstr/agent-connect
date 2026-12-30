@@ -11,6 +11,7 @@ import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { GuildBadge, GuildButton, cx } from "../../ui";
 import type { DraftImageAnnotation, DraftLineComment } from "../inspector/composer/drafts";
+import { handleListKey } from "../shared/listEditing";
 
 export interface ReviewItemListProps {
   comments: readonly DraftLineComment[];
@@ -61,7 +62,7 @@ function ItemRow({ id, body, editing, onEdit, onCancel, onSave, onDelete, onOpen
     if (trimmed !== "") onSave(trimmed);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (isImeComposing(event.nativeEvent)) return;
+    if (isImeComposing(event.nativeEvent) || handleListKey(event)) return;
     if (event.key === "Escape") {
       // Local only: a surrounding modal or popover must stay open.
       event.preventDefault();
@@ -127,6 +128,7 @@ function ItemRow({ id, body, editing, onEdit, onCancel, onSave, onDelete, onOpen
         <div className="flex flex-col gap-1.5">
           <textarea
             autoFocus
+            onFocus={({ currentTarget: field }) => field.setSelectionRange(field.value.length, field.value.length)}
             value={value}
             rows={2}
             maxLength={4000}

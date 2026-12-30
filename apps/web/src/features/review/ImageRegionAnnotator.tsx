@@ -198,6 +198,7 @@ export function ImageRegionAnnotator({ artifact, imageUrl, reviewKey, className 
         anchor={popover.anchor}
         title={t("review.image.regionLabel", { number: regions.length + 1 })}
         placeholder={t("review.image.commentPlaceholder")}
+        draftKey={reviewKey}
         onSubmit={(body) => submitNew(popover, body)}
         onClose={() => setPopover(null)}
       />
@@ -209,6 +210,7 @@ export function ImageRegionAnnotator({ artifact, imageUrl, reviewKey, className 
         anchor={popover.anchor}
         title={t("review.image.regionLabel", { number: editingIndex + 1 })}
         placeholder={t("review.image.commentPlaceholder")}
+        draftKey={`${reviewKey}:${editing.id}`}
         initialBody={editing.body}
         editing
         onSubmit={(body) => {

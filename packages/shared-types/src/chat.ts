@@ -109,8 +109,33 @@ export interface ChatBtwMention {
   title: string;
 }
 
+/** A pinned artifact as it was called when the message was sent. */
+export interface ChatArtifactMention {
+  artifactId: string;
+  title: string;
+}
+
+/** A comment on lines or on an image region that went along with a message. */
+export interface ChatSentComment {
+  /** What it is about, such as `app.ts (L3-L9)`. */
+  label: string;
+  text: string;
+}
+
+/** What a sent message names or took along, for the chat to show. The files are `attachments`. */
+export interface ChatMessageRefs {
+  /** The text starts with a `/command` that ran as one. */
+  isCommand?: boolean;
+  /** Project files the text names as `@path`. */
+  fileMentions?: readonly string[];
+  artifactMentions?: readonly ChatArtifactMention[];
+  comments?: readonly ChatSentComment[];
+  /** The `/btw` side chats that went along. */
+  btwMentions?: readonly ChatBtwMention[];
+}
+
 export type ChatWireEntry = ChatWireEntryBase & (
-  | { kind: "user"; text: string; clientRequestId: string | null; delivery?: ChatUserDelivery; btwMentions?: ChatBtwMention[] }
+  | ({ kind: "user"; text: string; clientRequestId: string | null; delivery?: ChatUserDelivery } & ChatMessageRefs)
   | { kind: "assistant"; text: string; authorLabel: string }
   | {
       kind: "tool_call";

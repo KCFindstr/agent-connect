@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection, SqlitePool};
 
+use crate::commands::AttributedContextBlock;
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{DaemonEpoch, MAX_SAFE_JS_INT};
-use crate::policy::Principal;
+use crate::policy::{FileMention, Principal};
 use crate::redaction::{could_be_secret_token_prefix, redact_sensitive_text, strip_bidi_overrides};
 use crate::runtime::OperationState;
 use crate::tool_command::{ParsedToolCommand, ParsedToolOutput};
@@ -19,6 +20,8 @@ use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 pub const CHAT_TEXT_BYTES: usize = 512 * 1024;
 pub const CHAT_IDENTIFIER_BYTES: usize = 256;
 pub const CHAT_THREAD_KEY_BYTES: usize = 1024;
+/// A path, title or comment shown next to a sent message.
+const CHAT_REF_BYTES: usize = 2 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +102,81 @@ pub struct ChatBtwMention {
     pub title: String,
 }
 
+/// A pinned artifact as it was called when the message was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatArtifactMention {
+    pub artifact_id: String,
+    pub title: String,
+}
+
+/// A comment on lines or on an image region that went along with a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSentComment {
+    /// What it is about, such as `app.ts (L3-L9)`.
+    pub label: String,
+    pub text: String,
+}
+
+/// What a sent message names or took along, for the chat to show. The files are `attachments`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageRefs {
+    /// The text starts with a `/command` that ran as one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_command: bool,
+    /// Project files the text names as `@path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_mentions: Vec<ChatArtifactMention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<ChatSentComment>,
+    /// The `/btw` side chats that went along.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub btw_mentions: Vec<ChatBtwMention>,
+}
+
+impl ChatMessageRefs {
+    /// Reads the mentioned files, and the artifacts and comments among the context blocks.
+    pub fn new(files: &[FileMention], blocks: &[AttributedContextBlock]) -> Self {
+        let bounded = |text: &str| bounded_chat_text(text, CHAT_REF_BYTES).0;
+        let mut refs = Self {
+            file_mentions: files.iter().map(|file| bounded(&file.path)).collect(),
+            ..Self::default()
+        };
+        for block in blocks {
+            match block.source_kind.as_str() {
+                "artifact_mention" => {
+                    let content: serde_json::Value =
+                        serde_json::from_str(&block.content).unwrap_or_default();
+                    refs.artifact_mentions
+                        .extend(
+                            content["artifactId"]
+                                .as_str()
+                                .map(|id| ChatArtifactMention {
+                                    artifact_id: id.to_owned(),
+                                    title: bounded(&block.source_label),
+                                }),
+                        );
+                }
+                "artifact_comment" | "diff_comment" | "file_comment" | "image_annotation" => {
+                    refs.comments
+                        .extend(block.content.split_once("\nComment: ").map(|(_, text)| {
+                            ChatSentComment {
+                                label: bounded(&block.source_label),
+                                text: bounded(text),
+                            }
+                        }));
+                }
+                _ => {}
+            }
+        }
+        refs
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -111,9 +189,8 @@ pub enum ChatContent {
         client_request_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<ChatUserDelivery>,
-        /// The `/btw` side chats that went along with this message.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        btw_mentions: Vec<ChatBtwMention>,
+        #[serde(flatten)]
+        refs: ChatMessageRefs,
     },
     Assistant {
         text: String,
@@ -271,8 +348,8 @@ struct ChatEntryMetadata {
     parsed_output: Option<ParsedToolOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     harness_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    btw_mentions: Vec<ChatBtwMention>,
+    #[serde(flatten)]
+    refs: ChatMessageRefs,
 }
 
 fn decode_entry_metadata(row: &SqliteRow) -> ChatEntryMetadata {
@@ -295,9 +372,9 @@ fn encode_entry_metadata(
         } => (parsed_command.clone(), parsed_output.clone()),
         _ => (None, None),
     };
-    let btw_mentions = match content {
-        ChatContent::User { btw_mentions, .. } => btw_mentions.clone(),
-        _ => Vec::new(),
+    let refs = match content {
+        ChatContent::User { refs, .. } => refs.clone(),
+        _ => ChatMessageRefs::default(),
     };
     let session = harness_session_id
         .map(str::trim)
@@ -306,7 +383,7 @@ fn encode_entry_metadata(
     if parsed_command.is_none()
         && parsed_output.is_none()
         && session.is_none()
-        && btw_mentions.is_empty()
+        && refs == ChatMessageRefs::default()
     {
         return Ok("{}".to_owned());
     }
@@ -314,7 +391,7 @@ fn encode_entry_metadata(
         parsed_command,
         parsed_output,
         harness_session_id: session,
-        btw_mentions,
+        refs,
     })?)
 }
 
@@ -648,7 +725,7 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                         && redact_sensitive_text(id) == *id
                 }),
                 delivery,
-                btw_mentions: decode_entry_metadata(row).btw_mentions,
+                refs: decode_entry_metadata(row).refs,
             }
         }
         Some("assistant") => ChatContent::Assistant {
@@ -1741,7 +1818,7 @@ mod tests {
                 text: text.into(),
                 client_request_id: None,
                 delivery: Some(ChatUserDelivery::Delivered),
-                btw_mentions: Vec::new(),
+                refs: ChatMessageRefs::default(),
             },
         };
         let make_assistant = |id: &str, thread: &str, turn: &str, text: &str| ChatEntry {
@@ -2050,7 +2127,7 @@ mod tests {
                 text: text.into(),
                 client_request_id: None,
                 delivery: Some(ChatUserDelivery::Delivered),
-                btw_mentions: Vec::new(),
+                refs: ChatMessageRefs::default(),
             },
         };
         let make_assistant = |id: &str, thread: &str, turn: &str, text: &str| ChatEntry {

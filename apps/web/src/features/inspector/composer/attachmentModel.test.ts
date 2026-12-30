@@ -1,6 +1,7 @@
 import { translate } from "../../../i18n";
 import { queueOutcomeNotice } from "./queueOutcomeNotice";
-import { guessKind, handover, keptMentions, mentionText, sortFiles, withMentions } from "./attachmentModel";
+import { mentionText } from "../../../services/mentions";
+import { guessKind, handover, keptMentions, sortFiles, withMentions } from "./attachmentModel";
 import { draftKey, readDraft, writeDraft } from "./drafts";
 import { postPromptDrop, webViewHost } from "./webview2";
 

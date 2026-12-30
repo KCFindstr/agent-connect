@@ -13,6 +13,8 @@ export type { FocusScope, FocusScopeEntry, RegisteredFocusScope } from "./useFoc
 export { IME_COMMIT_WINDOW_MS, isImeComposing, useImeGuard } from "./useImeGuard";
 export type { CompositionHandlers, ImeGuard, KeyboardLikeEvent } from "./useImeGuard";
 
+export { useKeptText } from "./useKeptText";
+
 export { prefersReducedMotion, useReducedMotion } from "./useReducedMotion";
 
 export { DESKTOP_MIN_WIDTH, TABLET_MIN_WIDTH, getBreakpoint, isDesktopViewport, useViewport } from "./useViewport";

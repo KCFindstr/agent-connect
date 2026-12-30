@@ -19,9 +19,7 @@ import type {
   WhiteboardArtifact,
 } from "@acr/shared-types";
 
-import { ARTIFACT_LEAD, mentionStarts, mentionToken, resolveMention, urlEnd, type MentionDirectoryEntry } from "../../../services/mentions";
-import { isAllowedExternalUrl } from "../../../services/externalLinks";
-import { mentionText, namesFileAt } from "./attachmentModel";
+import { ARTIFACT_LEAD, mentionStarts, mentionText, mentionToken, namesFileAt, resolveMention, webAddressAt, type MentionDirectoryEntry } from "../../../services/mentions";
 import type { ArtifactDraftRef, BtwDraftRef, DraftImageAnnotation, DraftLineComment } from "./drafts";
 
 export type DraftHighlight = { start: number; end: number; kind: "command" | "mention" | "file" | "link" };
@@ -57,9 +55,9 @@ export function draftHighlights(
         spans.push({ start, end, kind: "mention" });
       }
     } else {
-      end = urlEnd(text, marks.lastIndex);
-      const url = text.slice(start, end).replace(/[.,!?;:\]}]+$/u, "");
-      if (isAllowedExternalUrl(url)) spans.push({ start, end: start + url.length, kind: "link" });
+      const address = webAddressAt(text, start);
+      if (address?.url) spans.push({ start, end: address.end, kind: "link" });
+      end = address?.end ?? marks.lastIndex;
     }
     marks.lastIndex = Math.max(marks.lastIndex, end);
   }
@@ -536,6 +534,11 @@ export interface SelectedCommand {
 export type CommandMatch =
   | { kind: "match"; entry: CommandEntry; args: string; catalogRevision: number | null }
   | { kind: "ambiguous"; entries: CommandEntry[]; args: string };
+
+/** A command that starts a turn like a message does, so files and context can go along. */
+export function isNativeTurnCommandId(commandId: string): boolean {
+  return commandId === "plan" || /^(skill|plugin):/.test(commandId);
+}
 
 /** The leading `/token` of a draft, or `null` when the draft is not a slash invocation. */
 function leadingCommandToken(value: string): string | null {

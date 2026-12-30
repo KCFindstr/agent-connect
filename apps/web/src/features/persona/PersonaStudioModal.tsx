@@ -36,6 +36,8 @@ function newCustomId(): string {
 interface FrozenDraftBaseline {
   readonly scopeKey: string | null;
   readonly personaId: string;
+  /** What the editor opened with. */
+  readonly source: Persona;
   /** `number` when known at open time; `null` when opened from cache before first snapshot. */
   readonly baseRevision: number | null;
   readonly isNew: boolean;
@@ -60,6 +62,8 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
   const [selectedId, setSelectedId] = useState(current.id);
   const [draft, setDraft] = useState<Persona | null>(null);
   const [draftBaseline, setDraftBaseline] = useState<FrozenDraftBaseline | null>(null);
+  /** Changes of the user's own: they stay, also when the window closes, until they are saved or discarded. */
+  const edited = draft !== null && draft !== draftBaseline?.source;
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [importText, setImportText] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -82,7 +86,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || edited) return;
     setSelectedId(current.id);
     setDraft(null);
     setDraftBaseline(null);
@@ -105,6 +109,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
     setDraftBaseline({
       scopeKey: activeScopeKey,
       personaId: persona.id,
+      source: persona,
       baseRevision: currentRevisionFor(persona.id),
       isNew: false,
     });
@@ -115,6 +120,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
     setDraftBaseline({
       scopeKey: activeScopeKey,
       personaId: persona.id,
+      source: persona,
       baseRevision: 0,
       isNew: true,
     });
@@ -170,6 +176,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
     setDraftBaseline({
       scopeKey: activeScopeKey,
       personaId: latest.id,
+      source: latest,
       baseRevision: currentRevisionFor(latest.id),
       isNew: false,
     });
@@ -271,11 +278,12 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
                 key={persona.id}
                 type="button"
                 aria-current={active ? "true" : undefined}
+                disabled={edited}
                 onClick={() => choose(persona.id)}
                 style={{ borderInlineStartColor: persona.accent }}
                 className={cx(
-                  "flex min-w-0 flex-col items-start gap-0.5 rounded-xl border-s-4 px-3 py-2 text-start outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40",
-                  active ? "bg-parchment-elevated shadow-md" : "bg-vellum/50 hover:bg-vellum",
+                  "flex min-w-0 flex-col items-start gap-0.5 rounded-xl border-s-4 px-3 py-2 text-start outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40 disabled:cursor-not-allowed disabled:opacity-60",
+                  active ? "bg-parchment-elevated shadow-md" : "bg-vellum/50 enabled:hover:bg-vellum",
                 )}
               >
                 <span className="pcr-display w-full truncate text-[13.5px] text-ink">{pickText(persona.name, locale)}</span>
@@ -288,7 +296,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
               </button>
             );
           })}
-          <GuildButton size="xs" variant="ghost" leadingIcon={<Import />} className="self-start" onClick={() => { choose(selected.id); setImportText(""); setImportError(null); }}>
+          <GuildButton size="xs" variant="ghost" leadingIcon={<Import />} className="self-start" disabled={edited} onClick={() => { choose(selected.id); setImportText(""); setImportError(null); }}>
             {t("persona.studio.import")}
           </GuildButton>
           {importText === null ? null : (
@@ -388,6 +396,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
                           setDraftBaseline({
                             scopeKey: selectedConflict.scopeKey,
                             personaId: selectedConflict.personaId,
+                            source: selectedConflict.localDraft!,
                             baseRevision: selectedConflict.baseRevision ?? null,
                             isNew: false,
                           });

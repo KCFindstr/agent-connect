@@ -1,4 +1,4 @@
-import type { ChatHistoryPage, ChatWireEntry } from "@acr/shared-types";
+import type { ChatHistoryPage, ChatMessageRefs, ChatWireEntry } from "@acr/shared-types";
 
 import { translateCurrent } from "../i18n";
 import type { ChatEntry, ChatThreads, DaemonClient } from "./types";
@@ -213,6 +213,16 @@ export function createChatProjection() {
   };
 }
 
+function sentRefs({ isCommand, fileMentions, artifactMentions, comments, btwMentions }: ChatMessageRefs): ChatMessageRefs {
+  return {
+    ...(isCommand === undefined ? {} : { isCommand }),
+    ...(fileMentions === undefined ? {} : { fileMentions }),
+    ...(artifactMentions === undefined ? {} : { artifactMentions }),
+    ...(comments === undefined ? {} : { comments }),
+    ...(btwMentions === undefined ? {} : { btwMentions }),
+  };
+}
+
 export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
   const { id, seq, createdAt, updatedAt, seatId, turnId, turnStatus, truncated } = entry;
   const base = {
@@ -232,7 +242,7 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
         ...base, kind: "message", author: "human", authorLabel: "Guild Master", seatId: null, text: entry.text,
         operationId: id,
         ...(entry.clientRequestId === null ? {} : { clientRequestId: entry.clientRequestId }),
-        ...(entry.btwMentions === undefined ? {} : { btwMentions: entry.btwMentions }),
+        ...sentRefs(entry),
         delivery: entry.delivery ?? (turnStatus === "failed" ? "failed" : turnStatus === "indeterminate" ? "unknown" : "delivered"),
       };
     case "assistant":

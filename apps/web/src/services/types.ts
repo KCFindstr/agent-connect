@@ -1,4 +1,4 @@
-import type { BuiltinWakePrompt, ChatBtwMention, ParsedToolCommand, ParsedToolOutput, WakePromptTemplate } from "@acr/shared-types";
+import type { BuiltinWakePrompt, ChatMessageRefs, ParsedToolCommand, ParsedToolOutput, WakePromptTemplate } from "@acr/shared-types";
 export type { ParsedToolCommand, ParsedToolOutput, ToolField } from "@acr/shared-types";
 export type { AutoWakeActiveHours, AutoWakePrompt, AutoWakeSchedule, BuiltinWakePrompt, SeatAutoWake, WakePromptTemplate } from "@acr/shared-types";
 import type { DiffFileContents, DiffFileContentsQuery, FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, GitCommitDetail, GitCommitFileQuery, GitCommitHistory, GitCommitHistoryQuery, GitCommitQuery, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
@@ -312,7 +312,7 @@ interface ChatEntryBase {
   attachments?: PromptAttachment[];
 }
 
-export interface ChatMessageEntry extends ChatEntryBase {
+export interface ChatMessageEntry extends ChatEntryBase, ChatMessageRefs {
   kind: "message";
   author: ChatAuthorKind;
   authorLabel: string;
@@ -322,8 +322,6 @@ export interface ChatMessageEntry extends ChatEntryBase {
   clientRequestId?: string;
   /** Daemon operation id for human prompts (used to cancel queued prompts before editing). */
   operationId?: string;
-  /** The `/btw` side chats that went along with a human prompt. Some may be closed by now. */
-  btwMentions?: readonly ChatBtwMention[];
 }
 
 export interface ChatToolCallEntry extends ChatEntryBase {

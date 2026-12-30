@@ -539,5 +539,59 @@ export function runMarkdownParserTests(): { passed: number } {
     passed += 1;
   }
 
+  // Web addresses written out.
+  {
+    const links = (text: string, options?: Parameters<typeof parseMarkdownInline>[2]): string[] =>
+      parseMarkdownInline(text, 0, options).flatMap((node) => (node.kind === "link" && node.target.kind === "external" ? [node.target.url] : []));
+    const plain = (text: string): string =>
+      parseMarkdownInline(text).map((node) => (node.kind === "text" ? node.text : node.kind === "link" && node.children[0]?.kind === "text" ? node.children[0].text : "")).join("");
+    for (const [text, url] of [
+      ["see https://example.com/a_b_c?x=1#y.", "https://example.com/a_b_c?x=1#y"],
+      ["看https://example.com/docs，再说", "https://example.com/docs"],
+      ["(HTTP://example.com/wiki/Foo_(bar))", "HTTP://example.com/wiki/Foo_(bar)"],
+      ["<https://example.com/x>", "https://example.com/x"],
+      ["<https://example.com/x", "https://example.com/x"],
+      ["https://example.com/@name", "https://example.com/@name"],
+    ] as const) {
+      assert(JSON.stringify(links(text)) === JSON.stringify([url]), `address in: ${text}`);
+    }
+    assert(plain("see https://example.com/a, then") === "see https://example.com/a, then", "the text around an address is kept");
+    assert(plain("<https://example.com/x") === "<https://example.com/x", "an open bracket stays text");
+    for (const text of ["xhttps://example.com", "https://", "http://user:pw@example.com/", "`https://example.com`"]) {
+      assert(links(text).length === 0, `no address in: ${text}`);
+    }
+    assert(plain("http://user:pw@example.com/ ok") === "http://user:pw@example.com/ ok", "a refused address stays as written");
+    const strong = parseMarkdownInline("**https://example.com**");
+    assert(strong[0]?.kind === "strong" && strong[0].children[0]?.kind === "link", "an address in bold");
+    const labelled = parseMarkdownInline("[https://example.com](https://example.com)");
+    assert(labelled[0]?.kind === "link" && labelled[0].children[0]?.kind === "text", "the text of a link holds no second link");
+    const started = performance.now();
+    parseMarkdownInline("http://".repeat(9_000));
+    parseMarkdownInline(`https://${".a".repeat(30_000)}`);
+    parseMarkdownInline(`https://${".".repeat(60_000)}a`);
+    assert(performance.now() - started < 1_000, "addresses are read in one pass");
+    passed += 1;
+  }
+
+  // What a person typed: files they mentioned, their own numbers and line breaks.
+  {
+    const files = ["src/app.ts", "my docs/plan.md"];
+    const nodes = parseMarkdownInline('Look at @src/app.ts, @"my docs/plan.md" and @src/app.tsx', 0, { typed: { files } });
+    const targets = nodes.flatMap((node) => (node.kind === "link" && node.target.kind === "file" ? [node.target.relPath] : []));
+    assert(JSON.stringify(targets) === JSON.stringify(files), "mentioned files are links, a longer path is not one of them");
+    assert(parseMarkdownInline("Look at @src/app.ts").every((node) => node.kind !== "link"), "without them the text stays text");
+
+    const text = "1. yes\n3. no\n   because\nThen go on";
+    const typed = parseMarkdown(text, { typed: {} }).blocks;
+    const list = typed[0];
+    assert(list?.kind === "list" && JSON.stringify(list.items.map((item) => item.number)) === "[1,3]", "typed numbers are kept");
+    const last = list.items[1]?.children[0];
+    assert(last?.kind === "text" && last.text === "no\nbecause", "an indented line stays in its item");
+    assert(typed[1]?.kind === "paragraph", "a line below the list is not part of it");
+    const written = parseMarkdown(text).blocks;
+    assert(written.length === 1 && written[0]?.kind === "list" && written[0].items[1]?.number === undefined, "Markdown from an agent is read as before");
+    passed += 1;
+  }
+
   return { passed };
 }

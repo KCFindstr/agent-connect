@@ -5,9 +5,10 @@
  */
 import type { GitAction, GitBranchInfo, GitPushTarget, ProjectId, SeatId, WorkingTreeChanges, WorkingTreeFile } from "@acr/shared-types";
 import { Check, ChevronDown, GitBranch, GitCommitHorizontal, Minus, MoreHorizontal, Plus, RefreshCw, Trash2, Upload, type LucideIcon } from "lucide-react";
-import type { FormEvent, ReactElement } from "react";
+import type { ReactElement } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useImeGuard, useKeptText } from "../../hooks";
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
@@ -150,6 +151,7 @@ export function GitBranchPicker({
   const [branches, setBranches] = useState<GitBranchInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [newBranch, setNewBranch] = useState("");
+  const ime = useImeGuard();
 
   useEffect(() => {
     if (!open) return undefined;
@@ -171,8 +173,7 @@ export function GitBranchPicker({
     };
   }, [open, target.projectId, target.seatId]);
 
-  const handleCreate = async (e: FormEvent): Promise<void> => {
-    e.preventDefault();
+  const handleCreate = async (): Promise<void> => {
     const trimmed = newBranch.trim();
     if (!trimmed) return;
     const ok = await onCheckout(trimmed, true);
@@ -235,7 +236,7 @@ export function GitBranchPicker({
               <p className="px-2 py-1 text-[12px] text-ink-muted">{branch ?? t("git.branch.detached")}</p>
             )}
           </div>
-          <form onSubmit={(e) => void handleCreate(e)} className="mt-0.5 flex items-center gap-1 border-t border-gold/40 px-1 pt-1.5 pb-0.5">
+          <form {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void handleCreate())} className="mt-0.5 flex items-center gap-1 border-t border-gold/40 px-1 pt-1.5 pb-0.5">
             <input
               type="text"
               value={newBranch}
@@ -623,24 +624,27 @@ export function GitWorkingTreeHeader({
 }
 
 export function GitCommitBox({
+  checkoutKey,
   tree,
   busy,
   onRunAction,
 }: {
+  /** The folder being committed; its message stays while the view changes. */
+  checkoutKey: string;
   tree: WorkingTreeChanges;
   busy: boolean;
   onRunAction: ReturnType<typeof useGitActionRunner>["run"];
 }): ReactElement | null {
   const { t } = useI18n();
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useKeptText(`commit:${checkoutKey}`);
+  const ime = useImeGuard();
   if (!tree.git || (tree.files.length === 0 && !tree.truncated)) return null;
 
   const stagedCount = tree.files.filter((file) => file.staged === true).length;
   const mayHaveStaged = stagedCount > 0 || tree.truncated;
   const canCommit = mayHaveStaged && message.trim().length > 0 && !busy;
 
-  const handleSubmit = async (e: FormEvent): Promise<void> => {
-    e.preventDefault();
+  const handleSubmit = async (): Promise<void> => {
     if (!mayHaveStaged) {
       pushToast({ tone: "warning", title: t("git.nothingStaged") });
       return;
@@ -663,7 +667,7 @@ export function GitCommitBox({
 
   return (
     <div className="flex flex-col gap-1">
-      <form onSubmit={(e) => void handleSubmit(e)} className="flex items-center gap-1.5 rounded-xl border border-gold/55 bg-parchment-elevated/80 p-1.5">
+      <form {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void handleSubmit())} className="flex items-center gap-1.5 rounded-xl border border-gold/55 bg-parchment-elevated/80 p-1.5">
         <input
           type="text"
           value={message}

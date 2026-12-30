@@ -5,7 +5,7 @@ import {
   getStashedDraft,
   popStashedDraft,
   recordPromptHistory,
-  stashDraft,
+  stashFullDraft,
   subscribeStashedDraft,
 } from "./promptHistory";
 
@@ -45,16 +45,18 @@ export function runPromptHistoryTests(): number {
   check(getPromptHistory(threadC, 20).length === 20 && getPromptHistory(threadC, 20)[0] === "item-61", "a smaller limit shows fewer at once");
 
   // Draft stash ignores blank text, stores raw text, notifies listeners, and pops/clears cleanly.
+  const stash = (text: string): void =>
+    stashFullDraft(threadA, { text, files: [], mentions: [], artifactMentions: [], btwMentions: [], lineComments: [], imageAnnotations: [] });
   const notifications: number[] = [];
   const count = (): number => notifications.length;
   const unsubscribe = subscribeStashedDraft(() => {
     notifications.push(1);
   });
   try {
-    stashDraft(threadA, "   \n  ");
+    stash("   \n  ");
     check(getStashedDraft(threadA) === null && count() === 0, "blank stash is ignored without notifying");
 
-    stashDraft(threadA, "  raw draft with padding  ");
+    stash("  raw draft with padding  ");
     check(getStashedDraft(threadA) === "  raw draft with padding  " && count() === 1, "stash keeps raw text and notifies");
     check(getStashedDraft(threadB) === null, "stash is isolated per thread");
 
@@ -62,7 +64,7 @@ export function runPromptHistoryTests(): number {
     check(popped === "  raw draft with padding  " && getStashedDraft(threadA) === null && count() === 2, "pop returns and clears stash");
     check(popStashedDraft(threadA) === null && count() === 2, "popping empty stash returns null without extra notification");
 
-    stashDraft(threadA, "to discard");
+    stash("to discard");
     clearStashedDraft(threadA);
     check(getStashedDraft(threadA) === null && count() === 4, "clear removes stash and notifies");
   } finally {

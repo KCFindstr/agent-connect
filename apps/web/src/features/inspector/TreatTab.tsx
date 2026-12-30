@@ -5,6 +5,7 @@ import { Undo2 } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useState } from "react";
 
+import { useKeptText } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
 import { playSound, useCoinBalance, useCoinStore, usePurseCoins } from "../../stores";
@@ -135,7 +136,7 @@ export function TreatTab({ seat }: { seat: SeatInstance }): ReactElement {
   const purse = usePurseCoins(seat.seatId);
   const listTreats = useCoinStore((state) => state.listTreats);
   const { busy, send } = useSendTreat(seat);
-  const [note, setNote] = useState("");
+  const [note, setNote] = useKeptText(`treat:${seat.seatId}`);
   const [sent, setSent] = useState<TreatRecord | null>(null);
   const [recent, setRecent] = useState<readonly TreatRecord[]>([]);
 

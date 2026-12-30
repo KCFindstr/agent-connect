@@ -22,6 +22,7 @@ import type { ProjectFile } from "../inspector/composer/projectFileSearch";
 import { useAutosizeTextarea } from "../inspector/composer/useAutosizeTextarea";
 import { useProjectFiles } from "../inspector/composer/useProjectFiles";
 import { CaretMenu } from "../shared/CaretMenu";
+import { applyText, handleListKey } from "../shared/listEditing";
 import type { PendingQuestUpload } from "./QuestAttachmentsStrip";
 import { QuestAttachmentsStrip } from "./QuestAttachmentsStrip";
 import type { QuestAttachmentRef } from "./questAttachments";
@@ -256,11 +257,11 @@ export function QuestDescriptionEditor({
       const start = range ? range.start : caretRef.current;
       const end = range ? range.end : caretRef.current;
       const next = replaceRange(current, start, end, insert);
-      if (composeQuestDescription(next.value, attachmentsRef.current).length > maxLength) return;
-      applyEdit(next.value, next.caret);
-      placeCaret(next.caret);
+      if (composeQuestDescription(next.value, attachmentsRef.current).length > maxLength || !textareaRef.current) return;
+      // Typed into the field, so Ctrl+Z takes it back.
+      applyText(textareaRef.current, next.value, next.caret);
     },
-    [applyEdit, maxLength, placeCaret],
+    [maxLength],
   );
 
   const acceptMention = useCallback(
@@ -324,7 +325,8 @@ export function QuestDescriptionEditor({
 
   const insertTrigger = useCallback(
     (trigger: "@" | "#"): void => {
-      if (disabled) return;
+      const field = textareaRef.current;
+      if (disabled || !field) return;
       const current = bodyRef.current;
       const at = Math.min(Math.max(0, caretRef.current), current.length);
       const before = current.slice(0, at);
@@ -335,10 +337,9 @@ export function QuestDescriptionEditor({
         setExplicitArtifactOpen(true);
         if (pinned === undefined) void refreshWhiteboard(projectId);
       }
-      applyEdit(next.value, next.caret);
-      placeCaret(next.caret);
+      applyText(field, next.value, next.caret);
     },
-    [applyEdit, disabled, maxLength, pinned, placeCaret, projectId, refreshWhiteboard],
+    [disabled, maxLength, pinned, projectId, refreshWhiteboard],
   );
 
   const uploadFiles = useCallback(
@@ -496,6 +497,7 @@ export function QuestDescriptionEditor({
         return;
       }
     }
+    if (handleListKey(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       if (open) {

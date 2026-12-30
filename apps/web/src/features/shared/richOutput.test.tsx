@@ -133,6 +133,10 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
       assert(resolved.mentions.size === 1 && hit?.seatId === seat.seatId, "canonical handle resolves to its seat");
       assert(hit.consumed === tail, "pod suffix is absorbed into the chip");
       assert(resolved.artifacts.size === 0, "unknown artifact stays unresolved");
+      const elsewhere = snapshot.projects.find((candidate) => candidate.id !== seat.projectId)?.id;
+      assert(elsewhere !== undefined, "demo has a second project");
+      assert(resolveMarkdownRefs(refs, snapshot, {}, elsewhere).mentions.size === 0, "an agent's text names agents of its own project");
+      assert(resolveMarkdownRefs(refs, snapshot, {}, elsewhere, true).mentions.size === 1, "a sent message shows the mention the message box had marked");
       assert(
         markdownRefsSignature(resolved) === markdownRefsSignature(resolveMarkdownRefs(refs, snapshot, {}, seat.projectId)),
         "signature is stable for an unchanged resolution",
@@ -410,6 +414,19 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
     assert(!html.includes("<img"), "title markup is escaped, never injected");
     assert(html.includes("&lt;img src=x onerror=alert(1)&gt;"), "title markup shows as text");
     assert(html.includes('::note{title=&quot;kept&quot;}'), "unknown directive falls back to its source text");
+    passed += 1;
+  }
+
+  // What a person sent keeps the marks of the message box and reads as typed.
+  {
+    const typed = { command: true, files: ["src/app.ts"] };
+    const html = renderToStaticMarkup(<MarkdownLite text={"/my_skill look at @src/app.ts\n\n/plan is text\n1. a\n4. b\nafter"} typed={typed} richContext={{ projectId: "pod-core" }} />);
+    assert(count(html, "rc-chip") === 2, "one chip for the command and one for the file");
+    assert(html.includes("bg-gold/25") && html.includes("/my_skill</"), "the command is marked");
+    assert(html.includes("@src/app.ts"), "the file keeps its spelling");
+    assert(html.includes('<li value="4"') && html.includes(">after<"), "typed numbers and lines are kept");
+    const text = renderToStaticMarkup(<MarkdownLite text="/my_skill look at @src/app.ts" typed={{}} />);
+    assert(count(text, "rc-chip") === 0, "text that ran no command and named no file has no marks");
     passed += 1;
   }
 

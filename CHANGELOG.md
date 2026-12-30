@@ -36,6 +36,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - **Next Prompt Suggestions:** When an agent finishes, the empty message box can suggest your next prompt in gray. Press Tab or the Right arrow to fill it in, or swipe right on a touch screen. Nothing is sent until you press Send. Settings has a switch for each CLI, and Antigravity's starts off because each suggestion uses about 16k input tokens.
 - **New Settings:** Settings are sorted into pages for each CLI, the agents, the interface and the system, with a search. Many more things can be set, such as each CLI's program, arguments, environment variables and timeouts, Git worktrees, how long records stay, and what closing the window does. The values of environment variables are kept in the secret store and never shown again.
 - **Artifact Versions:** Agents can save a new version of their own artifact under the same link, and the viewer switches between versions. Artifacts can be unpinned from the Whiteboard without losing them, and `#` in the message box finds them all.
+- **Lists While You Type:** In the message box and the other long text fields, a new line in a list starts the next item: `1.` is followed by `2.`, and bullets, checkboxes and quotes go on too. Press Tab or Shift+Tab to change the level. An empty item ends the list, and Ctrl+Z takes any of it back.
 - **Codex Limit Resets:** Shows how many banked usage-limit resets a Codex account has left and when each expires. You can use one after a confirmation.
 - **Developer Log:** Developer mode adds a Log tab with the entries of the backend, its requests and the open pages, with filters, search and export. Right-click or hold an entry to see what happened around it, or to show only the entries of the same agent, operation or request, or hide the ones like it. Message texts and secrets are not recorded. A remote device sees it only with full desktop access.
 
@@ -66,6 +67,9 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Agent CLIs inherit your whole environment instead of a short fixed list, except for variables that can inject code. Codex agents in Auto and Smart mode follow your own Codex network setting.
 - ACP agents now run on the official Agent Client Protocol SDK.
 - In Build Mode, a click or tap on furniture opens its buttons above it (rotate 90°, rotate 180°, move, remove), and they stay in place while you use them. Drag a carpet to move it or drag its edge to resize it, also on a touch screen.
+- Messages you sent show their command, agents, files and web addresses marked as in the message box, and list the artifacts, side chats and comments that went along. Numbered lists keep the numbers you typed. Commands, files and comments of messages sent before this version stay unmarked.
+- When you edit a queued message, your send key saves it, and the field grows with the text.
+- Pressing Ctrl+S in the message box puts the whole draft aside, with its files and comments. Press it again to swap it with what you typed since.
 - The copy button of an agent's message sits beside its bubble instead of on top of it. On a touch screen, tap a message to show its buttons.
 
 ### Fixed
@@ -110,6 +114,10 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - `@` and `#` suggestions work right after Chinese, Japanese, Thai and other text written without spaces.
 - The message box, chats, Project Talk and the Whiteboard agree on what counts as an `@` mention. `请问@Gemini，看看` and `(@Gemini)` reach the agent, and an `@Gemini` inside a link or an email address no longer does.
 - "Load older messages" keeps going until it reaches a message.
+- Retrying a message that failed runs its command again, instead of sending it as plain text, and keeps the project files, artifacts and comments it named.
+- Text you typed is no longer lost when you press Escape, click elsewhere or switch views: comments on code and images, commit messages, notes on plans and treats, persona changes, quests and settings.
+- Ctrl+Z in the message box and the Whiteboard takes back a command, agent or file you picked from the list.
+- Fork and branch names, commit messages and the inputs of a project quest are safe from an Enter that only picks a Chinese or Japanese word, like the other fields.
 - Claude Code and Codex agents show their task list again. Newer versions of both CLIs offer it only on request. A Claude Code list now also continues in later turns, after a restart, and in turns the agent starts by itself.
 - Uploading a file over a slow connection no longer fails after 30 seconds. An upload that is cut off says so and asks you to add the file again.
 

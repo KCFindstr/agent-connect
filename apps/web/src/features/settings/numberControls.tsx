@@ -10,7 +10,7 @@ import { GuildSlider, GuildZones, cx, toneClass } from "../../ui";
 import type { ControlProps } from "./settingControls";
 import { ZONES, lookOf } from "./settingLooks";
 import { noneText, unitText, valueText } from "./settingText";
-import { useSettled } from "./useSettled";
+import { useSaveOnLeave, useSettled } from "./useSettled";
 
 interface StepperFrameProps {
   less: ReactNode;
@@ -51,11 +51,11 @@ function NumberInput({ id, label, spec, value, unit, disabled, onSave }: { id: s
   const [typed, setTyped] = useState<string | null>(null);
   const shown = typed ?? (value === null ? "" : String(value));
   const none = value === null ? noneText(t, spec.key) : "";
-  const finish = (): void => {
+  const finish = useSaveOnLeave(typed ?? "", () => {
     const next = typed === null || typed.trim() === "" ? Number.NaN : Number(typed);
     setTyped(null);
     if (Number.isFinite(next)) onSave(clampSettingNumber(spec, next));
-  };
+  });
   return (
     <label className="pcr-stepper-value">
       <input

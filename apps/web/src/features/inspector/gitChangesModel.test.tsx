@@ -86,12 +86,12 @@ export async function runGitChangesModelTests(): Promise<{ passed: number }> {
   passed += 1;
 
   // 3. Truncated working tree never implies the truncated list is the whole commit.
-  const exactCommitHtml = renderToStaticMarkup(<GitCommitBox tree={tree} busy={false} onRunAction={noopRun} />);
+  const exactCommitHtml = renderToStaticMarkup(<GitCommitBox checkoutKey="proj-1" tree={tree} busy={false} onRunAction={noopRun} />);
   assert(exactCommitHtml.includes("Commit (1)"), "non-truncated commit button shows exact staged count");
   assert(!exactCommitHtml.includes(translate("en", "git.truncatedCommitWarning")), "non-truncated commit hides truncation warning");
 
   const truncatedTree: WorkingTreeChanges = { ...tree, truncated: true };
-  const truncatedCommitHtml = renderToStaticMarkup(<GitCommitBox tree={truncatedTree} busy={false} onRunAction={noopRun} />);
+  const truncatedCommitHtml = renderToStaticMarkup(<GitCommitBox checkoutKey="proj-1" tree={truncatedTree} busy={false} onRunAction={noopRun} />);
   assert(!truncatedCommitHtml.includes("Commit (1)"), "truncated commit button omits exact count");
   assert(truncatedCommitHtml.includes(translate("en", "git.commitStaged")), "truncated commit button uses generic staged label");
   assert(truncatedCommitHtml.includes(translate("en", "git.truncatedCommitWarning")), "truncated commit shows full-repo warning");
@@ -109,7 +109,7 @@ export async function runGitChangesModelTests(): Promise<{ passed: number }> {
   assert(truncatedHeaderHtml.includes("2+ files"), "truncated header marks count with +");
 
   const emptyTruncatedTree: WorkingTreeChanges = { git: true, branch: "main", files: [], truncated: true };
-  const emptyTruncatedCommitHtml = renderToStaticMarkup(<GitCommitBox tree={emptyTruncatedTree} busy={false} onRunAction={noopRun} />);
+  const emptyTruncatedCommitHtml = renderToStaticMarkup(<GitCommitBox checkoutKey="proj-1" tree={emptyTruncatedTree} busy={false} onRunAction={noopRun} />);
   assert(emptyTruncatedCommitHtml.includes(translate("en", "git.truncatedCommitWarning")), "empty truncated tree still warns about full repo commit");
   passed += 1;
 

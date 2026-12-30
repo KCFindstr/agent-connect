@@ -171,13 +171,15 @@ function seatRef(entry: MentionDirectoryEntry, consumed: string): ResolvedSeatRe
 
 /**
  * Resolves refs against live seats (scoped to `projectId` for mentions when given) and pinned
- * artifacts (that project's board when given, else every loaded board).
+ * artifacts (that project's board when given, else every loaded board). With `everyProject` a mention
+ * reaches agents of other projects too, as it does in the message box.
  */
 export function resolveMarkdownRefs(
   refs: MarkdownRefs,
   snapshot: CampusSnapshot | null,
   boards: BoardLookup,
   projectId?: ProjectId,
+  everyProject = false,
 ): ResolvedMarkdownRefs {
   if (refs === EMPTY_MARKDOWN_REFS) return EMPTY_RESOLVED_REFS;
   const mentions = new Map<string, ResolvedSeatRef>();
@@ -186,7 +188,7 @@ export function resolveMarkdownRefs(
 
   if (snapshot && refsNeedSeats(refs)) {
     const directory = buildMentionDirectory(snapshot.seats, snapshot.projects);
-    const scoped = projectId ? directory.filter((entry) => entry.seat.projectId === projectId) : directory;
+    const scoped = projectId && !everyProject ? directory.filter((entry) => entry.seat.projectId === projectId) : directory;
     for (const ref of refs.mentions) {
       if (ref.seatId !== undefined) {
         const entry = scoped.find((candidate) => candidate.seat.seatId === ref.seatId);

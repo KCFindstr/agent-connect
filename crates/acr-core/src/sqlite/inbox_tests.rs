@@ -1451,6 +1451,79 @@ async fn harness_slash_commands_are_recorded_with_their_native_spelling() {
 }
 
 #[tokio::test]
+async fn a_sent_message_keeps_what_it_named_and_took_along() {
+    use crate::commands::{AttributedContextBlock, CommandArgs, CommandInvokeRequest};
+    use crate::policy::FileMention;
+    use crate::sqlite::chat::{ChatContent, ChatMessageRefs};
+
+    let store = store().await;
+    let block = |kind: &str, label: &str, content: &str| AttributedContextBlock {
+        source_kind: kind.into(),
+        source_label: label.into(),
+        content: content.into(),
+    };
+    let blocks = vec![
+        block("artifact_mention", "Plan", r#"{"artifactId":"art-1"}"#),
+        block(
+            "diff_comment",
+            "app.ts (new L3)",
+            "Target: diff app.ts (new L3)\nSelected text:\nlet a = 1;\nComment: Rename this,\nplease",
+        ),
+        block("btw_mention", "Why?", "Q: Why?"),
+    ];
+    let literal = PromptInputEnvelope::LiteralPrompt {
+        text: "Look at @src/app.ts".into(),
+        attributed_context: blocks.clone(),
+    };
+    let command = PromptInputEnvelope::RegistryCommand {
+        request: CommandInvokeRequest {
+            target_seat_id: A.into(),
+            catalog_revision: 1,
+            command_id: "plan".into(),
+            args: "@src/app.ts".into(),
+            structured_args: Some(CommandArgs::Context { blocks }),
+            client_request_id: "req-refs-command".into(),
+        },
+    };
+    for (client_request_id, input, is_command) in [
+        ("req-refs-literal", literal, false),
+        ("req-refs-command", command, true),
+    ] {
+        let ack = store
+            .admit_operation(
+                &Principal::Desktop,
+                &OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
+                    client_request_id: client_request_id.into(),
+                    target: DispatchTarget::Seat { seat_id: A.into() },
+                    input,
+                    expected_turn_id: None,
+                    mentions: vec![FileMention {
+                        path: "src/app.ts".into(),
+                    }],
+                    btw_mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .ack;
+        let entry = store.chat_user_entry(&ack.operation_id).await.unwrap();
+        let ChatContent::User { refs, .. } = entry.unwrap().content else {
+            panic!("expected the user message");
+        };
+        let expected: ChatMessageRefs = serde_json::from_value(serde_json::json!({
+            "isCommand": is_command,
+            "fileMentions": ["src/app.ts"],
+            "artifactMentions": [{ "artifactId": "art-1", "title": "Plan" }],
+            "comments": [{ "label": "app.ts (new L3)", "text": "Rename this,\nplease" }],
+        }))
+        .unwrap();
+        assert_eq!(refs, expected);
+    }
+}
+
+#[tokio::test]
 async fn peer_messages_persist_agent_exchange_entries_in_both_seat_timelines() {
     use crate::sqlite::chat::{ChatContent, ChatHistoryRequest};
 

@@ -9,10 +9,11 @@ import type { KeyboardEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { isImeComposing, useRegisterFocusScope } from "../../hooks";
+import { isImeComposing, useKeptText, useRegisterFocusScope } from "../../hooks";
 import { useViewAction } from "../../hooks/useViewAction";
 import { useI18n } from "../../i18n";
-import { GuildButton, cx } from "../../ui";
+import { GuildButton, cx, useLatestRef } from "../../ui";
+import { handleListKey } from "../shared/listEditing";
 import type { TextSelectionComment } from "./useTextSelectionComment";
 
 export interface ViewportRect {
@@ -114,6 +115,8 @@ export interface LineCommentPopoverProps {
   /** Custom heading, e.g. `Region #2` for image regions. */
   title?: string;
   selectedText?: string;
+  /** What the typed text is kept under until it is added or given up. */
+  draftKey: string;
   initialBody?: string;
   placeholder?: string;
   /** An existing item is being edited: shows `Update comment` and, with `onDelete`, a delete button. */
@@ -136,6 +139,7 @@ export function LineCommentPopover({
   endLine,
   title,
   selectedText,
+  draftKey,
   initialBody = "",
   placeholder,
   editing = false,
@@ -146,10 +150,14 @@ export function LineCommentPopover({
   const { t } = useI18n();
   const panelRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
   const view = useViewportSize();
-  const [body, setBody] = useState(initialBody);
+  const [body, setBody] = useKeptText(`comment:${draftKey}`, initialBody);
+  const unsaved = body.trim() !== "" && body !== initialBody;
+  const cancel = (): void => {
+    setBody(initialBody);
+    onClose();
+  };
+  const outsideRef = useLatestRef({ unsaved, cancel });
   const [place, setPlace] = useState<FloatingPlacement | null>(null);
   useRegisterFocusScope("modal", true);
 
@@ -177,13 +185,15 @@ export function LineCommentPopover({
       if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
       // Tab switches hide the draft with its viewer. Do not dismiss it before the switch.
       if (event.target instanceof Element && event.target.closest("[data-workbench-group] [role=tablist]")) return;
-      closeRef.current();
+      if (!outsideRef.current.unsaved) outsideRef.current.cancel();
     };
     const onKey = (event: globalThis.KeyboardEvent): void => {
       if (event.key !== "Escape" || isImeComposing(event)) return;
+      // With text in it the popover stays open beside other work, so Escape elsewhere is not about it.
+      if (outsideRef.current.unsaved && !panelRef.current?.contains(document.activeElement)) return;
       event.preventDefault();
       event.stopPropagation();
-      closeRef.current();
+      outsideRef.current.cancel();
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKey, true);
@@ -191,15 +201,16 @@ export function LineCommentPopover({
       document.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, []);
+  }, [outsideRef]);
 
   const submit = (): void => {
     if (trimmed === "") return;
+    setBody(initialBody);
     onSubmit(trimmed);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
-    if (isImeComposing(event.nativeEvent)) return;
+    if (event.defaultPrevented || isImeComposing(event.nativeEvent)) return;
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       submit();
@@ -251,6 +262,7 @@ export function LineCommentPopover({
         placeholder={placeholder ?? t("review.comment.placeholder")}
         aria-label={placeholder ?? t("review.comment.placeholder")}
         onChange={(event) => setBody(event.target.value)}
+        onKeyDown={(event) => void handleListKey(event)}
         className="pcr-scroll max-h-40 min-h-[4.5rem] w-full resize-y rounded-lg border-[1.5px] border-gold/60 bg-vellum px-2 py-1.5 text-[13px] leading-snug text-ink outline-none placeholder:text-ink-muted focus:border-sky focus:ring-2 focus:ring-sky/40"
       />
       <div className="flex items-center gap-1.5">
@@ -260,7 +272,7 @@ export function LineCommentPopover({
           </GuildButton>
         ) : null}
         <span className="ms-auto" />
-        <GuildButton size="xs" variant="ghost" onClick={onClose}>
+        <GuildButton size="xs" variant="ghost" onClick={cancel}>
           {t("review.comment.cancel")}
         </GuildButton>
         <GuildButton size="xs" variant="gold" disabled={trimmed === ""} onClick={submit}>

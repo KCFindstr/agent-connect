@@ -54,6 +54,11 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
     onDone();
   };
 
+  /** Escape closes the form and keeps what was typed for the next time it opens; only Cancel drops it. */
+  const close = (): void => {
+    if (!busy && !uploading) onDone();
+  };
+
   return (
     <form
       className="flex flex-none flex-col gap-2 rounded-2xl border-2 border-sky/50 bg-sky/8 p-2.5"
@@ -85,7 +90,7 @@ export function NewQuestForm({ pod, podSeats, onDone }: NewQuestFormProps): Reac
           maxLength={8000}
           placeholder={t("whiteboard.quests.descriptionPlaceholder")}
           onSubmit={() => void submit()}
-          onCancel={cancel}
+          onCancel={close}
           onUploadingChange={setUploading}
         />
       </div>

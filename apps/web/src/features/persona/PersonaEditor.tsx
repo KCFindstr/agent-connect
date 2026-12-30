@@ -7,6 +7,7 @@ import type { LocalizedText, Persona, PersonaLineKind } from "../../persona";
 import { PERSONA_LIMITS, PERSONA_LINE_KINDS, limitText } from "../../persona";
 import type { GuildTabItem } from "../../ui";
 import { GuildTabPanel, GuildTabs, GuildTextField } from "../../ui";
+import { handleListKey } from "../shared/listEditing";
 
 export interface PersonaEditorProps {
   draft: Persona;
@@ -72,6 +73,7 @@ export function PersonaEditor({ draft, onChange }: PersonaEditorProps): ReactEle
             rows={7}
             value={draft.voice[lang]}
             onChange={(event) => setText("voice", PERSONA_LIMITS.voice, event.target.value)}
+            onKeyDown={(event) => void handleListKey(event)}
             className="resize-y rounded-xl border-2 border-gold bg-parchment-elevated px-3 py-1.5 text-[14px] text-ink outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
           />
         </div>

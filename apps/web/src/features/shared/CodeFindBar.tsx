@@ -8,6 +8,7 @@ import { CaseSensitive, ChevronDown, ChevronUp, X } from "lucide-react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement, RefObject } from "react";
 import { useCallback, useMemo, useRef, useState } from "react";
 
+import { isImeComposing } from "../../hooks";
 import { useViewAction } from "../../hooks/useViewAction";
 import { useI18n } from "../../i18n";
 import { cx } from "../../ui";
@@ -121,7 +122,7 @@ export function CodeFindBar({ find, returnFocusRef, className }: { find: CodeFin
     returnFocusRef?.current?.focus({ preventScroll: true });
   };
   const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeComposing(event)) return;
     if (event.key === "Enter" || event.key === "F3") {
       event.preventDefault();
       find.step(event.shiftKey ? -1 : 1);

@@ -21,6 +21,7 @@ import { FileDown, Monitor, ShieldAlert, TriangleAlert } from "lucide-react";
 import type { ReactElement } from "react";
 import { useRef, useState } from "react";
 
+import { useKeptText } from "../../../hooks";
 import type { TranslateFn } from "../../../i18n";
 import { useI18n } from "../../../i18n";
 import { authoritativeAllowedChoices, authoritativeRequestPayload, useGuildStore } from "../../../stores";
@@ -28,6 +29,7 @@ import type { GuildButtonVariant, JewelTone } from "../../../ui";
 import { GuildBadge, GuildButton, cx, useLatestRef } from "../../../ui";
 import { OakConsole } from "../../shared/OakConsole";
 import { BidiSafeText, IsolatedLabel, countHiddenControls } from "../../shared/bidiSafe";
+import { handleListKey } from "../../shared/listEditing";
 import { MarkdownLite } from "../../shared/MarkdownLite";
 import { formatCountdown, useNow } from "../../shared/useNow";
 import { BLOCK_MESSAGE, approvalAllowBlock, policyBlockOf } from "./approvalGate";
@@ -154,7 +156,7 @@ export function ToolApprovalCard({
   const decideApproval = useGuildStore((state) => state.decideApproval);
   const [deciding, setDeciding] = useState<string | null>(null);
   const submittingRef = useRef(false);
-  const [note, setNote] = useState("");
+  const [note, setNote] = useKeptText(`plan:${approval.approvalId}`);
 
   const payload = view?.canonicalPayload ?? (remote ? "" : approval.canonicalPayload);
   const declaredBytes = view?.payloadByteLen ?? approval.payloadByteLen;
@@ -196,13 +198,14 @@ export function ToolApprovalCard({
     submittingRef.current = true;
     setDeciding(option.key);
     try {
-      await decideApproval(approval, {
+      const outcome = await decideApproval(approval, {
         choice: option.normalizedChoice,
         choiceId: option.choiceId,
         ...(plan !== null && option.normalizedChoice === "reject_once" ? { note: planNoteOf(note) } : {}),
         remotePolicy,
         requireStepUpForHighRisk,
       });
+      if (outcome !== null) setNote("");
     } finally {
       submittingRef.current = false;
       setDeciding(null);
@@ -264,6 +267,7 @@ export function ToolApprovalCard({
             aria-label={t("plan.notePlaceholder")}
             disabled={deciding !== null}
             onChange={(event) => setNote(event.target.value)}
+            onKeyDown={(event) => void handleListKey(event)}
             className="pcr-scroll min-w-0 resize-none rounded-xl border-[1.5px] border-gold bg-parchment-elevated px-2 py-1 text-[13px] text-ink outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
           />
         </>

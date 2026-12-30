@@ -16,6 +16,7 @@ import { normalizeCustomInstructions } from "../../services/projectPatch";
 import { useGuildStore } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { GuildBadge, GuildButton, GuildSelect, GuildTextField, GuildToggle, cx } from "../../ui";
+import { handleListKey } from "../shared/listEditing";
 import { ShowcaseSection } from "./ShowcaseSection";
 
 export const CUSTOM_INSTRUCTIONS_MAX_BYTES = 8192;
@@ -126,6 +127,7 @@ export function ProjectCustomInstructionsSection({ pod }: { pod: ProjectPod }): 
           aria-invalid={over || undefined}
           aria-describedby={`${fieldId}-hint`}
           onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => void handleListKey(event)}
           {...ime.compositionHandlers}
           className={cx(
             "pcr-scroll min-h-[7.5rem] w-full resize-y rounded-xl border-2 bg-parchment-elevated px-2.5 py-2 font-mono text-[12.5px] leading-relaxed text-ink outline-none",

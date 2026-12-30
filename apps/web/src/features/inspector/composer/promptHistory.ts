@@ -108,15 +108,6 @@ export function recordPromptHistory(threadKey: string, text: string, limit = DEF
   persistHistory(threadKey, next);
 }
 
-/** Stashes non-blank raw draft text for `threadKey` and notifies subscribers. */
-export function stashDraft(threadKey: string, text: string): void {
-  if (text.trim().length === 0) return;
-  fullStashByThread.delete(threadKey);
-  stashByThread.set(threadKey, text);
-  persistStash(threadKey, text);
-  emitStashedDraftChanged();
-}
-
 function summarizeFullDraftForPreview(draft: Draft): string {
   if (draft.text.trim().length > 0) return draft.text;
   if (draft.files.length > 0) return draft.files.map((file) => file.name).join(", ");

@@ -21,6 +21,7 @@ import { useChimeConfig } from "./boundRows";
 import { SettingTag } from "./listControls";
 import { EffortChoices, ModelSelect } from "./settingControls";
 import { TILE_ICONS } from "./settingLooks";
+import { useSaveOnLeave } from "./useSettled";
 
 export interface CustomControlProps {
   id: string;
@@ -173,11 +174,11 @@ function UserNameControl({ id }: CustomControlProps): ReactElement {
   const saved = settings?.preferredUserName ?? "";
   const [draft, setDraft] = useState(saved);
   useEffect(() => setDraft(saved), [saved]);
-  const commit = (): void => {
+  const commit = useSaveOnLeave(draft, () => {
     const cleaned = cleanText(draft, PERSONA_LIMITS.address);
     setDraft(cleaned);
     if (cleaned !== saved) void updateSettings({ preferredUserName: cleaned });
-  };
+  });
   return (
     <GuildTextField
       id={id}

@@ -10,13 +10,14 @@ import { useCallback, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatMessageEntry } from "../../services";
 import { podThreadKey } from "../../services";
-import { openBtwMentions, useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore, useSeatApprovals } from "../../stores";
+import { useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore, useSeatApprovals } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
 import type { ApprovalSurface } from "../inspector/approvals/useApprovalSurface";
 import { draftKey } from "../inspector/composer/drafts";
 import { editResendChatMessage } from "../inspector/composer/editResendMessage";
+import { resendChatMessage } from "../inspector/composer/resendMessage";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import type { Conversation } from "../shared/conversations";
 import { approvalWaitsIn } from "../shared/conversations";
@@ -50,7 +51,6 @@ export function ProjectTalkPane({ projectId, header, surface = "inspector" }: { 
   const hasOlder = useGuildStore((state) => (threadKey ? (state.chatCursorByThread[threadKey] ?? null) !== null : false));
   const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
-  const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const setQuotaResume = useGuildStore((state) => state.setQuotaResume);
   const canInterruptTurn = useGuildStore((state) => state.capabilities.interruptTurn);
   const target = useMemo(() => (pod ? { kind: "project_talk" as const, projectId: pod.id } : null), [pod]);
@@ -60,13 +60,9 @@ export function ProjectTalkPane({ projectId, header, surface = "inspector" }: { 
   }, [loadOlderChatHistory, threadKey]);
   const handleRetryMessage = useCallback(
     (entry: ChatMessageEntry) => {
-      if (!target) return;
-      const availableAttachments = (entry.attachments ?? []).filter((item) => item.available !== false);
-      const attachmentIds = availableAttachments.map((item) => item.attachmentId);
-      if (!entry.text.trim() && attachmentIds.length === 0) return;
-      void submitPrompt(target, entry.text, { attachmentIds, btwMentions: openBtwMentions(entry.btwMentions) }, availableAttachments);
+      if (target) void resendChatMessage(entry, target, null);
     },
-    [submitPrompt, target],
+    [target],
   );
   const handleEditResendMessage = useCallback(
     (entry: ChatMessageEntry) => {

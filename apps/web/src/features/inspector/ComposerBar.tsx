@@ -200,7 +200,7 @@ export function ComposerBar({
         </div>
       ) : null}
       {receiverId === null ? null : <CliRestartNotice key={receiverId} seatId={receiverId} waiting={queued.some(({ held }) => held === "cli_restart")} />}
-      {seatId === null ? null : <QueuedPrompts prompts={queued} running={composer.running} options={composer.promptOptions} />}
+      {seatId === null ? null : <QueuedPrompts prompts={queued} running={composer.running} options={composer.promptOptions} fieldRef={composer.textareaRef} />}
       <DraftContextStrip draftKey={composer.draftKey} context={composer.draftContext} projectId={composer.projectId} />
       {composer.blockedByReviewLimit ? (
         <div className="flex flex-wrap items-center gap-2 px-0.5">

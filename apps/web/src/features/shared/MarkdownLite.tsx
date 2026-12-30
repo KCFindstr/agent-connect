@@ -46,7 +46,7 @@ import {
   refsNeedSeats,
   resolveMarkdownRefs,
 } from "./markdownRefs";
-import { AgentChip, ArtifactChip, ExternalRichLink, FileChip, FileCodeLink, StatusChip } from "./RichChips";
+import { AgentChip, ArtifactChip, CommandChip, ExternalRichLink, FileChip, FileCodeLink, StatusChip } from "./RichChips";
 import type { RichMenuTarget } from "./richMenu";
 import { pathBasename } from "./richMedia";
 import { useCanOpenRichTargets } from "./useCanOpenRichTargets";
@@ -78,8 +78,19 @@ const BOARD_RETRY_MS = 30_000;
 let lastPathCacheContentGen: number | null = null;
 let lastPathCheckSession: number | null = null;
 
+/** Text a person typed: shown line by line, with what the message box had marked in it. */
+export interface TypedText {
+  /** The text starts with a `/command` that ran as one. */
+  command?: boolean;
+  /** Project files named as `@path`. */
+  files?: readonly string[];
+  /** An `@name` can mean an agent of another project, as in a chat. */
+  everyProject?: boolean;
+}
+
 interface RenderEnv {
   t: TranslateFn;
+  typed?: TypedText;
   projectId?: ProjectId;
   seatId?: SeatId;
   sourceRelPath?: string;
@@ -155,12 +166,12 @@ function useVerifiedPaths(
 }
 
 /** Resolves mentions / agent links / artifact refs, re-rendering only when a resolution changes. */
-function useResolvedRefs(refs: MarkdownRefs, projectId: ProjectId | undefined): ResolvedMarkdownRefs {
+function useResolvedRefs(refs: MarkdownRefs, projectId: ProjectId | undefined, everyProject: boolean): ResolvedMarkdownRefs {
   const needsSeats = refsNeedSeats(refs);
   const needsBoards = refs.hasArtifacts;
   const signature = useGuildStore((state) =>
     needsSeats || needsBoards
-      ? markdownRefsSignature(resolveMarkdownRefs(refs, needsSeats ? state.snapshot : null, needsBoards ? state.whiteboardsByProject : {}, projectId))
+      ? markdownRefsSignature(resolveMarkdownRefs(refs, needsSeats ? state.snapshot : null, needsBoards ? state.whiteboardsByProject : {}, projectId, everyProject))
       : "",
   );
   const boardLoaded = useGuildStore((state) => (projectId && needsBoards ? state.whiteboardsByProject[projectId] !== undefined : true));
@@ -176,8 +187,8 @@ function useResolvedRefs(refs: MarkdownRefs, projectId: ProjectId | undefined): 
   return useMemo(() => {
     if (!signature) return EMPTY_RESOLVED_REFS;
     const state = useGuildStore.getState();
-    return resolveMarkdownRefs(refs, state.snapshot, state.whiteboardsByProject, projectId);
-  }, [signature, refs, projectId]);
+    return resolveMarkdownRefs(refs, state.snapshot, state.whiteboardsByProject, projectId, everyProject);
+  }, [signature, refs, projectId, everyProject]);
 }
 
 // ── Inline nodes ────────────────────────────────────────────────────────────
@@ -467,6 +478,8 @@ function renderEmbed({ alt, source }: Pick<Extract<MarkdownInlineNode, { kind: "
 
 // ── Blocks ──────────────────────────────────────────────────────────────────
 
+const FIRST_BLOCK = "b0";
+
 type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
 
 const HEADING_TAG: Readonly<Record<HeadingLevel, "h1" | "h2" | "h3" | "h4" | "h5" | "h6">> = { 1: "h1", 2: "h2", 3: "h3", 4: "h4", 5: "h5", 6: "h6" };
@@ -504,12 +517,22 @@ function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPr
           </Tag>
         );
       }
-      case "paragraph":
+      case "paragraph": {
+        const [lead, ...rest] = block.children;
+        const command = env.typed?.command && key === FIRST_BLOCK && lead?.kind === "text" ? /^\S+/.exec(lead.text)?.[0] : undefined;
         return (
           <p key={key} className="whitespace-pre-wrap">
-            {renderInlines(block.children, env, key)}
+            {command !== undefined && lead?.kind === "text" ? (
+              <>
+                <CommandChip label={<BidiSafeText text={command} />} />
+                {renderInlines([{ kind: "text", text: lead.text.slice(command.length) }, ...rest], env, key)}
+              </>
+            ) : (
+              renderInlines(block.children, env, key)
+            )}
           </p>
         );
+      }
       case "code":
         return block.isHtmlArtifact && !block.unclosed ? (
           <InlineHtmlArtifact
@@ -557,7 +580,7 @@ function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPr
               const itemKey = `${key}.${itemIndex}`;
               const task = item.checked !== null;
               return (
-                <li key={itemKey} className={cx(task && "-ms-5 list-none")}>
+                <li key={itemKey} value={item.number} className={cx(task && "-ms-5 list-none", env.typed && "whitespace-pre-wrap")}>
                   <span className={cx(task && "flex items-start gap-1.5")}>
                     {task ? (
                       <span className={cx("mt-[0.2em] flex-none", item.checked ? "text-mint-deep" : "text-ink-muted")}>
@@ -626,7 +649,7 @@ function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPr
 
 // ── Components ──────────────────────────────────────────────────────────────
 
-function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: MarkdownRichContext | undefined): RenderEnv {
+function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: MarkdownRichContext | undefined, typed?: TypedText): RenderEnv {
   const { t } = useI18n();
   const projectId = richContext?.projectId;
   const seatId = richContext?.seatId;
@@ -636,7 +659,7 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
   const interactive = useCanOpenRichTargets();
   const canOpenLocalFiles = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const refs = useMemo(() => collectMarkdownRefs(blocks), [blocks]);
-  const resolved = useResolvedRefs(refs, projectId);
+  const resolved = useResolvedRefs(refs, projectId, typed?.everyProject === true);
   const verifiedPaths = useVerifiedPaths(blocks, projectId, seatId, interactive);
   return useMemo(
     () => ({
@@ -650,8 +673,9 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
       ...(sourceRelPath ? { sourceRelPath } : {}),
       ...(strictOffline ? { strictOffline: true } : {}),
       ...(disableWorkspaceRelativeImages ? { disableWorkspaceRelativeImages: true } : {}),
+      ...(typed ? { typed } : {}),
     }),
-    [t, interactive, canOpenLocalFiles, verifiedPaths, resolved, projectId, seatId, sourceRelPath, strictOffline, disableWorkspaceRelativeImages],
+    [t, interactive, canOpenLocalFiles, verifiedPaths, resolved, projectId, seatId, sourceRelPath, strictOffline, disableWorkspaceRelativeImages, typed],
   );
 }
 
@@ -683,6 +707,8 @@ export interface MarkdownLiteProps {
   className?: string;
   /** Project / seat the text belongs to, for live chips and workspace path checks. */
   richContext?: MarkdownRichContext;
+  /** Set for what a person typed. */
+  typed?: TypedText;
 }
 
 export function sameRichContext(previous: MarkdownRichContext | undefined, next: MarkdownRichContext | undefined): boolean {
@@ -696,13 +722,23 @@ export function sameRichContext(previous: MarkdownRichContext | undefined, next:
   );
 }
 
-function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps): boolean {
-  return previous.text === next.text && previous.className === next.className && sameRichContext(previous.richContext, next.richContext);
+function sameTyped(previous: TypedText | undefined, next: TypedText | undefined): boolean {
+  if (previous === undefined || next === undefined) return previous === next;
+  return previous.command === next.command && previous.everyProject === next.everyProject && previous.files?.join("\n") === next.files?.join("\n");
 }
 
-function MarkdownDocument({ doc, className, richContext }: { doc: ParsedMarkdownDocument; className?: string; richContext?: MarkdownRichContext }): ReactElement {
+function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps): boolean {
+  return (
+    previous.text === next.text &&
+    previous.className === next.className &&
+    sameRichContext(previous.richContext, next.richContext) &&
+    sameTyped(previous.typed, next.typed)
+  );
+}
+
+function MarkdownDocument({ doc, className, richContext, typed }: { doc: ParsedMarkdownDocument; className?: string; richContext?: MarkdownRichContext; typed?: TypedText }): ReactElement {
   const { t } = useI18n();
-  const env = useRenderEnv(doc.blocks, richContext);
+  const env = useRenderEnv(doc.blocks, richContext, typed);
   return (
     <div dir="auto" className={cx("flex min-w-0 flex-col gap-1.5 break-words", className ?? DEFAULT_TYPE_SCALE)}>
       {renderBlocks(doc.blocks, env, "b")}
@@ -720,8 +756,8 @@ function MarkdownDocument({ doc, className, richContext }: { doc: ParsedMarkdown
   );
 }
 
-export const MarkdownLite = memo(function MarkdownLite({ text, className, richContext }: MarkdownLiteProps): ReactElement {
+export const MarkdownLite = memo(function MarkdownLite({ text, className, richContext, typed }: MarkdownLiteProps): ReactElement {
   const baseDir = richContext?.baseDir;
-  const doc = useMemo(() => parseMarkdown(text, baseDir ? { baseDir } : undefined), [text, baseDir]);
-  return <MarkdownDocument doc={doc} className={className} richContext={richContext} />;
+  const doc = useMemo(() => parseMarkdown(text, { ...(baseDir ? { baseDir } : {}), ...(typed ? { typed } : {}) }), [text, baseDir, typed]);
+  return <MarkdownDocument doc={doc} className={className} richContext={richContext} typed={typed} />;
 }, sameMarkdownProps);

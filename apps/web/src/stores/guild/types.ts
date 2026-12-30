@@ -7,6 +7,7 @@ import type {
   AutonomyMode,
   CampusLayoutExport,
   CampusSnapshot,
+  ChatSentComment,
   CollaborationMode,
   CommandCatalog,
   CommandEntry,
@@ -89,6 +90,8 @@ export interface PromptSubmitExtras extends Omit<PromptExtras, "artifactMentions
   btwMentions?: readonly BtwDraftRef[];
   lineComments?: readonly DraftLineComment[];
   imageAnnotations?: readonly DraftImageAnnotation[];
+  /** Comments of a message that is sent once more. The code around them is not kept. */
+  sentComments?: readonly ChatSentComment[];
 }
 
 export interface PaperAirplaneRequest {
