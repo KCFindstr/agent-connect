@@ -71,9 +71,9 @@ use self::wire::{
     ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnSteerParams,
 };
 
-pub const CODEX_PINNED_VERSION: &str = "0.177.1";
+pub const CODEX_PINNED_VERSION: &str = "0.180.0-alpha.5.1";
 const CODEX_PLAN_TOOL_CONFIG: &str = "tools.update_plan.enabled=true";
-pub const CODEX_SCHEMA_HASH: &str = "codex-app-server-v2-0.177";
+pub const CODEX_SCHEMA_HASH: &str = "codex-app-server-v2-0.180";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Native `codex app-server` driver implementing `AgentDriver`.

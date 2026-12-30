@@ -116,8 +116,8 @@ pnpm dev
 | 伙伴运行契约 | 官方卷轴 / 安装 | 终端报到口令 | 已测 / 最低版本 | 招牌本领 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Claude Code** | [Claude Code](https://code.claude.com/docs) | `claude auth login` | `2.1.346`（最低 `2.1.340`） | 轮次中实时传音引导（Steer）、技能、Plan 筹划模式、会话撤回与原生文件检查点回溯 |
-| **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.177.1`（最低 `0.167.0`） | 轮次中实时传音引导（Steer）、技能、Plan 筹划模式、会话撤回、细粒度沙盒审批与协作分身直连 |
-| **Antigravity（`agy`）** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.5.30`（最低 `1.5.26`） | 经 ACP 契约连携（`agy acp --stdio`），支持轮次中实时引导（Steer）、打盹待命可复用小分身与逐轮差异 |
+| **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.180.0-alpha.5.1`（最低 `0.167.0`） | 轮次中实时传音引导（Steer）、技能、Plan 筹划模式、会话撤回、细粒度沙盒审批与协作分身直连 |
+| **Antigravity（`agy`）** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.6.3`（最低 `1.5.26`） | 经 ACP 契约连携（`agy acp --stdio`），支持轮次中实时引导（Steer）、打盹待命可复用小分身与逐轮差异 |
 
 - **同桌共改 vs 平行分身工位（Worktree）**：默认大伙儿共用你铺定的项目目录，一笔一画即时呈现在你的编辑器里；多人并肩怕撞车？去 **项目展厅 -> 工作区与 Git** 一键点亮 **使用 Worktree** 即可各自开辟平行工位！
 - **会长常用咏唱（快捷键）**：`Ctrl/Cmd+K` 呼出 **命令面板**、`Ctrl/Cmd+B` 展开 **公会工作台**、`Ctrl/Cmd+Shift+B` 切换 **建造模式**、`Ctrl/Cmd+Shift+F` 翻查全部历史卷宗、`H` 进入 **清净沉浸视野**（完整键位见 **设置 -> 快捷键**）。

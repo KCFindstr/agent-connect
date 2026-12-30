@@ -71,8 +71,8 @@ use self::wire::{
     AcpRequestId, AcpRequestPermissionParams,
 };
 
-pub const AGY_PINNED_VERSION: &str = "1.5.30";
-pub const AGY_SCHEMA_HASH: &str = "acp-v1-agy-1.5";
+pub const AGY_PINNED_VERSION: &str = "1.6.3";
+pub const AGY_SCHEMA_HASH: &str = "acp-v1-agy-1.6";
 pub const GEMINI_ACP_SCHEMA_HASH: &str = "acp-v1-gemini-0.1";
 pub const OPENCODE_ACP_SCHEMA_HASH: &str = "acp-v1-opencode-0.1";
 pub const GROK_PINNED_VERSION: &str = "1.0.116";

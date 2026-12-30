@@ -13,8 +13,8 @@ description: 下载安装包、登录编程 CLI、走完设置向导，并读懂
 | CLI | 官方说明 | 登录命令 | 已测试版本 | 最低版本 |
 | :--- | :--- | :--- | :--- | :--- |
 | Claude Code | [code.claude.com](https://code.claude.com/docs) | `claude auth login` | 2.1.346 | 2.1.340 |
-| Codex | [openai/codex](https://github.com/openai/codex) | `codex login` | 0.177.1 | 0.167.0 |
-| Antigravity | [antigravity.google](https://www.antigravity.google/docs) | `agy acp --login` | 1.5.30 | 1.5.26 |
+| Codex | [openai/codex](https://github.com/openai/codex) | `codex login` | 0.180.0-alpha.5.1 | 0.167.0 |
+| Antigravity | [antigravity.google](https://www.antigravity.google/docs) | `agy acp --login` | 1.6.3 | 1.5.26 |
 | Grok | xAI 的 `grok` CLI | `grok login --oauth` | 1.0.116 | 1.0.0 |
 
 登录也可以留到设置向导里做：点 CLI 卡片上的「登录」，浏览器会打开登录页。

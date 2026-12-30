@@ -569,9 +569,9 @@ function validateDemoAttributedContext(blocks: readonly AttributedContextBlock[]
 function demoHarnessHealth(): HarnessHealth[] {
   const checkedAt = nowIso();
   const harnesses = [
-    ["codex", "Codex", "0.177.1", "ChatGPT Pro"],
+    ["codex", "Codex", "0.180.0-alpha.5.1", "ChatGPT Pro"],
     ["claude_code", "Claude Code", "2.1.346", "Claude Max"],
-    ["acp", "Antigravity (agy)", "1.5.30", "Google AI Pro"],
+    ["acp", "Antigravity (agy)", "1.6.3", "Google AI Pro"],
     ["grok", "Grok (grok)", "1.0.116", "SuperGrok"],
   ] as const;
   return harnesses.map(([harness, displayName, version, accountLabel]) => ({

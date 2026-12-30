@@ -116,8 +116,8 @@ Install and sign in to at least one official CLI in your terminal, then tap **Ch
 | Companion Pact | Official Scroll / Install | Registration Chant | Tested / Min Version | Signature Arts |
 | :--- | :--- | :--- | :--- | :--- |
 | **Claude Code** | [Claude Code](https://code.claude.com/docs) | `claude auth login` | `2.1.346` (min `2.1.340`) | Mid-turn steering whispers, Skills, Plan mode, conversation rewind, native file checkpoint rewind |
-| **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.177.1` (min `0.167.0`) | Mid-turn steering whispers, Skills, Plan mode, conversation rewind, granular sandbox approvals, direct collab helper threads |
-| **Antigravity (`agy`)** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.5.30` (min `1.5.26`) | Bound via ACP (`agy acp --stdio`); mid-turn steering, napping reusable clone helpers, per-turn diffs |
+| **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.180.0-alpha.5.1` (min `0.167.0`) | Mid-turn steering whispers, Skills, Plan mode, conversation rewind, granular sandbox approvals, direct collab helper threads |
+| **Antigravity (`agy`)** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.6.3` (min `1.5.26`) | Bound via ACP (`agy acp --stdio`); mid-turn steering, napping reusable clone helpers, per-turn diffs |
 
 - **Shared Carpet vs. Parallel Worktree Desks:** Companions share the bound folder by default so every stroke appears right in your editor. Flip on **Use worktrees** under **Project Showcase -> Workspace & Git** whenever you want each companion in her own parallel Git worktree station.
 - **Guild Master Chants (Shortcuts):** `Ctrl/Cmd+K` for the **Command Palette**, `Ctrl/Cmd+B` for the **Guild Workbench**, `Ctrl/Cmd+Shift+B` for **Build Mode**, `Ctrl/Cmd+Shift+F` to search past chronicles, and `H` for **Clear Immersion View** (full scroll in **Settings -> Shortcuts**).

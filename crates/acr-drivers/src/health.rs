@@ -850,25 +850,25 @@ mod tests {
         };
         for (banner, reply, state, reason) in [
             (
-                "codex-cli 0.177.1",
+                "codex-cli 0.180.0-alpha.5.1",
                 r#"{"auth":"signed_in"}"#,
                 State::Ready,
                 None,
             ),
             (
-                "codex-cli 0.177.9",
+                "codex-cli 0.180.0",
                 r#"{"auth":"signed_in"}"#,
                 State::Ready,
                 None,
             ),
             (
-                "codex-cli 0.178.0",
+                "codex-cli 0.181.0",
                 r#"{"auth":"signed_in"}"#,
                 State::UntestedVersion,
                 None,
             ),
             (
-                "codex-cli 0.179.0",
+                "codex-cli 0.182.0",
                 r#"{"auth":"signed_out"}"#,
                 State::SignedOut,
                 Some("HARNESS_SIGNED_OUT"),
@@ -892,7 +892,7 @@ mod tests {
                 Some("HANDSHAKE_FAILED"),
             ),
             (
-                "codex-cli 0.180.0",
+                "codex-cli 0.183.0",
                 r#"{"changed":true}"#,
                 State::HandshakeFailed,
                 Some("HANDSHAKE_FAILED"),
@@ -931,7 +931,7 @@ mod tests {
 
         // Must be newer than `CODEX_PINNED_VERSION`: pinned-or-older banners skip the live
         // handshake, so only a newer banner exercises the identity-keyed handshake cache.
-        std::fs::write(&version, "codex-cli 0.178.0").unwrap();
+        std::fs::write(&version, "codex-cli 0.181.0").unwrap();
         std::fs::write(&status, r#"{"auth":"signed_in"}"#).unwrap();
         assert!(probe
             .qualify(&binary, || live(binary.clone()))

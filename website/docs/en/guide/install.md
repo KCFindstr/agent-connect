@@ -13,8 +13,8 @@ One is enough to start. You can add the others later.
 | CLI | Official guide | Sign-in command | Tested version | Oldest version |
 | :--- | :--- | :--- | :--- | :--- |
 | Claude Code | [code.claude.com](https://code.claude.com/docs) | `claude auth login` | 2.1.346 | 2.1.340 |
-| Codex | [openai/codex](https://github.com/openai/codex) | `codex login` | 0.177.1 | 0.167.0 |
-| Antigravity | [antigravity.google](https://www.antigravity.google/docs) | `agy acp --login` | 1.5.30 | 1.5.26 |
+| Codex | [openai/codex](https://github.com/openai/codex) | `codex login` | 0.180.0-alpha.5.1 | 0.167.0 |
+| Antigravity | [antigravity.google](https://www.antigravity.google/docs) | `agy acp --login` | 1.6.3 | 1.5.26 |
 | Grok | The `grok` CLI from xAI | `grok login --oauth` | 1.0.116 | 1.0.0 |
 
 You can also sign in during the setup: select "Sign in" on the card of the CLI, and the browser opens the sign-in page.
