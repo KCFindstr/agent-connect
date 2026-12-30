@@ -57,7 +57,7 @@ flowchart TB
 
 ## Backups
 
-If an update must change the structure of the database, the app first saves a full copy next to it. The name looks like `guild.sqlite.bak-v10-20261224080000`, with the old version number and the time in UTC. The app never deletes these copies. Delete them yourself when you are sure that you do not need them.
+If an update must change the structure of the database, the app first saves a full copy next to it. The name looks like `guild.sqlite.bak-v10-20261224080000`, with the old version number and the time in UTC. The app keeps the two newest copies and deletes older ones when it starts. To keep one for longer, rename it or copy it to another folder.
 
 To make your own backup, first quit the app completely from the system tray, then copy the whole data folder. If you copy only `guild.sqlite` while the app runs, the latest content can be missing.
 

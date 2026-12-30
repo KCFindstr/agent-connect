@@ -109,6 +109,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - "Open in File Explorer" works for Windows paths that contain commas.
 - A Codex agent no longer loses its connection when a tool result is larger than 4 MB, such as an image, or when many updates arrive at once.
 - A Codex conversation with many images can be continued again after its CLI was closed. Loading it no longer sends the whole history at once.
+- The database grows more slowly. The setting for how much tool output is kept now applies to every CLI, and images returned by Codex tools are no longer stored in it. An update makes one backup instead of one per step, and only the two newest backups are kept.
 - Codex usage no longer counts cached input twice. Renamed files show as a move, and `/review` findings appear as the reply.
 - Claude Code no longer hangs on MCP forms, reads answers to its questions correctly, and shows a failed compaction instead of spinning forever.
 - ACP tool cards keep the right title and status, and reaching the turn request limit no longer counts as a failure.

@@ -3388,7 +3388,7 @@ fn extract_acp_tool_output_summary(
     content: Option<&Value>,
     is_grok: bool,
 ) -> Option<String> {
-    const MAX_SUMMARY_BYTES: usize = 4096;
+    let max_bytes = acr_core::tool_command::tool_output_max_bytes();
     let mut text = String::new();
     if let Some(out) = raw_output {
         if let Value::String(s) = out {
@@ -3397,7 +3397,7 @@ fn extract_acp_tool_output_summary(
                 crate::protocol::append_bounded_text(
                     &mut text,
                     &redact_sensitive_text(trimmed),
-                    MAX_SUMMARY_BYTES,
+                    max_bytes,
                 );
             }
         } else if let Some(structured) = is_grok
@@ -3407,7 +3407,7 @@ fn extract_acp_tool_output_summary(
             crate::protocol::append_bounded_text(
                 &mut text,
                 &redact_sensitive_text(structured),
-                MAX_SUMMARY_BYTES,
+                max_bytes,
             );
         }
     }
@@ -3420,7 +3420,7 @@ fn extract_acp_tool_output_summary(
                         crate::protocol::append_bounded_text(
                             &mut text,
                             &redact_sensitive_text(trimmed),
-                            MAX_SUMMARY_BYTES,
+                            max_bytes,
                         );
                     }
                 }
@@ -3435,13 +3435,13 @@ fn extract_acp_tool_output_summary(
                                 crate::protocol::append_bounded_text(
                                     &mut text,
                                     "\n",
-                                    MAX_SUMMARY_BYTES,
+                                    max_bytes,
                                 );
                             }
                             if crate::protocol::append_bounded_text(
                                 &mut text,
                                 &redact_sensitive_text(piece),
-                                MAX_SUMMARY_BYTES,
+                                max_bytes,
                             ) {
                                 break;
                             }
@@ -3464,7 +3464,7 @@ fn extract_acp_tool_output_summary(
                         crate::protocol::append_bounded_text(
                             &mut text,
                             &rendered,
-                            MAX_SUMMARY_BYTES,
+                            max_bytes,
                         );
                     }
                 }

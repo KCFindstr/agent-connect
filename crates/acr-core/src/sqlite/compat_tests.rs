@@ -192,22 +192,20 @@ async fn an_older_app_refuses_a_breaking_database_and_a_backup_brings_it_back() 
     assert_eq!(stored(&pool, "daemon_epoch").await, epoch);
     pool.close().await;
 
-    // One backup per step. Both came from before the breaking one, so this app opens either.
+    // One backup for both steps, from before the first one, so this app opens it.
     let backups = db.backups();
-    assert_eq!(backups.len(), 2, "{backups:?}");
-    for (backup, version) in backups
-        .iter()
-        .zip([i64::from(SCHEMA_VERSION), i64::from(ADDITIVE_NEXT.version)])
-    {
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(append_db_suffix(&db.path(), suffix));
-        }
-        std::fs::copy(backup, db.path()).unwrap();
-        let store = SqliteStore::open(&db.path(), false).await.unwrap();
-        assert_eq!(version_records(store.pool()).await.1, version);
-        assert_eq!(store.list_seats().await.unwrap().len(), seats);
-        store.close().await;
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(append_db_suffix(&db.path(), suffix));
     }
+    std::fs::copy(&backups[0], db.path()).unwrap();
+    let store = SqliteStore::open(&db.path(), false).await.unwrap();
+    assert_eq!(
+        version_records(store.pool()).await.1,
+        i64::from(SCHEMA_VERSION)
+    );
+    assert_eq!(store.list_seats().await.unwrap().len(), seats);
+    store.close().await;
 }
 
 #[tokio::test]

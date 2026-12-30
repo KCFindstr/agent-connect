@@ -266,7 +266,7 @@ acr layout import layout.json           # Import room tiles & unbound decor (sin
 
 Version `0.1.1-rc.1` and later can usually open data that a newer version has used, so you can install the older version from [GitHub Releases](https://github.com/KCFindstr/agent-connect/releases) and keep working. If an update changed the data too much, the older version shows **"Your data was upgraded by a newer version of Agent Connect"** and changes nothing. Install the newer version again, or restore a backup.
 
-The app saves a full copy of its database next to the original before every update step that changes its structure. Restoring one loses everything done since that copy was made:
+The app saves a full copy of its database next to the original before an update that changes its structure. Restoring one loses everything done since that copy was made:
 
 1. Quit the app with **System tray -> Quit**. Closing the window is not enough.
 2. Open the data folder named in the message (`~/.agent-connect` by default).
@@ -274,7 +274,7 @@ The app saves a full copy of its database next to the original before every upda
 4. Copy the newest `guild.sqlite.bak-v...` file and rename the copy to `guild.sqlite`. The date and time (UTC) are in the file name.
 5. Start the older version. If it shows the same message, repeat steps 1 to 4 with the next older backup.
 
-Backups are never deleted automatically. Once you no longer need them, you can delete the `guild.sqlite.bak-v...` files to free up space.
+The app keeps the two newest backups and deletes older ones when it starts. To keep one for longer, rename it or copy it to another folder.
 
 ### Common Troubleshooting
 

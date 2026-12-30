@@ -3916,7 +3916,7 @@ fn extract_claude_tool_output_summary(
     block: &Value,
     tool_use_result: Option<&Value>,
 ) -> Option<String> {
-    const MAX_TOOL_OUTPUT_SUMMARY_BYTES: usize = 4096;
+    let max_bytes = acr_core::tool_command::tool_output_max_bytes();
     let mut text = String::new();
     if let Some(content) = block.get("content") {
         match content {
@@ -3926,7 +3926,7 @@ fn extract_claude_tool_output_summary(
                     crate::protocol::append_bounded_text(
                         &mut text,
                         &redact_sensitive_text(trimmed),
-                        MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                        max_bytes,
                     );
                 }
             }
@@ -3942,13 +3942,13 @@ fn extract_claude_tool_output_summary(
                             crate::protocol::append_bounded_text(
                                 &mut text,
                                 "\n",
-                                MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                                max_bytes,
                             );
                         }
                         if crate::protocol::append_bounded_text(
                             &mut text,
                             &redact_sensitive_text(piece),
-                            MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                            max_bytes,
                         ) {
                             break;
                         }
@@ -3967,7 +3967,7 @@ fn extract_claude_tool_output_summary(
                         crate::protocol::append_bounded_text(
                             &mut text,
                             &redact_sensitive_text(trimmed),
-                            MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                            max_bytes,
                         );
                     }
                 }
@@ -3983,13 +3983,13 @@ fn extract_claude_tool_output_summary(
                                 crate::protocol::append_bounded_text(
                                     &mut text,
                                     "\n",
-                                    MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                                    max_bytes,
                                 );
                             }
                             if crate::protocol::append_bounded_text(
                                 &mut text,
                                 &redact_sensitive_text(piece),
-                                MAX_TOOL_OUTPUT_SUMMARY_BYTES,
+                                max_bytes,
                             ) {
                                 break;
                             }

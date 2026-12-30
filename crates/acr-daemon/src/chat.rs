@@ -8,7 +8,9 @@ use acr_core::sqlite::chat::{
     CHAT_IDENTIFIER_BYTES, CHAT_TEXT_BYTES,
 };
 use acr_core::sqlite::SqliteStore;
-use acr_core::tool_command::{sanitize_parsed_tool_command, sanitize_parsed_tool_output};
+use acr_core::tool_command::{
+    sanitize_parsed_tool_command, sanitize_parsed_tool_output, tool_output_max_bytes,
+};
 use acr_drivers::protocol::{
     append_bounded_text, DriverEvent, EventOrigin, FencedDriverEvent, TurnActivity, TurnOutcome,
 };
@@ -1152,7 +1154,9 @@ impl ChatTranscript {
             ) => {
                 *result = Some(succeeded);
                 if let Some(summary) = output_summary {
-                    let (summary, trimmed) = bounded_chat_text(&summary, CHAT_TEXT_BYTES);
+                    // `limits.toolOutputKb`, the same for every CLI. Agents get the full output
+                    // from their CLI; this copy is only for the chat.
+                    let (summary, trimmed) = bounded_chat_text(&summary, tool_output_max_bytes());
                     *output = Some(summary);
                     captured.entry.truncated |= trimmed;
                 }
@@ -2504,6 +2508,45 @@ mod tests {
             .entries
             .iter()
             .any(|c| c.key == EntryKey::Error));
+    }
+
+    #[tokio::test]
+    async fn a_long_tool_output_is_kept_up_to_the_limit_in_the_settings() {
+        let (mut capture, fence, store) = make_capture().await;
+        let turn = "turn-long-output";
+        for event in [
+            DriverEvent::ToolStarted {
+                turn_id: turn.into(),
+                child_id: None,
+                tool_call_id: "long-call".into(),
+                tool_name: "commandExecution".into(),
+                input: serde_json::json!({}),
+                category: None,
+                parsed_command: None,
+            },
+            DriverEvent::ToolCompleted {
+                turn_id: turn.into(),
+                child_id: None,
+                tool_call_id: "long-call".into(),
+                succeeded: true,
+                output_summary: Some("line \n".repeat(60_000)),
+                parsed_output: None,
+            },
+        ] {
+            capture.ingest(fenced(&fence, event), Some(turn));
+        }
+        capture.finish(ChatTurnStatus::Completed, Some(turn)).await;
+
+        let (kept, truncated): (i64, bool) = sqlx::query_as(
+            "SELECT length(CAST(t.output_summary AS BLOB)), c.truncated
+             FROM tool_calls t JOIN chat_entries c ON c.id = t.tool_call_id",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        // Another test can change the setting, so this checks its largest value.
+        assert!(kept > 0 && kept <= 256 * 1024, "kept {kept} bytes");
+        assert!(truncated);
     }
 
     #[tokio::test]

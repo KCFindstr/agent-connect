@@ -1060,6 +1060,9 @@ async fn prepare_schema(
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
     }
+    if let Some(path) = db_path {
+        remove_old_backups(path);
+    }
     Ok(())
 }
 
@@ -1107,25 +1110,68 @@ fn newer_database_error(
     ))
 }
 
+/// How many upgrade backups stay next to the database.
+const KEPT_BACKUPS: usize = 2;
+
 async fn apply_pending_migrations(
     pool: &SqlitePool,
     db_path: Option<&Path>,
     current_version: u32,
     steps: &[MigrationStep],
 ) -> CoreResult<()> {
-    let mut version = current_version;
-    for step in steps.iter().filter(|step| step.version > current_version) {
-        if let Some(path) = db_path {
-            let suffix = format!(".bak-v{version}-{}", Utc::now().format("%Y%m%d%H%M%S"));
-            let backup_path = append_db_suffix(path, &suffix);
-            if !backup_path.exists() {
-                vacuum_into(pool, &backup_path).await?;
+    let mut pending = steps
+        .iter()
+        .filter(|step| step.version > current_version)
+        .peekable();
+    // One backup for the whole upgrade. The versions between two steps were never in use, and a
+    // copy of each would push the one an older app can open out of the few that are kept.
+    if let (Some(path), true) = (db_path, pending.peek().is_some()) {
+        let suffix = format!(
+            ".bak-v{current_version}-{}",
+            Utc::now().format("%Y%m%d%H%M%S")
+        );
+        let backup_path = append_db_suffix(path, &suffix);
+        if !backup_path.exists() {
+            if let Err(err) = vacuum_into(pool, &backup_path).await {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(err);
             }
         }
+    }
+    for step in pending {
         apply_migration_step(pool, step).await?;
-        version = step.version;
     }
     Ok(())
+}
+
+/// Deletes all but the newest [`KEPT_BACKUPS`] upgrade backups next to the database. Only files
+/// with the exact name the app gives them count, so a renamed copy stays. A file that cannot be
+/// deleted is left for the next start.
+fn remove_old_backups(db_path: &Path) {
+    let (Some(dir), Some(db_name)) = (
+        db_path.parent(),
+        db_path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return;
+    };
+    let prefix = format!("{db_name}.bak-v");
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let mut backups: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (version, time) = name.strip_prefix(&prefix)?.split_once('-')?;
+            (is_number(version) && is_number(time) && time.len() == 14)
+                .then(|| (time.to_owned(), entry.path()))
+        })
+        .collect();
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in backups.iter().skip(KEPT_BACKUPS) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 async fn apply_migration_step(pool: &SqlitePool, step: &MigrationStep) -> CoreResult<()> {
@@ -2341,14 +2387,47 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        for prefix in [format!(".bak-v{SCHEMA_VERSION}-"), format!(".bak-v{v_next}-")] {
-            assert!(
-                names.iter().any(|name| name.contains(&prefix)),
-                "every step must back up first: {names:?}"
-            );
-        }
+        let backups: Vec<&String> = names.iter().filter(|n| n.contains(".bak-v")).collect();
+        assert_eq!(backups.len(), 1, "one backup per upgrade: {names:?}");
+        assert!(backups[0].contains(&format!(".bak-v{SCHEMA_VERSION}-")));
 
         store.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn opening_the_database_keeps_the_two_newest_backups() {
+        let dir = std::env::temp_dir().join(format!("acr-db-backups-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        SqliteStore::open(&db, false).await.unwrap().close().await;
+
+        let kept = [
+            // By time, not by version: this one was made after going back to an older backup.
+            "guild.sqlite.bak-v2-20260301000000",
+            "guild.sqlite.bak-v10-20260201000000",
+            // Not names the app gives an upgrade backup.
+            "guild.sqlite.bak-v9-20260101000000-mine",
+            "guild.sqlite.bak-v9-old",
+            "guild.sqlite.bak",
+            "other.sqlite.bak-v1-20250101000000",
+        ];
+        let removed = [
+            "guild.sqlite.bak-v9-20260101000000",
+            "guild.sqlite.bak-v11-20251231000000",
+        ];
+        for name in kept.iter().chain(&removed) {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+
+        SqliteStore::open(&db, false).await.unwrap().close().await;
+        for name in kept {
+            assert!(dir.join(name).exists(), "{name} must stay");
+        }
+        for name in removed {
+            assert!(!dir.join(name).exists(), "{name} must go");
+        }
+        assert!(db.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

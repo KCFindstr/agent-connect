@@ -3021,6 +3021,8 @@ fn collect_assistant_text<'a>(parts: impl Iterator<Item = &'a str>) -> (String, 
     (text, truncated)
 }
 
+/// The text an `mcpToolCall` returned. Images and audio are left out: the card shows none of them,
+/// and their bytes would only fill the database.
 fn extract_codex_mcp_output(item: &Value) -> Option<String> {
     if let Some(err) = item.get("error").filter(|v| !v.is_null()) {
         if let Some(msg) = err
@@ -3048,6 +3050,15 @@ fn extract_codex_mcp_output(item: &Value) -> Option<String> {
             .collect();
         if !texts.is_empty() {
             return Some(redact_sensitive_text(&texts.join("\n")));
+        }
+        let is_media = |block: &Value| {
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("image" | "audio")
+            )
+        };
+        if !blocks.is_empty() && blocks.iter().all(is_media) {
+            return None;
         }
     }
     match result {
@@ -4391,6 +4402,21 @@ mod approval_persistence_tests {
             &json!({}),
             Some(&json!({ "config": { "sandbox_workspace_write": { "network_access": "true" } } }))
         ));
+    }
+
+    #[test]
+    fn mcp_results_keep_their_text_and_leave_media_out() {
+        let output = |content: Value| {
+            extract_codex_mcp_output(&json!({ "type": "mcpToolCall", "result": { "content": content } }))
+        };
+        let image = json!({ "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" });
+        assert_eq!(output(json!([image])), None);
+        assert_eq!(
+            output(json!([image, { "type": "text", "text": "2 frames" }])).as_deref(),
+            Some("2 frames")
+        );
+        assert!(output(json!([{ "type": "resource_link", "uri": "file:///a.txt" }]))
+            .is_some_and(|text| text.contains("file:///a.txt")));
     }
 
     #[test]
