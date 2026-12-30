@@ -8,7 +8,7 @@
 
 > *"Welcome back, Guild Master! Fresh quests are pinned to the board, tea is brewing, and the whole party is already at their desks!"*
 
-No need to wander across a dozen lonely black terminal tabs anymore! Push open the oak doors and welcome your local **Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP** companions under one cozy 3D **Guildhouse** roof. Inside, your party works side by side at neighboring desks, claims quests from the Guild Whiteboard, trades cross-desk code reviews, and summons miniature chibi helpers to scout files and run test suites, while a local Rust heart quietly tends the hearth and wards underneath.
+No need to wander across a dozen lonely black terminal tabs anymore! Push open the oak doors and welcome your local **Claude Code**, **Codex**, **Antigravity (`agy`)**, and **Grok** companions under one cozy 3D **Guildhouse** roof. Inside, your party works side by side at neighboring desks, claims quests from the Guild Whiteboard, trades cross-desk code reviews, and summons miniature chibi helpers to scout files and run test suites, while a local Rust heart quietly tends the hearth and wards underneath.
 
 > [!WARNING]
 > **Guild Renovation Notice (Unstable Alpha):** This Guildhouse is still in early alpha construction: furnishings, mechanisms, and pact protocols are evolving rapidly. Guild Masters are warmly invited to move in, explore, and drop feedback into the suggestion box (Issues), though life-or-death production quests are best kept elsewhere for now.
@@ -32,6 +32,9 @@ Inside the Guildhouse, every Git repository or local folder unfurls its own **Pr
 - **Hagemi · Gemini / Antigravity (`agy`, Zero-Gravity Heterochromia Catgirl)**
   > *"Morning! Hovering at full energy and extremely ready: giant logs or UI screenshots, toss them here, nya!"*
   A lively zero-gravity multimodal catgirl who shines at visual debugging, brisk UI polish, creative brushwork, and reusable clone subagents.
+- **Grok-chan (Sharp-Tongued Gothic Imp)**
+  > *"Yo, Guild Master. Crown's straight and I'm listening - cut the fluff and tell me what we're building."*
+  A crowned little imp who runs on her own `grok` CLI and gets straight to the point, with Plan mode, live helper subagents, and session resume.
 - **Miniature Helpers on Duty!**
   Whenever a desk lead dispatches a side quest to scout files or verify tests, miniature chibi helpers pop into the hall with a soft entrance shimmer. Click any helper to watch her errand, live musings, and actions unfold; once finished, she curls up for a quiet nap (`Zzz`) ready to be roused by your next whisper until formally dismissed.
 
@@ -118,6 +121,7 @@ Install and sign in to at least one official CLI in your terminal, then tap **Ch
 | **Claude Code** | [Claude Code](https://code.claude.com/docs) | `claude auth login` | `2.1.346` (min `2.1.340`) | Mid-turn steering whispers, Skills, Plan mode, conversation rewind, native file checkpoint rewind |
 | **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.180.0-alpha.5.1` (min `0.167.0`) | Mid-turn steering whispers, Skills, Plan mode, conversation rewind, granular sandbox approvals, direct collab helper threads |
 | **Antigravity (`agy`)** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.6.3` (min `1.5.26`) | Bound via ACP (`agy acp --stdio`); mid-turn steering, napping reusable clone helpers, per-turn diffs |
+| **Grok** | The `grok` CLI from xAI | `grok login --oauth` | `1.0.116` (min `1.0.0`) | Bound via ACP (`grok agent stdio`); Plan mode, live helper subagents, session resume. Runs tools without asking until approvals are turned on in `~/.grok/config.toml` |
 
 - **Shared Carpet vs. Parallel Worktree Desks:** Companions share the bound folder by default so every stroke appears right in your editor. Flip on **Use worktrees** under **Project Showcase -> Workspace & Git** whenever you want each companion in her own parallel Git worktree station.
 - **Guild Master Chants (Shortcuts):** `Ctrl/Cmd+K` for the **Command Palette**, `Ctrl/Cmd+B` for the **Guild Workbench**, `Ctrl/Cmd+Shift+B` for **Build Mode**, `Ctrl/Cmd+Shift+F` to search past chronicles, and `H` for **Clear Immersion View** (full scroll in **Settings -> Shortcuts**).
@@ -140,4 +144,4 @@ Install and sign in to at least one official CLI in your terminal, then tap **Ch
 - **Source Code Pact:** [MIT License](./LICENSE)
 - **Bundled Art Packs Pact:** `CC BY-NC-SA 4.0` (see [`NOTICE.md`](./NOTICE.md) for full provenance manifests and pack boundaries)
 - The GPT white dragon and DeepSeek whale maid designs come from [ZipZipPipe](https://space.bilibili.com/4168597); the DeepSeek six-view reference is from [deepseek-dafeiyu-assets](https://github.com/xiaoweigen/deepseek-dafeiyu-assets) by `xiaoweigen` (CC BY-NC-SA 4.0), adapted from the chibi character sheet in [codex-deepseek-pet](https://github.com/YunYueSama/codex-deepseek-pet) by `YunYueSama` (Attribution License 1.0, full text in [NOTICE.md](NOTICE.md#yunyuesama-attribution-license-10)). Our DeepSeek art is a modified derivative of both. Claude and Gemini draw on community designs. Our companion art adapts [CrossPet](https://github.com/lokicorvus/crosspet) references by `lokicorvus` under [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md).
-- **Notice:** Unofficial open-source fan guild project, unaffiliated with Anthropic, OpenAI, or Google.
+- **Notice:** Unofficial open-source fan guild project, unaffiliated with Anthropic, OpenAI, Google, or xAI.

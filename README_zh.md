@@ -8,7 +8,7 @@
 
 > *「欢迎回来，公会会长！今天的委托板已经挂满新任务，茶水刚泡好，大家也都就位了哦！」*
 
-不必再守着七八个孤零零的黑框终端来回奔波了！推开这扇橡木门，把平日各自驻扎在你电脑里的 **Claude Code**、**Codex** 和 **Antigravity（`agy`）/ ACP** 伙伴悉数迎进同一间 3D **公会小屋**。屋檐之下，大家守在各自的书桌前潜心写代码、到公会白板前揭榜汇报、凑在一起交叉审阅补丁，忙不过来时还会召唤迷你 Q 版小分身四处探路与跑单测；而整座小屋的灯火与秩序，皆由驻守你本机的纯 Rust 守护中枢安静维系。
+不必再守着七八个孤零零的黑框终端来回奔波了！推开这扇橡木门，把平日各自驻扎在你电脑里的 **Claude Code**、**Codex**、**Antigravity（`agy`）** 和 **Grok** 伙伴悉数迎进同一间 3D **公会小屋**。屋檐之下，大家守在各自的书桌前潜心写代码、到公会白板前揭榜汇报、凑在一起交叉审阅补丁，忙不过来时还会召唤迷你 Q 版小分身四处探路与跑单测；而整座小屋的灯火与秩序，皆由驻守你本机的纯 Rust 守护中枢安静维系。
 
 > [!WARNING]
 > **公会扩建施工告示（不稳定 Alpha）**：这座公会小屋目前仍处于早期 Alpha 修筑阶段，房舍陈设、机关功能与契约协议都在快速更迭中。非常欢迎各位会长入驻体验、往意见箱投递反馈（Issue），但暂且先别把性命攸关的核心生产重任押在小屋里哦。
@@ -32,6 +32,9 @@
 - **哈基米 · Gemini / Antigravity（`agy`，反重力异色瞳猫娘）**
   > *「早呀！本喵今天状态极其在线，大段日志还是界面截图尽管丢过来，耳朵竖好准备扑上去开工喵！」*
   会反重力飘浮的多模态元气猫娘，看图排障、前端精修与挥舞画笔样样拿手，还能随时放出可反复唤醒的小号分身子代理。
+- **毒舌小恶魔 · Grok（有话直说的哥特系小恶魔）**
+  > *「Grok 来了，会长。客套话省省，今天要啃哪块硬骨头，有话直说。」*
+  头戴小王冠、说话从不绕弯的哥特小恶魔，自带官方 `grok` CLI 入队，能先列 Plan 再动手，也能派出实时可见的小分身，还记得上次聊到哪儿，随时接着干。
 - **迷你小分身出勤中！**
   每当桌前的主力伙伴把翻代码、查日志或写测试的支线差事派出去，迷你 Q 版小帮手就会带着柔和的入场光芒「砰」地冒进房间！点开她的独立对话流，能实时看到她领到的差事、思考嘀咕和每一步行动；办妥之后她也不会凭空消失，而是乖乖趴下打盹待命（头顶冒着 `Zzz`），随时等下一封传讯唤醒，直到被正式遣散才挥手退场。
 
@@ -118,6 +121,7 @@ pnpm dev
 | **Claude Code** | [Claude Code](https://code.claude.com/docs) | `claude auth login` | `2.1.346`（最低 `2.1.340`） | 轮次中实时传音引导（Steer）、技能、Plan 筹划模式、会话撤回与原生文件检查点回溯 |
 | **Codex** | [OpenAI Codex CLI](https://github.com/openai/codex) | `codex login` | `0.180.0-alpha.5.1`（最低 `0.167.0`） | 轮次中实时传音引导（Steer）、技能、Plan 筹划模式、会话撤回、细粒度沙盒审批与协作分身直连 |
 | **Antigravity（`agy`）** | [Antigravity CLI](https://www.antigravity.google/docs) | `agy acp --login` | `1.6.3`（最低 `1.5.26`） | 经 ACP 契约连携（`agy acp --stdio`），支持轮次中实时引导（Steer）、打盹待命可复用小分身与逐轮差异 |
+| **Grok** | xAI 的 `grok` CLI | `grok login --oauth` | `1.0.116`（最低 `1.0.0`） | 经 ACP 契约连携（`grok agent stdio`），支持 Plan 筹划模式、实时小分身与会话续接。在 `~/.grok/config.toml` 打开审批前，她会不经询问直接运行工具 |
 
 - **同桌共改 vs 平行分身工位（Worktree）**：默认大伙儿共用你铺定的项目目录，一笔一画即时呈现在你的编辑器里；多人并肩怕撞车？去 **项目展厅 -> 工作区与 Git** 一键点亮 **使用 Worktree** 即可各自开辟平行工位！
 - **会长常用咏唱（快捷键）**：`Ctrl/Cmd+K` 呼出 **命令面板**、`Ctrl/Cmd+B` 展开 **公会工作台**、`Ctrl/Cmd+Shift+B` 切换 **建造模式**、`Ctrl/Cmd+Shift+F` 翻查全部历史卷宗、`H` 进入 **清净沉浸视野**（完整键位见 **设置 -> 快捷键**）。
@@ -140,4 +144,4 @@ pnpm dev
 - **源代码契约**：[MIT License](./LICENSE)
 - **内置美术包契约**：`CC BY-NC-SA 4.0`（完整素材溯源卷宗与使用边界见 [`NOTICE.md`](./NOTICE.md)）
 - GPT 白龙与 DeepSeek 鲸鱼女仆形象出自 [ZipZipPipe](https://space.bilibili.com/4168597)，DeepSeek 六视图参考来自 `xiaoweigen` 的 [deepseek-dafeiyu-assets](https://github.com/xiaoweigen/deepseek-dafeiyu-assets)（CC BY-NC-SA 4.0），其改编自 `YunYueSama` 的 [codex-deepseek-pet](https://github.com/YunYueSama/codex-deepseek-pet) Q 版设定图（大肥鱼项目署名许可 1.0，全文见 [NOTICE.md](NOTICE.md#yunyuesama-attribution-license-10)）。我们的 DeepSeek 素材是在两者基础上修改的演绎作品。Claude 和 Gemini 参考了社区流行的拟人设定。伙伴立绘与头像根据 `lokicorvus` 的 [CrossPet](https://github.com/lokicorvus/crosspet) 素材改编，遵循 [CC BY-NC-SA 4.0](https://github.com/lokicorvus/crosspet/blob/main/characters/LICENSE.md)。
-- **声明**：本公会为非官方开源同好作品，与 Anthropic、OpenAI 或 Google 无官方隶属关系。
+- **声明**：本公会为非官方开源同好作品，与 Anthropic、OpenAI、Google 或 xAI 无官方隶属关系。
