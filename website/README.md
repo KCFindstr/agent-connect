@@ -1,6 +1,6 @@
 # acr.rabimimi.com
 
-The official site of **Agent Connect! Re: Code**: a static, bilingual (zh-CN and English) page built with Vite and TypeScript.
+The official site of **Agent Connect! Re: Code**: a static, bilingual (zh-CN and English) page built with Vite and TypeScript, and the documentation at `/docs/`, built with VitePress.
 
 This folder is its own pnpm root with its own lockfile. It imports nothing from `apps/` or `packages/`, and the app workspace does not know about it.
 
@@ -11,7 +11,8 @@ Needs Node.js 22+ and pnpm 12+. Run everything inside `website/`.
 ```bash
 pnpm install
 pnpm dev        # http://localhost:5180
-pnpm build      # type check, then static output in dist/
+pnpm dev:docs   # http://localhost:5182/docs/
+pnpm build      # type check, then the site and the docs in dist/
 pnpm preview    # serves dist/ at http://localhost:5181
 ```
 
@@ -27,11 +28,16 @@ pnpm preview    # serves dist/ at http://localhost:5181
 | Styles | `src/styles/` |
 | Interactions | `src/scripts/main.ts` |
 | Licence page | `LICENCES` in `src/site/content.ts`, `public/licenses.txt` for the full texts |
+| Documentation pages | `docs/guide/` and `docs/dev/` in Chinese, the same paths below `docs/en/` in English |
+| Documentation sidebar, order and names of pages | `docs/.vitepress/nav.ts` |
+| Documentation first page, colours, diagrams | `docs/index.md`, `docs/en/index.md`, `docs/.vitepress/theme/` |
 | Share image | `public/og.jpg` (1200x630) |
 
 **PV:** set `pv` in `src/config.ts`. Use `{ kind: "video", src: "/pv.mp4" }` for a file you host (put it on the server or a CDN, not in this repo), or `{ kind: "embed", src: "https://..." }` for a player page. An embed loads only after a click. `{ kind: "none" }` hides the theatre and its navigation link. The gallery uses screenshots of the app running with demo data. Keep the screenshots free of private project information.
 
 **After changing copy**, run `pnpm fonts`. The fonts are cut down to the characters in use, and the build warns when one is missing. The first run downloads the font sources (about 45 MB) into `.cache/`, which git ignores.
+
+**Documentation:** keep both languages at the same content, and use the exact names of the app interface. A ` ```mermaid ` block becomes a diagram. The build fails on a dead link between pages, but not on a wrong `#heading`. Run `pnpm fonts` after you change a heading, because headings use a cut-down font too.
 
 **Art** is encoded by `scripts/process-art.py` (needs Pillow). It is only for replacing art; the build uses the files in `src/assets/`.
 
@@ -40,8 +46,8 @@ pnpm preview    # serves dist/ at http://localhost:5181
 Upload `dist/` to any static host and serve it at the root of `https://acr.rabimimi.com`.
 
 - Build command `pnpm build`, output `dist`, project root `website`.
-- Serve `index.html` for folders and `404.html` for missing paths. Do not add a single-page-app fallback.
-- Files in `dist/assets/` have hashed names and can be cached for a year. Do not cache the HTML files for long.
+- Serve `index.html` for folders and `404.html` for missing paths. Do not add a single-page-app fallback. `docs/404.html` is the page for missing paths below `/docs/`.
+- Files in `dist/assets/` and `dist/docs/assets/` have hashed names and can be cached for a year. Do not cache the HTML files for long.
 - The pages make no third-party requests unless you set an embedded PV. A Content-Security-Policy needs `script-src 'self' 'unsafe-inline'` and `style-src 'self' 'unsafe-inline'`, plus `frame-src` for an embedded player.
 
 ## Licences

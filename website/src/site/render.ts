@@ -43,6 +43,7 @@ export function renderPage(lang: Lang, logoSvg: string): string {
   <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-list" data-nav-toggle data-open="${x(UI.menu)}" data-close="${x(UI.close)}">${x(UI.menu)}</button>
   <nav id="nav-list" class="nav-list">
     ${UI.nav.map((n) => `<a href="#${n.id}">${x(n.label)}</a>`).join("")}
+    <a href="${SITE.links.docs[lang]}">${x(UI.docs)}</a>
     <a class="nav-lang" href="${homeOf(other)}" hreflang="${other === "zh" ? "zh-CN" : "en"}" lang="${other === "zh" ? "zh-CN" : "en"}" aria-label="${x(UI.langSwitchLabel)}">${x(UI.langSwitch)}</a>
     <a class="nav-join" href="#join">${x(UI.join)}</a>
   </nav>
@@ -228,7 +229,7 @@ export function renderPage(lang: Lang, logoSvg: string): string {
         <h3>${x(JOIN.rosterHeading)}</h3>
         <ul>${JOIN.roster.map((r) => `<li>${img(`portraits/${r.char}.webp`, { alt: "", w: 256, h: 256 })}<div><b>${r.url === null ? esc(r.name) : ext(r.url, esc(r.name))}</b><code aria-label="${x(JOIN.rosterCommand)}">${esc(r.command)}</code></div><button type="button" class="copy" data-copy="${esc(r.command)}" data-done="${x(JOIN.copied)}">${x(JOIN.copy)}</button></li>`).join("")}</ul>
         <details><summary>${x(JOIN.source)}</summary><p>${x(JOIN.sourceBody)}</p><pre><code>${JOIN.sourceCommands.map(esc).join("\n")}</code></pre></details>
-        <p class="links">${ext(SITE.links.guide[lang], x(JOIN.guide), "link")}${ext(SITE.links.repo, x(JOIN.repo), "link")}${ext(SITE.links.issues, x(JOIN.issues), "link")}</p>
+        <p class="links"><a class="link" href="${SITE.links.docs[lang]}">${x(JOIN.docs)}</a>${ext(SITE.links.repo, x(JOIN.repo), "link")}${ext(SITE.links.issues, x(JOIN.issues), "link")}</p>
       </div>
     </div>
   </div>

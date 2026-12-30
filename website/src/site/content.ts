@@ -24,12 +24,13 @@ export const UI = {
     { id: "facilities", label: t("设施", "Facilities") },
     ...(SITE.pv.kind === "none" ? [] : [{ id: "pv", label: t("PV", "PV") }]),
   ],
+  docs: t("文档", "Docs"),
   join: t("加入公会", "Join us"),
   seeGallery: t("实机画面", "Gallery"),
   tagline: t("会长大人，欢迎回家！", "Welcome home, Guild Master!"),
   subline: t(
     "茶还热着，今天的代码委托要交给谁呀？",
-    "Tea’s still hot. Who’s taking today’s coding quest?",
+    "Tea's still hot. Who's taking today's coding quest?",
   ),
   badge: t("新伙伴登场", "New arrivals"),
   external: t("（在新窗口打开）", " (opens in a new window)"),
@@ -417,7 +418,7 @@ export const JOIN = {
   source: t("想亲手盖房子？", "Rather build it yourself?"),
   sourceBody: t("需要 Rust stable、Node.js 22+、pnpm 12+ 和 Tauri v2 依赖。", "You need stable Rust, Node.js 22+, pnpm 12+ and the Tauri v2 dependencies."),
   sourceCommands: ["git clone https://github.com/KCFindstr/agent-connect.git", "cd agent-connect", "pnpm install", "pnpm dev"],
-  guide: t("用户指南", "User guide"),
+  docs: t("用户指南与文档", "Guides and docs"),
   repo: t("GitHub 仓库", "GitHub repository"),
   issues: t("意见箱（Issues）", "Suggestion box (Issues)"),
 } as const;
@@ -470,6 +471,7 @@ export const LICENCES = {
       items: [
         [c("源代码采用 ", "Source code is under the "), c("MIT 许可", "MIT License", SITE.links.license), c("。", ".")],
         [c("字体是资源圆体与 Mochiy Pop One（OFL 1.1）。", "The fonts are Resource Han Rounded and Mochiy Pop One (OFL 1.1).")],
+        [c("文档使用 VitePress 与 Mermaid（MIT）。", "The documentation uses VitePress and Mermaid (MIT).")],
       ],
     },
     {

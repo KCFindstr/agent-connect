@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import subsetFont from "subset-font";
+import { docsHeadingChars } from "./docs-charset.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cache = join(root, ".cache");
@@ -45,6 +46,11 @@ for (const w of weights) {
 const mochiy = await subsetFont(readFileSync(latin), ascii, { targetFormat: "woff2" });
 writeFileSync(join(out, "mochiy.woff2"), mochiy);
 console.log("mochiy.woff2", Math.round(mochiy.length / 1024), "KB");
+const docsChars = docsHeadingChars();
+const docsFont = await subsetFont(readFileSync(join(cache, "ResourceHanRoundedCN-Heavy.ttf")), docsChars.join(""), { targetFormat: "woff2" });
+writeFileSync(join(out, "docs-heavy.woff2"), docsFont);
+writeFileSync(join(out, "docs-charset.json"), JSON.stringify(docsChars.join("")));
+console.log("docs-heavy.woff2", Math.round(docsFont.length / 1024), "KB,", docsChars.length, "characters");
 // The Vite build compares this list with the rendered pages and warns when a character is missing.
 writeFileSync(join(out, "charset.json"), JSON.stringify(charset));
 console.log(charset.length, "characters");

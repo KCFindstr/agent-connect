@@ -34,7 +34,7 @@ function staticPages(): Plugin {
         fileName: "sitemap.xml",
         source: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${["", "licenses/"].map(url).join("\n")}\n</urlset>\n`,
       });
-      this.emitFile({ type: "asset", fileName: "robots.txt", source: `User-agent: *\nAllow: /\n\nSitemap: ${SITE.url}/sitemap.xml\n` });
+      this.emitFile({ type: "asset", fileName: "robots.txt", source: `User-agent: *\nAllow: /\n\nSitemap: ${SITE.url}/sitemap.xml\nSitemap: ${SITE.url}/docs/sitemap.xml\n` });
     },
   };
 }
@@ -42,7 +42,8 @@ function staticPages(): Plugin {
 export default defineConfig({
   appType: "mpa",
   plugins: [staticPages()],
-  server: { port: 5180 },
+  // The documentation is a separate VitePress site: `pnpm dev:docs`.
+  server: { port: 5180, proxy: { "/docs": { target: "http://localhost:5182", ws: true } } },
   preview: { port: 5181 },
   build: {
     target: "es2022",

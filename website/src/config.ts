@@ -21,7 +21,7 @@ export const SITE = {
     releases: `${REPO}/releases`,
     issues: `${REPO}/issues`,
     changelog: `${REPO}/blob/main/CHANGELOG.md`,
-    guide: { zh: `${REPO}/blob/main/docs/user-guide.zh-CN.md`, en: `${REPO}/blob/main/docs/user-guide.md` },
+    docs: { zh: "/docs/", en: "/docs/en/" },
     notice: `${REPO}/blob/main/NOTICE.md`,
     license: `${REPO}/blob/main/LICENSE`,
     ccByNcSa: "https://creativecommons.org/licenses/by-nc-sa/4.0/",
