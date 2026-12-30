@@ -2026,6 +2026,7 @@ async fn r3_regressions_codex_fixture_replay_reconnect_fencing_subtree_and_downg
         let resume = read_json_line(&mut reader).await;
         assert_eq!(resume["method"], json!("thread/resume"));
         assert_eq!(resume["params"]["threadId"], "thread-root-crash");
+        assert_eq!(resume["params"]["excludeTurns"], json!(true));
         assert_eq!(resume["params"]["model"], "chosen-next-model");
         write_json_line(
             &mut writer,

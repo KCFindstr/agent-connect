@@ -992,7 +992,10 @@ impl CodexDriver {
                             sandbox: Some(sandbox.to_string()),
                             developer_instructions: world_instructions,
                             config: thread_config,
-                            exclude_turns: None,
+                            // The reply is one line. With the turns it holds every image of the
+                            // thread, and a long one goes over the line limit, which closes the
+                            // connection. Nothing here reads them.
+                            exclude_turns: Some(true),
                             ephemeral: None,
                         }),
                     },
