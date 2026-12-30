@@ -1109,11 +1109,13 @@ impl DaemonHandle {
         crate::workspaces::workspace_views(&self.store, &self.worktrees).await
     }
 
-    /// Adds what a Companion may know about each seat's workspace: never a path, and never who else
-    /// is working outside its grant.
-    async fn add_companion_workspaces(&self, snap: &mut CompanionCampusSnapshot) -> CoreResult<()> {
+    /// Adds what a Companion may know about each seat's workspace (never a path, and never who else
+    /// is working outside its grant) and when the seat last worked.
+    async fn add_companion_seat_details(&self, snap: &mut CompanionCampusSnapshot) -> CoreResult<()> {
         let mut views = self.workspace_views().await?;
+        let mut turn_times = self.store.seat_turn_times().await?;
         for s in &mut snap.seats {
+            s.turn_times = turn_times.remove(&s.seat.seat_id).unwrap_or_default();
             s.workspace =
                 views
                     .remove(&s.seat.seat_id)
@@ -1146,8 +1148,10 @@ impl DaemonHandle {
             }
         }
         let mut views = self.workspace_views().await?;
+        let mut turn_times = self.store.seat_turn_times().await?;
         for snap in &mut runtimes {
             snap.workspace = views.remove(&snap.seat_id);
+            snap.turn_times = turn_times.remove(&snap.seat_id).unwrap_or_default();
         }
         let mut snapshot = self.store.load_campus_snapshot(runtimes).await?;
         snapshot.health_problems = self.runtime.health_problems();
@@ -1223,7 +1227,7 @@ impl DaemonHandle {
         snap.seat_model = true;
         snap.project_approval_mode = true;
         self.hydrate_companion_seat_summaries(&mut snap).await;
-        self.add_companion_workspaces(&mut snap).await?;
+        self.add_companion_seat_details(&mut snap).await?;
         Ok(snap)
     }
 
@@ -1303,7 +1307,7 @@ impl DaemonHandle {
         snap.desktop_access = principal.has_desktop_authority();
         snap.keep_awake_available = snap.desktop_access && cfg!(windows);
         self.hydrate_companion_seat_summaries(&mut snap).await;
-        self.add_companion_workspaces(&mut snap).await?;
+        self.add_companion_seat_details(&mut snap).await?;
         if snap.desktop_access {
             snap.full_snapshot = Some(self.campus_snapshot().await?);
         }
@@ -1329,6 +1333,12 @@ impl DaemonHandle {
         };
         snap.pending_approvals = self.store.list_pending_approvals(Some(seat_id)).await?;
         snap.workspace = self.workspace_views().await?.remove(seat_id);
+        snap.turn_times = self
+            .store
+            .seat_turn_times()
+            .await?
+            .remove(seat_id)
+            .unwrap_or_default();
         Ok(Some(snap))
     }
 
@@ -5993,6 +6003,15 @@ mod acp_control_command_tests {
             find(seat_cancel).last_turn_outcome,
             Some(acr_core::store::CompanionTurnOutcome::Cancelled)
         );
+
+        // Both snapshots carry the times the phone sorts its squad by.
+        let at = serde_json::to_value(chrono::DateTime::from_timestamp_millis(now_ms)).unwrap();
+        let summary = serde_json::to_value(find(seat_ok)).unwrap();
+        assert_eq!([&summary["lastTurnAt"], &summary["lastPromptAt"]], [&at; 2]);
+        let full = daemon.campus_snapshot().await.unwrap();
+        let runtime = full.runtimes.iter().find(|r| r.seat_id == *seat_ok);
+        let runtime = serde_json::to_value(runtime.unwrap()).unwrap();
+        assert_eq!([&runtime["lastTurnAt"], &runtime["lastPromptAt"]], [&at; 2]);
     }
 }
 

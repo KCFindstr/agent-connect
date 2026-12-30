@@ -229,6 +229,8 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
       displayPath: null,
       branch: seat.workspace.branch,
     } : null,
+    lastTurnAt: seat.lastTurnAt ?? null,
+    lastPromptAt: seat.lastPromptAt ?? null,
     nextScheduledWakeAt: seat.nextScheduledWakeAt ?? null,
     quotaResume: seat.quotaResume ?? null,
     cliRestartPending: seat.cliRestartPending ?? false,

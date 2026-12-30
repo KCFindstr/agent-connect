@@ -311,6 +311,10 @@ export interface SeatRuntimeSnapshot {
   updatedAt: IsoTimestamp;
   /** Filled in when a snapshot is read. Null until the seat's first turn decides. */
   workspace?: SeatWorkspaceView | null;
+  /** Start or end of the latest turn, whoever started it. Filled in when a snapshot is read. */
+  lastTurnAt?: IsoTimestamp | null;
+  /** When the user last wrote to this agent. */
+  lastPromptAt?: IsoTimestamp | null;
   nextScheduledWakeAt?: IsoTimestamp | null;
   quotaResume?: QuotaResume | null;
   /** Work of any kind waits until the user closes the open CLI, because new settings need a new one. */

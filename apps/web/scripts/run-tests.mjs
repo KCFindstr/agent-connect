@@ -82,6 +82,9 @@ try {
   const companionReconnectMod = await server.ssrLoadModule("/src/services/companionReconnect.test.ts");
   console.log(`PASS companionReconnect.test.ts (${(await companionReconnectMod.runCompanionReconnectTests()).passed} groups)`);
 
+  const squadViewMod = await server.ssrLoadModule("/src/features/companion/squadView.test.ts");
+  console.log(`PASS squadView.test.ts (${squadViewMod.runSquadViewTests().passed} groups)`);
+
   const companionSettingsApiMod = await server.ssrLoadModule("/src/services/companionSettingsApi.test.ts");
   console.log(`PASS companionSettingsApi.test.ts (${(await companionSettingsApiMod.runCompanionSettingsApiTests()).passed} groups)`);
 

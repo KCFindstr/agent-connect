@@ -3979,6 +3979,7 @@ impl SqliteStore {
                 let last_turn = settled_turns.get(&seat.seat_id);
                 crate::store::CompanionSeatSummary {
                     workspace: None,
+                    turn_times: Default::default(),
                     persona: personas
                         .get(&seat.seat_id)
                         .and_then(|record| record.persona.as_ref())

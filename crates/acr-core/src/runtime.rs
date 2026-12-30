@@ -779,6 +779,17 @@ pub struct BackgroundTaskSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+/// When a seat last worked, and when the user last wrote to it. Null before the first one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatTurnTimes {
+    /// The start or the end of its latest turn, whoever started it.
+    #[serde(default)]
+    pub last_turn_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_prompt_at: Option<DateTime<Utc>>,
+}
+
 /// Complete 5-axis runtime snapshot for one Seat sent to Desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -812,6 +823,9 @@ pub struct SeatRuntimeSnapshot {
     /// Filled in when a snapshot is read.
     #[serde(default)]
     pub workspace: Option<SeatWorkspaceView>,
+    /// Filled in when a snapshot is read.
+    #[serde(default, flatten)]
+    pub turn_times: SeatTurnTimes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_scheduled_wake_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

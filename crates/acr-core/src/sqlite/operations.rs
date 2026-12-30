@@ -1,6 +1,8 @@
 //! Transactional Operation Admission, 5-Axis Transitions & Crash Recovery (P0-1, P0-2, G1, G3).
 
-use chrono::Utc;
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -15,7 +17,7 @@ use crate::domain::{ChildAddressHandle, DispatchTarget};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, OperationId, ProjectId, SeatId};
 use crate::policy::{OperationAdmissionAck, OperationAdmissionRequest, Principal, PromptDelivery};
-use crate::runtime::{OperationKind, OperationRecord, OperationState, ThreadScope};
+use crate::runtime::{OperationKind, OperationRecord, OperationState, SeatTurnTimes, ThreadScope};
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
@@ -187,6 +189,34 @@ pub struct AdmittedDispatch {
 }
 
 impl SqliteStore {
+    /// When each seat last worked and when the user last wrote to it, from its recorded turns.
+    pub async fn seat_turn_times(&self) -> CoreResult<HashMap<SeatId, SeatTurnTimes>> {
+        let rows: Vec<(SeatId, Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT s.seat_id,
+                    (SELECT MAX(o.created_at_ms) FROM operations o WHERE o.seat_id = s.seat_id),
+                    (SELECT MAX(o.terminal_at_ms) FROM operations o
+                      WHERE o.seat_id = s.seat_id AND o.terminal_at_ms IS NOT NULL),
+                    (SELECT o.created_at_ms FROM operations o
+                      WHERE o.seat_id = s.seat_id
+                        AND o.kind NOT IN ('agent_wake', 'scheduled_wake', 'quota_resume')
+                      ORDER BY o.created_at_ms DESC LIMIT 1)
+             FROM seat_instances s",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|(seat_id, started, ended, prompted)| {
+                let times = SeatTurnTimes {
+                    last_turn_at: started.max(ended).and_then(DateTime::from_timestamp_millis),
+                    last_prompt_at: prompted.and_then(DateTime::from_timestamp_millis),
+                };
+                (seat_id, times)
+            })
+            .collect())
+    }
+
     /// Resolves a project's effective coordinator seat: explicit active `coordinator_seat_id`,
     /// falling back to the earliest active `lead` seat when `coordinator_seat_id` is `NULL`.
     pub async fn resolve_project_coordinator_seat(
@@ -1539,4 +1569,36 @@ async fn ensure_active_seat(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn turn_times_tell_any_turn_from_what_the_user_wrote() {
+        let store = SqliteStore::open(std::path::Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO causal_roots (root_id, created_at, created_at_ms) VALUES ('root-1', '', 0);
+             INSERT INTO operations (op_id, seat_id, principal_id, client_request_id, request_digest,
+                root_causal_id, kind, state, daemon_epoch, created_at, created_at_ms, terminal_at_ms)
+             VALUES ('op-1', 'seat-claude-lead', 'desktop', 'r1', 'd', 'root-1', 'user_prompt', 'completed', 1, '', 1000, 9000),
+                    ('op-2', 'seat-claude-lead', 'desktop', 'r2', 'd', 'root-1', 'slash_command', 'completed', 1, '', 2000, 2500),
+                    ('op-3', 'seat-claude-lead', 'system', 'r3', 'd', 'root-1', 'scheduled_wake', 'accepted', 1, '', 8000, NULL);",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let times = store.seat_turn_times().await.unwrap();
+        let claude = times["seat-claude-lead"];
+        assert_eq!(claude.last_turn_at.unwrap().timestamp_millis(), 9000);
+        assert_eq!(claude.last_prompt_at.unwrap().timestamp_millis(), 2000);
+        assert!(times
+            .iter()
+            .filter(|(seat_id, _)| *seat_id != "seat-claude-lead")
+            .all(|(_, other)| *other == SeatTurnTimes::default()));
+    }
 }

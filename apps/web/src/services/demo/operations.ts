@@ -54,6 +54,8 @@ function markActive(ctx: SandboxContext, seat: SeatInstance, opId: string, reque
     ...runtime,
     promptOptions: { steer: { supported: true, files: seat.harness !== "claude_code" }, attachments: demoAttachmentSupport(seat.harness) },
     modelChange: runtime.modelChange ?? "next_turn",
+    lastTurnAt: nowIso(),
+    lastPromptAt: nowIso(),
     activeOperation: {
       opId,
       seatId: seat.seatId,

@@ -318,6 +318,8 @@ export function freshRuntime(source: SeatRuntimeSnapshot | undefined, seatId: st
     writerLease: null,
     subagents: [],
     derivedAnimation: source.transport === "connected" ? "ready_hot" : "idle_sleeping",
+    lastTurnAt: null,
+    lastPromptAt: null,
     updatedAt: nowIso(),
   };
 }

@@ -51,6 +51,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - On tablets and phones, characters moving on their own no longer raise the campus frame rate, which keeps the device cooler, and the campus slows down while you type.
 - The guild badge in the top-left corner is smaller. A colored dot shows the connection state, and hovering it names the mode.
 - The phone chat keeps the agent's portrait, name and state in view. Tap that row to switch conversations.
+- The Squad tab on the phone gives each agent one line, which opens to its model, usage limits and controls. Projects fold, and you choose how the list is grouped (by project, by status or not at all) and sorted (last updated, your last message or order created).
 - The phone companion shows what is left of each agent's usage limits on the Squad tab and above the chat, and its message box can switch the model, thinking level and approval mode and stop a turn, as on the desktop. An agent's profile, subagents, changes and treats, and the history search, now open on the phone too.
 - Filter bars, such as the ones on the Whiteboard, in Activity and in Search, stay on one row that scrolls sideways.
 - Agents see which Whiteboard posts and messages you wrote yourself, instead of treating them all as text from other agents.

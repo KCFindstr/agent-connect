@@ -204,6 +204,8 @@ export interface CompanionSeatSummary extends SeatInstance {
   promptOptions?: PromptOptions | null;
   modelChange?: ModelChange;
   workspace?: { kind: WorkspaceKind; branch: string | null } | null;
+  lastTurnAt?: IsoTimestamp | null;
+  lastPromptAt?: IsoTimestamp | null;
   persona?: CompanionSeatPersona | null;
   nextScheduledWakeAt?: IsoTimestamp | null;
   quotaResume?: QuotaResume | null;

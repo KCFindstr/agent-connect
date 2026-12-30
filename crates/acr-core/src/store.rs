@@ -168,6 +168,8 @@ pub struct CompanionSeatSummary {
     pub model_change: crate::runtime::ModelChange,
     #[serde(default)]
     pub workspace: Option<CompanionSeatWorkspace>,
+    #[serde(default, flatten)]
+    pub turn_times: crate::runtime::SeatTurnTimes,
     /// Which persona the seat wears, without any of its text.
     #[serde(default)]
     pub persona: Option<crate::persona::CompanionSeatPersona>,

@@ -1,120 +1,63 @@
 /**
- * Touch-first squad: Pod cards (with a Project Showcase shortcut) → seat cards (portrait + live halo that
- * opens the profile, model, account limits, Approve / Chat / Wake / Interrupt) → subagent chips. Controls follow `capabilities`; on a
- * summary-only transport the runtime state is shown as unknown instead of being guessed. Disabled
- * seat actions share one theme-crafted `pcr-btn--soft-disabled` treatment (legible, flat, clearly off).
+ * Touch-first squad: one line per agent (portrait + live halo, status, Approve when something waits, Chat)
+ * that opens to its model, account limits, Stop / Wake / Profile and subagents. Lines sit in groups that fold;
+ * the user picks how they are grouped and sorted. Controls follow `capabilities`; on a summary-only transport
+ * the runtime state is shown as unknown instead of being guessed.
  */
-import type { ProjectPod, SeatInstance } from "@acr/shared-types";
-import { AlarmClock, BellRing, ChevronRight, FolderKanban, MessagesSquare, OctagonX, ScrollText } from "lucide-react";
+import { AlarmClock, BellRing, ChevronDown, ChevronRight, FolderKanban, MessagesSquare, OctagonX, ScrollText, UserRound } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import { findRuntime, liveSeats, useChatUnreadStore, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph, seatVisualFamily } from "../../ui";
-import { IsolatedLabel } from "../shared/bidiSafe";
+import { liveSeats, useChatUnreadStore, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
+import { CharacterPortraitFrame, CountBubble, GuildButton, GuildPanel, GuildSelect, PodShapeGlyph, cx, seatVisualFamily } from "../../ui";
 import { SeatModelButton } from "../agents";
 import { canInterrupt } from "../inspector/seatStopTarget";
 import { QuotaRows, useSeatQuota } from "../shared/AgentHoverCard";
+import { IsolatedLabel } from "../shared/bidiSafe";
+import { useFormatters } from "../shared/format";
+import { useNow } from "../shared/useNow";
 import { goToPocketTab } from "./pocketStore";
+import { SQUAD_GROUPINGS, SQUAD_SORTS, arrangeSquad, squadStatusKey, useSquadViewStore, type SquadGroup, type SquadGrouping, type SquadSeat } from "./squadView";
 
-function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
+function SeatDetails({ row: { seat, runtime } }: { row: SquadSeat }): ReactElement {
   const { t } = useI18n();
-  const runtime = useGuildStore((state) => findRuntime(state.snapshot, seat.seatId));
   const setSeatAwake = useGuildStore((state) => state.setSeatAwake);
   const interruptSeat = useGuildStore((state) => state.interruptSeat);
   const capabilities = useGuildStore((state) => state.capabilities);
-  const approvals = useSeatApprovals(seat.seatId, null);
   const quota = useSeatQuota(seat).filter((entry) => entry.percentText !== null);
-  const seatUnread = useChatUnreadStore((state) => state.unreadBySeat[seat.seatId] ?? 0);
-  const known = capabilities.runtimeDetail === "full";
   const asleep = runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
-  const state = runtime?.derivedAnimation ?? "idle_sleeping";
-  const statusLabel = seat.userPaused
-    ? t("seat.paused")
-    : known || state === "awaiting_approval" || state === "running_turn"
-      ? t(`campus.state.${state}`)
-      : t("pocket.runtimeUnknown");
-
+  const subagents = runtime?.subagents ?? [];
   return (
-    <li className="pcr-pocket-seat-card flex flex-col gap-2 p-3">
-      <button
-        type="button"
-        aria-label={t("inspector.openProfile", { name: seat.displayName })}
-        onClick={() => useUiStore.getState().openInspector(seat.seatId, { childId: null, tab: "profile" })}
-        className="flex items-center gap-3 rounded-xl text-start focus-visible:outline-2 focus-visible:outline-sky"
-      >
-        <CharacterPortraitFrame
-          as="span"
-          family={seatVisualFamily(seat)}
-          name={seat.displayName}
-          seatRole={seat.seatRole}
-          harness={seat.harness}
-          animationState={runtime?.derivedAnimation ?? null}
-          unreadCount={seatUnread}
-          size="sm"
-        />
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="pcr-display truncate text-[15px] text-ink">
-            <IsolatedLabel text={seat.displayName} />
-          </span>
-          <span className="truncate text-[12px] text-ink-soft">
-            <span className="font-bold">{statusLabel}</span> · {t(`seat.role.${seat.seatRole}`)}
-          </span>
-        </span>
-        <ChevronRight size={18} aria-hidden="true" className="flex-none text-ink-muted rtl:-scale-x-100" />
-      </button>
-      <SeatModelButton seat={seat} className="max-w-full self-start" />
-      {quota.length > 0 ? <QuotaRows rows={quota} className="text-[12px]" /> : null}
-      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-        <GuildButton
-          size="md"
-          variant={approvals.length > 0 ? "rose" : "ghost"}
-          leadingIcon={<BellRing />}
-          disabled={approvals.length === 0}
-          aria-label={approvals.length > 0 ? t("pocket.approveCount", { count: approvals.length }) : t("pocket.approve")}
-          onClick={() => goToPocketTab("approvals")}
-          className="pcr-btn--soft-disabled relative overflow-visible"
-        >
-          {t("pocket.approve")}
-          {approvals.length > 0 ? <CountBubble count={approvals.length} className="absolute -top-1.5 -right-1" /> : null}
-        </GuildButton>
-        <GuildButton
-          size="md"
-          variant="sky"
-          leadingIcon={<MessagesSquare />}
-          onClick={() => goToPocketTab("chat", { kind: "seat", seatId: seat.seatId })}
-          className="pcr-btn--soft-disabled relative overflow-visible"
-        >
-          {t("pocket.chat")}
-          {seatUnread > 0 ? <CountBubble count={seatUnread} className="absolute -top-1.5 -right-1" /> : null}
-        </GuildButton>
-        <GuildButton
-          size="md"
-          variant="mint"
-          leadingIcon={<AlarmClock />}
-          disabled={!capabilities.seatLifecycle || !asleep}
-          title={capabilities.seatLifecycle ? undefined : t("inspector.controls.unsupported")}
-          onClick={() => void setSeatAwake(seat.seatId, true)}
-          className="pcr-btn--soft-disabled"
-        >
-          {t("inspector.wake")}
-        </GuildButton>
-        <GuildButton
-          size="md"
-          variant="rose"
-          leadingIcon={<OctagonX />}
-          disabled={!canInterrupt(runtime, capabilities.interruptTurn, capabilities.runtimeDetail)}
-          title={capabilities.interruptTurn ? undefined : t("inspector.controls.unsupported")}
-          onClick={() => void interruptSeat(seat.seatId)}
-          className="pcr-btn--soft-disabled"
-        >
-          {t("pocket.interrupt")}
-        </GuildButton>
+    <>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <SeatModelButton seat={seat} className="max-w-full min-w-0" />
+        <div className="ms-auto flex items-center gap-1.5">
+          {canInterrupt(runtime, capabilities.interruptTurn, capabilities.runtimeDetail) ? (
+            <GuildButton size="sm" variant="rose" leadingIcon={<OctagonX />} onClick={() => void interruptSeat(seat.seatId)}>
+              {t("pocket.interrupt")}
+            </GuildButton>
+          ) : null}
+          {capabilities.seatLifecycle && asleep ? (
+            <GuildButton size="sm" variant="mint" leadingIcon={<AlarmClock />} onClick={() => void setSeatAwake(seat.seatId, true)}>
+              {t("inspector.wake")}
+            </GuildButton>
+          ) : null}
+          <GuildButton
+            size="sm"
+            variant="ghost"
+            leadingIcon={<UserRound />}
+            aria-label={t("inspector.openProfile", { name: seat.displayName })}
+            onClick={() => useUiStore.getState().openInspector(seat.seatId, { childId: null, tab: "profile" })}
+          >
+            {t("inspector.tab.profile")}
+          </GuildButton>
+        </div>
       </div>
-      {(runtime?.subagents.length ?? 0) > 0 ? (
+      {quota.length > 0 ? <QuotaRows rows={quota} className="text-[12px]" /> : null}
+      {subagents.length > 0 ? (
         <ul aria-label={t("roster.subagentsOf", { name: seat.displayName })} className="flex flex-wrap gap-1.5">
-          {runtime?.subagents.map((child) => (
+          {subagents.map((child) => (
             <li key={child.childId}>
               <button
                 type="button"
@@ -129,48 +72,140 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
           ))}
         </ul>
       ) : null}
+    </>
+  );
+}
+
+function SeatRow({ row, grouping }: { row: SquadSeat; grouping: SquadGrouping }): ReactElement {
+  const { t } = useI18n();
+  const { relative } = useFormatters();
+  const detailsId = useId();
+  const { seat, pod, runtime, status, at } = row;
+  const open = useSquadViewStore((state) => state.openSeats.includes(seat.seatId));
+  const approvals = useSeatApprovals(seat.seatId, null).length;
+  const unread = useChatUnreadStore((state) => state.unreadBySeat[seat.seatId] ?? 0);
+  // The heading of the group already says one of the two.
+  const about = [
+    grouping === "status" ? null : t(squadStatusKey(status)),
+    at === null ? null : relative(at),
+    grouping === "project" ? t(`seat.role.${seat.seatRole}`) : pod.name,
+  ].filter((part) => part !== null);
+  return (
+    <li className="pcr-pocket-seat-card flex flex-col gap-2 px-2.5 py-1.5">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={open ? detailsId : undefined}
+          onClick={() => useSquadViewStore.getState().toggleSeat(seat.seatId)}
+          className="flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xl text-start focus-visible:outline-2 focus-visible:outline-sky"
+        >
+          <CharacterPortraitFrame
+            as="span"
+            family={seatVisualFamily(seat)}
+            name={seat.displayName}
+            seatRole={seat.seatRole}
+            harness={seat.harness}
+            animationState={runtime?.derivedAnimation ?? null}
+            size="xs"
+          />
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="pcr-display truncate text-[14px] leading-snug text-ink">
+              <IsolatedLabel text={seat.displayName} />
+            </span>
+            <span className="truncate text-[11.5px] leading-snug text-ink-soft">{about.join(" · ")}</span>
+          </span>
+          <ChevronDown size={16} aria-hidden="true" className={cx("flex-none text-ink-muted transition-transform", open && "rotate-180")} />
+        </button>
+        {approvals > 0 ? (
+          <GuildButton
+            iconOnly
+            variant="rose"
+            aria-label={t("pocket.approveCount", { count: approvals })}
+            onClick={() => goToPocketTab("approvals")}
+            className="relative overflow-visible"
+          >
+            <BellRing />
+            <CountBubble count={approvals} className="absolute -top-1.5 -right-1" />
+          </GuildButton>
+        ) : null}
+        <GuildButton
+          iconOnly
+          variant="sky"
+          aria-label={`${t("pocket.chat")}: ${seat.displayName}${unread > 0 ? ` · ${t("notices.new_message.unread", { count: unread })}` : ""}`}
+          onClick={() => goToPocketTab("chat", { kind: "seat", seatId: seat.seatId })}
+          className="relative overflow-visible"
+        >
+          <MessagesSquare />
+          {unread > 0 ? <CountBubble count={unread} className="absolute -top-1.5 -right-1" /> : null}
+        </GuildButton>
+      </div>
+      {open ? (
+        <div id={detailsId} className="flex flex-col gap-2 pt-0.5 pb-1">
+          <SeatDetails row={row} />
+        </div>
+      ) : null}
     </li>
   );
 }
 
-function PodCard({ pod, seats }: { pod: ProjectPod; seats: readonly SeatInstance[] }): ReactElement {
+function SeatRows({ seats, grouping }: { seats: readonly SquadSeat[]; grouping: SquadGrouping }): ReactElement {
+  return (
+    <ul className="flex flex-col gap-1.5">
+      {seats.map((row) => (
+        <SeatRow key={row.seat.seatId} row={row} grouping={grouping} />
+      ))}
+    </ul>
+  );
+}
+
+function GroupPanel({ group, grouping }: { group: SquadGroup; grouping: SquadGrouping }): ReactElement {
   const { t } = useI18n();
+  const bodyId = useId();
+  const folded = useSquadViewStore((state) => state.folded.includes(group.key));
   const openWhiteboard = useUiStore((state) => state.openWhiteboard);
   const openProjectShowcase = useUiStore((state) => state.openProjectShowcase);
+  const { pod, status, seats } = group;
   return (
     <GuildPanel
       variant="vellum"
-      padding="sm"
+      padding="none"
       flourishes={false}
-      title={<PodShapeGlyph pod={pod} size={20} showName />}
+      className={cx(folded && "pcr-panel--folded")}
+      title={
+        <button
+          type="button"
+          aria-expanded={!folded}
+          aria-controls={bodyId}
+          onClick={() => useSquadViewStore.getState().toggleGroup(group.key)}
+          className="flex min-h-9 min-w-0 flex-1 items-center gap-1.5 text-start"
+        >
+          <ChevronRight size={16} aria-hidden="true" className={cx("flex-none transition-transform rtl:-scale-x-100", !folded && "rotate-90")} />
+          {pod ? <PodShapeGlyph pod={pod} size={20} showName /> : null}
+          {status ? <span className="truncate text-[13px]">{t(squadStatusKey(status))}</span> : null}
+          <span className="pcr-tabular flex-none text-[12px] opacity-75">{seats.length}</span>
+        </button>
+      }
       headingLevel={2}
       headerActions={
-        <>
-          <CollaborationModeChip mode={pod.collaborationMode} size="sm" />
-          <GuildButton size="sm" variant="gold" iconOnly aria-label={`${t("hud.projects")}: ${pod.name}`} onClick={() => openProjectShowcase(pod.id)}>
-            <FolderKanban />
-          </GuildButton>
-        </>
+        pod ? (
+          <>
+            <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("hud.whiteboard")}: ${pod.name}`} onClick={() => openWhiteboard(pod.id)}>
+              <ScrollText />
+            </GuildButton>
+            <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("roster.projectTalk")}: ${pod.name}`} onClick={() => goToPocketTab("chat", { kind: "pod", projectId: pod.id })}>
+              <MessagesSquare />
+            </GuildButton>
+            <GuildButton size="sm" variant="gold" iconOnly aria-label={`${t("hud.projects")}: ${pod.name}`} onClick={() => openProjectShowcase(pod.id)}>
+              <FolderKanban />
+            </GuildButton>
+          </>
+        ) : undefined
       }
-      bodyClassName="flex flex-col gap-2"
     >
-      <div className="grid grid-cols-2 gap-1.5">
-        <GuildButton size="sm" variant="ghost" leadingIcon={<ScrollText />} onClick={() => openWhiteboard(pod.id)}>
-          {t("hud.whiteboard")}
-        </GuildButton>
-        <GuildButton size="sm" variant="ghost" leadingIcon={<MessagesSquare />} onClick={() => goToPocketTab("chat", { kind: "pod", projectId: pod.id })}>
-          {t("roster.projectTalk")}
-        </GuildButton>
+      <div id={bodyId} hidden={folded} className="p-2">
+        {folded ? null : seats.length === 0 ? <p className="px-1 text-[12.5px] text-ink-muted">{t("campus.emptyPod")}</p> : <SeatRows seats={seats} grouping={grouping} />}
       </div>
-      {seats.length === 0 ? (
-        <p className="text-[12.5px] text-ink-muted">{t("campus.emptyPod")}</p>
-      ) : (
-        <ul className="flex flex-col gap-2">
-          {seats.map((seat) => (
-            <SeatCard key={seat.seatId} seat={seat} />
-          ))}
-        </ul>
-      )}
     </GuildPanel>
   );
 }
@@ -178,14 +213,39 @@ function PodCard({ pod, seats }: { pod: ProjectPod; seats: readonly SeatInstance
 export function MobileSquadTab(): ReactElement {
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
-  const seats = useMemo(() => liveSeats(snapshot), [snapshot]);
+  const runtimeDetail = useGuildStore((state) => state.capabilities.runtimeDetail);
+  const grouping = useSquadViewStore((state) => state.grouping);
+  const sort = useSquadViewStore((state) => state.sort);
+  const setView = useSquadViewStore((state) => state.setView);
   const pods = useMemo(() => (snapshot?.projects ?? []).filter((pod) => pod.orphanedAt === null), [snapshot]);
+  const groups = useMemo(
+    () => arrangeSquad(pods, liveSeats(snapshot), snapshot?.runtimes ?? [], runtimeDetail, grouping, sort),
+    [pods, snapshot, runtimeDetail, grouping, sort],
+  );
+  // Keeps "3m ago" true while nothing else changes.
+  useNow(60_000);
   if (pods.length === 0) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;
   return (
-    <div className="flex flex-col gap-3">
-      {pods.map((pod) => (
-        <PodCard key={pod.id} pod={pod} seats={seats.filter((seat) => seat.projectId === pod.id).sort((a, b) => Number(b.seatRole === "lead") - Number(a.seatRole === "lead"))} />
-      ))}
+    <div className="flex flex-col gap-2">
+      <div className="grid grid-cols-2 gap-2">
+        <GuildSelect
+          size="sm"
+          aria-label={t("pocket.group")}
+          value={grouping}
+          options={SQUAD_GROUPINGS.map((value) => ({ value, label: t(`pocket.group.${value}`) }))}
+          onChange={(value) => setView({ grouping: value })}
+        />
+        <GuildSelect
+          size="sm"
+          aria-label={t("pocket.sort")}
+          value={sort}
+          options={SQUAD_SORTS.map((value) => ({ value, label: t(`pocket.sort.${value}`) }))}
+          onChange={(value) => setView({ sort: value })}
+        />
+      </div>
+      {grouping === "none"
+        ? groups.map((group) => <SeatRows key={group.key} seats={group.seats} grouping={grouping} />)
+        : groups.map((group) => <GroupPanel key={group.key} group={group} grouping={grouping} />)}
     </div>
   );
 }

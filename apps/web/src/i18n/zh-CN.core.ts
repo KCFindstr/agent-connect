@@ -445,7 +445,6 @@ export const zhCNCore = {
 
   // ── pocket ────────────────────────────────────────────────
   "pocket.tabs": "口袋随行",
-  "pocket.approve": "审批",
   "pocket.approveCount": "审批（{count}）",
   "pocket.chat": "对话",
   "pocket.thread": "会话",
@@ -458,6 +457,14 @@ export const zhCNCore = {
   "pocket.noFileAccess.title": "这台手机不能读取电脑上的文件",
   "pocket.noFileAccess.message": "它是以「口袋随行」方式配对的。请在电脑的「设置 → 远程随行」中选择「远程电脑」，再用手机重新连接。",
   "pocket.runtimeUnknown": "状态未知",
+  "pocket.group": "分组方式",
+  "pocket.group.project": "按项目分组",
+  "pocket.group.status": "按状态分组",
+  "pocket.group.none": "不分组",
+  "pocket.sort": "排序方式",
+  "pocket.sort.last_turn": "按最近更新",
+  "pocket.sort.last_prompt": "按我最近发言",
+  "pocket.sort.created": "按创建顺序",
 
   // ── unlock ────────────────────────────────────────────────
   "unlock.resuming": "正在恢复会话…",

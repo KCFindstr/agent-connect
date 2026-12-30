@@ -443,7 +443,6 @@ export const enCore = {
 
   // ── pocket ────────────────────────────────────────────────
   "pocket.tabs": "Pocket Companion",
-  "pocket.approve": "Approve",
   "pocket.approveCount": "Approve ({count})",
   "pocket.chat": "Chat",
   "pocket.thread": "Conversation",
@@ -456,6 +455,14 @@ export const enCore = {
   "pocket.noFileAccess.title": "This phone cannot read files on your computer",
   "pocket.noFileAccess.message": "It was paired as a Pocket Companion. On your computer, open Settings > Remote Companion, choose Remote PC, then connect the phone again.",
   "pocket.runtimeUnknown": "Status unknown",
+  "pocket.group": "Group by",
+  "pocket.group.project": "By project",
+  "pocket.group.status": "By status",
+  "pocket.group.none": "No groups",
+  "pocket.sort": "Sort by",
+  "pocket.sort.last_turn": "Last updated",
+  "pocket.sort.last_prompt": "My last message",
+  "pocket.sort.created": "Order created",
 
   // ── unlock ────────────────────────────────────────────────
   "unlock.resuming": "Resuming session…",

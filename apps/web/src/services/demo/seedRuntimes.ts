@@ -117,6 +117,8 @@ export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
   return [
     runtime(SEAT_GEMINI, {
       derivedAnimation: "running_turn",
+      lastTurnAt: isoAgo(12 * MINUTE_MS),
+      lastPromptAt: isoAgo(12 * MINUTE_MS),
       activeTaskList: {
         turnId: "turn-gemini-18",
         sourceLabel: "Agent plan",
@@ -166,6 +168,8 @@ export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
     }),
     runtime(SEAT_CLAUDE, {
       derivedAnimation: "awaiting_approval",
+      lastTurnAt: isoAgo(4 * MINUTE_MS),
+      lastPromptAt: isoAgo(26 * MINUTE_MS),
       activeOperation: operation(SEAT_CLAUDE, "op-claude-31", translate(locale, "demo.op.claude"), "turn-claude-31"),
       pendingApprovals: [questionApproval],
       workspace: {
@@ -178,12 +182,16 @@ export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
     }),
     runtime(SEAT_GPT, {
       derivedAnimation: "awaiting_approval",
+      lastTurnAt: isoAgo(9 * MINUTE_MS),
+      lastPromptAt: isoAgo(9 * MINUTE_MS),
       activeOperation: operation(SEAT_GPT, "op-gpt-12", translate(locale, "demo.op.gpt"), "turn-gpt-12"),
       pendingApprovals: [toolApproval],
       subagents: [seedTestRunner(locale)],
     }),
     runtime(SEAT_ARCHIVIST, {
       derivedAnimation: "idle_sleeping",
+      lastTurnAt: isoAgo(3 * 24 * 60 * MINUTE_MS),
+      lastPromptAt: isoAgo(3 * 24 * 60 * MINUTE_MS),
       transport: "stopped",
       binding: "unbound",
       fence: { seatId: SEAT_ARCHIVIST, daemonEpoch: DEMO_EPOCH, connGen: 0, harnessSessionId: null },

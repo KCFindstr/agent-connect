@@ -57,6 +57,7 @@ export class DemoScheduler {
         ...runtime,
         derivedAnimation: blocked ? "awaiting_approval" : animation,
         activeOperation: finished && !blocked ? null : runtime.activeOperation,
+        lastTurnAt: finished && !blocked && runtime.activeOperation ? nowIso() : runtime.lastTurnAt,
         promptOptions: finished && !blocked && runtime.promptOptions
           ? { ...runtime.promptOptions, steer: { supported: false, files: false } }
           : runtime.promptOptions,
