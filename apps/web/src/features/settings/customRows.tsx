@@ -11,6 +11,7 @@ import { findSettingSpec, isPredictionEnabled, useGuildStore, usePromptPredictio
 import { getClient } from "../../stores/guild/support";
 import { guildNumber } from "../../stores/settingSpecsStore";
 import { GuildButton, GuildTextField, GuildZones } from "../../ui";
+import { setCut } from "../../ui/lib/zoneCuts";
 import { ChainList } from "../chains";
 import { useClientQuery } from "../shared/useClientQuery";
 import { LightingChoices, ThemeChoices } from "./AppearanceChoices";
@@ -20,9 +21,10 @@ import { SoundChoicesList } from "./SoundChoicesList";
 import type { RowContext } from "./boundRows";
 import { useChimeConfig } from "./boundRows";
 import { SettingTag } from "./listControls";
+import { NumberField } from "./numberControls";
 import { EffortChoices, ModelSelect, storesChoice } from "./settingControls";
 import { TILE_ICONS, ZONES } from "./settingLooks";
-import { settingLabel, valueText } from "./settingText";
+import { rangeText, settingLabel, unitText, valueText } from "./settingText";
 import { useSaveOnLeave, useSettled } from "./useSettled";
 
 export interface CustomControlProps {
@@ -201,39 +203,70 @@ function UserNameControl({ id }: CustomControlProps): ReactElement {
 
 const FILE_LIMITS = ["limits.previewMb", "limits.downloadMb"] as const;
 
-/** What the app shows and what it only saves, on one bar, so a file that can be shown can always be saved. Each step doubles the size. */
+/**
+ * What the app shows and what it only saves, so a file that can be shown can always be saved. The bar doubles a size
+ * with each step; the fields at its ends take any size.
+ */
 function FileLimitsControl(): ReactElement | null {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const settings = useGuildStore((state) => state.settings);
   const canEdit = useGuildStore((state) => state.capabilities.settingsEdit);
   const patchSettings = useGuildStore((state) => state.patchSettings);
   const specs = useSettingSpecs((state) => state.specs);
   const limits = FILE_LIMITS.flatMap((key) => findSettingSpec(specs, key, null) ?? []);
-  const stored = limits.map((spec) => Math.log2(guildNumber(settings, spec.key, Number(spec.default))));
-  const [places, change] = useSettled(stored, (next) => {
+  const stored = limits.map((spec) => guildNumber(settings, spec.key, Number(spec.default)));
+  const [sizes, change] = useSettled(stored, (next) => {
     const set: Record<string, SettingValue> = {};
     const reset: string[] = [];
     limits.forEach((spec, index) => {
-      const size = Math.round(2 ** (next[index] ?? 0));
+      const size = next[index] ?? Number(spec.default);
       if (storesChoice(spec, size)) set[spec.key] = size;
       else reset.push(spec.key);
     });
     void patchSettings({ harness: null, set, reset });
   });
   const ends = limits.map((spec) => Math.log2(spec.max ?? 1));
+  const zones = ZONES["limits.files"] ?? [];
+  const disabled = settings === null || !canEdit;
+  const field = (index: number): ReactElement | null => {
+    const spec = limits[index];
+    if (spec === undefined) return null;
+    const label = settingLabel(t, spec.key);
+    return (
+      <NumberField
+        icon={<span aria-hidden="true" className="grid flex-none place-items-center ps-2 text-ink-muted">{zones[index]?.icon}</span>}
+        title={[label, rangeText(t, spec, locale)].join(" · ")}
+        label={label}
+        spec={spec}
+        value={sizes[index] ?? null}
+        unit={unitText(t, spec.key)}
+        disabled={disabled}
+        onSave={(size) => change(setCut(sizes, index, size))}
+        // The same width for every size, so the bar holds still while it is dragged.
+        className="w-28 flex-none justify-between"
+      />
+    );
+  };
   if (limits.length < FILE_LIMITS.length) return null;
   return (
-    <GuildZones
-      values={places}
-      onChange={change}
-      zones={ZONES["limits.files"] ?? []}
-      min={Math.log2(limits[0]?.min ?? 1)}
-      max={Math.max(...ends)}
-      handleMax={ends}
-      formatValue={(place) => valueText(t, FILE_LIMITS[0], Math.round(2 ** place))}
-      handleLabel={(index) => settingLabel(t, FILE_LIMITS[index] ?? "")}
-      disabled={settings === null || !canEdit}
-    />
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+      {field(0)}
+      <div className="order-last min-w-0 basis-full sm:order-none sm:flex-1 sm:basis-0">
+        <GuildZones
+          values={sizes.map(Math.log2)}
+          onChange={(places) => change(places.map((place) => Math.round(2 ** place)))}
+          zones={zones}
+          min={Math.log2(limits[0]?.min ?? 1)}
+          max={Math.max(...ends)}
+          handleMax={ends}
+          showValues={false}
+          formatValue={(place) => valueText(t, FILE_LIMITS[0], Math.round(2 ** place))}
+          handleLabel={(index) => settingLabel(t, FILE_LIMITS[index] ?? "")}
+          disabled={disabled}
+        />
+      </div>
+      {field(1)}
+    </div>
   );
 }
 

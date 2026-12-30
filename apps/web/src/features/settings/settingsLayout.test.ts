@@ -6,7 +6,7 @@ import { DEMO_SETTING_SPECS } from "../../services/demo/settingSpecs";
 import { DEVICE_PREF_SPECS, parseDevicePrefs } from "../../stores/devicePrefs";
 import { withPatchedOptions } from "../../stores/guild/adminActions";
 import { clampSettingNumber, normalizeSettingValue, stepSettingNumber } from "../../stores/settingValues";
-import { freeCut, moveCut } from "../../ui/lib/zoneCuts";
+import { freeCut, moveCut, nextCut, setCut, snapCut } from "../../ui/lib/zoneCuts";
 import { BOUND_ROWS } from "./boundRows";
 import { CUSTOM_ROWS } from "./customRows";
 import { withProgram } from "./listControls";
@@ -113,6 +113,12 @@ export function runSettingsLayoutTests(): { passed: number } {
     same(moveCut([3, 7], 0, -4, 1, 7), [1, 7], "and at the start of the bar");
     assert(freeCut([7, 7], 0, 9) === 1 && freeCut([7, 7], 1, 5) === 0, "of two in one place, the one with room moves");
     assert(freeCut([3, 7], 0, 9) === 0 && freeCut([3, 7], 1, 2) === 1, "a handle that stands alone moves itself");
+    assert(snapCut(3, 4.4, 1, 1) === 4 && snapCut(6.64, 6.9, 1, 1) === 7, "a drag lands on a step");
+    assert(snapCut(6.64, 6.55, 1, 1) === 6.64 && snapCut(6.64, 6.4, 1, 1) === 6, "a value between two steps never jumps against the drag");
+    assert(nextCut(6.64, 1, 1, 1) === 7 && nextCut(6.64, -1, 1, 1) === 6 && nextCut(7, -1, 1, 1) === 6 && nextCut(7, 1, 1, 1) === 8, "a key goes to the next step");
+    same(setCut([8, 128], 0, 100), [100, 128], "a typed value stands");
+    same(setCut([8, 64], 0, 100), [100, 100], "a larger preview raises the download with it");
+    same(setCut([100, 128], 1, 50), [50, 50], "a smaller download lowers the preview with it");
     passed += 1;
   }
   return { passed };

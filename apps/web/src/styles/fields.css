@@ -130,6 +130,16 @@
     height: 50px;
     margin-inline: calc(var(--zone-thumb) / -2);
   }
+  /* Without the values above it. */
+  .pcr-zones--plain {
+    height: 32px;
+  }
+  .pcr-zones--plain .pcr-zones-bar {
+    inset-block: 5px;
+  }
+  .pcr-zones--plain .pcr-zones-handle {
+    top: 1px;
+  }
   .pcr-zones-scale {
     position: absolute;
     inset: 0 calc(var(--zone-thumb) / 2);

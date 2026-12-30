@@ -46,7 +46,17 @@ function startOf(spec: SettingSpec): number {
   return numberOf(spec.default) ?? spec.min ?? 0;
 }
 
-function NumberInput({ id, label, spec, value, unit, disabled, onSave }: { id: string; label?: string; spec: SettingSpec; value: number | null; unit: string | null; disabled: boolean; onSave: (value: number) => void }): ReactElement {
+interface NumberInputProps {
+  id?: string;
+  label?: string;
+  spec: SettingSpec;
+  value: number | null;
+  unit: string | null;
+  disabled: boolean;
+  onSave: (value: number) => void;
+}
+
+function NumberInput({ id, label, spec, value, unit, disabled, onSave }: NumberInputProps): ReactElement {
   const { t } = useI18n();
   const [typed, setTyped] = useState<string | null>(null);
   const shown = typed ?? (value === null ? "" : String(value));
@@ -116,13 +126,19 @@ function StepperControl({ id, binding }: ControlProps): ReactElement {
   );
 }
 
-/** A number that names something, such as a port: typed, never stepped. */
-function PlainNumberControl({ id, binding }: ControlProps): ReactElement {
+/** A number to type, without − and +. */
+export function NumberField({ icon, title, className, ...input }: NumberInputProps & { icon?: ReactNode; title?: string; className?: string }): ReactElement {
   return (
-    <div className="pcr-stepper" data-disabled={binding.disabled || undefined}>
-      <NumberInput id={id} spec={binding.spec} value={numberOf(binding.value)} unit={null} disabled={binding.disabled} onSave={binding.set} />
+    <div className={cx("pcr-stepper", className)} title={title} data-disabled={input.disabled || undefined}>
+      {icon}
+      <NumberInput {...input} />
     </div>
   );
+}
+
+/** A number that names something, such as a port: typed, never stepped. */
+function PlainNumberControl({ id, binding }: ControlProps): ReactElement {
+  return <NumberField id={id} spec={binding.spec} value={numberOf(binding.value)} unit={null} disabled={binding.disabled} onSave={binding.set} />;
 }
 
 function SliderControl({ binding }: ControlProps): ReactElement {

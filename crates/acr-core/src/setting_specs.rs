@@ -1190,7 +1190,7 @@ fn build_setting_catalog() -> Vec<SettingSpec> {
             SettingValue::int(8),
             SettingApplies::Now,
         )
-        .range(2.0, 128.0, 2.0)
+        .range(2.0, 128.0, 1.0)
         .build(),
     );
     s.push(
@@ -1201,7 +1201,7 @@ fn build_setting_catalog() -> Vec<SettingSpec> {
             SettingValue::int(128),
             SettingApplies::Now,
         )
-        .range(2.0, 4096.0, 2.0)
+        .range(2.0, 4096.0, 1.0)
         .build(),
     );
     s.push(
