@@ -189,6 +189,15 @@ export function normalizeAbsoluteLocalPath(raw: string): string | null {
   return path;
 }
 
+/** The path below the project folder `root`, or `null` for a file somewhere else. Drive paths ignore case, like Windows. */
+export function projectRelativePath(path: string, root: string | null | undefined): string | null {
+  const base = root ? normalizeAbsoluteLocalPath(root.replace(/[\\/]+$/, "")) : null;
+  if (base === null || path[base.length] !== "/") return null;
+  const head = path.slice(0, base.length);
+  const inside = DRIVE_PATH_RE.test(base) ? head.toLowerCase() === base.toLowerCase() : head === base;
+  return inside ? normalizeSafeRelativePath(path.slice(base.length + 1), { allowSpaces: true }) : null;
+}
+
 function parsePositiveLine(raw: string | null | undefined): number | undefined {
   if (!raw || !/^[1-9]\d{0,6}$/.test(raw)) return undefined;
   const parsed = Number(raw);

@@ -1,3 +1,4 @@
+import type { CampusSnapshot } from "@acr/shared-types";
 import { createInitialWorkbenchState } from "./workbenchReducer";
 import { openRichTarget } from "./openRichTarget";
 import { useGuildStore, useUiStore } from "../../stores";
@@ -189,6 +190,19 @@ export async function runOpenRichTargetTests(): Promise<{ passed: number }> {
       const tabs = useUiStore.getState().workbench.groups.flatMap((group) => group.tabs);
       const tab = tabs.find((item) => item.relPath === "C:/Temp/my output.txt");
       assert(tab?.kind === "file" && tab.focusLine === 4, "absolute path and line reach the file viewer");
+      passed += 1;
+    }
+
+    // A full path below the project folder is the project's own file, on every host and never a worktree's.
+    {
+      const pod = { id: "pod-alpha", repoPath: "D:\\Work\\App" };
+      useGuildStore.setState({ transportMode: "companion", snapshot: { projects: [pod], seats: [] } as unknown as CampusSnapshot });
+      assert(await openRichTarget({ kind: "file", relPath: "D:/Work/App/docs/page.html" }, { projectId: "pod-alpha", seatId: "seat-claude" }), "project file by full path");
+      const tabs = useUiStore.getState().workbench.groups.flatMap((group) => group.tabs);
+      const tab = tabs.find((item) => item.relPath === "docs/page.html");
+      assert(tab?.kind === "file" && tab.seatId === undefined && tab.title === "page.html", "opened relative to the project folder");
+      assert(!(await openRichTarget({ kind: "file", relPath: "D:/Other/page.html" }, { projectId: "pod-alpha" })), "a file elsewhere still needs access to the computer");
+      useGuildStore.setState({ transportMode: "tauri", snapshot: prevSnapshot });
       passed += 1;
     }
 

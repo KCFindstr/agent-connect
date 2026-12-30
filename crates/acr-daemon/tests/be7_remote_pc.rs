@@ -865,6 +865,172 @@ async fn pocket_vs_remote_pc_capability_isolation_and_security_boundaries() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A seat's Worktree sits inside the data directory. Its files open by full path like they do by
+/// relative path, and nothing else in the data directory does.
+#[tokio::test]
+async fn remote_pc_reads_a_seats_own_worktree_by_full_path_only() {
+    let root = unique_temp_dir("own-worktree");
+    let project_dir = root.join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.data_dir = root.join("data");
+    cfg.worktrees_dir = cfg.data_dir.join("worktrees");
+    cfg.blobs_dir = cfg.data_dir.join("blobs");
+    cfg.seed_starter_campus = true;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttp;
+    cfg.companion.allowed_origin = Some(TEST_ORIGIN.to_owned());
+    cfg.companion.bind_address = Some("127.0.0.1:41732".to_owned());
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let passphrase = "own-worktree-passphrase-1";
+    daemon.set_companion_passphrase(passphrase).unwrap();
+
+    let created = daemon
+        .create_project_pod(CreateProjectPodRequest {
+            client_request_id: Uuid::new_v4().to_string(),
+            expected_daemon_epoch: daemon.daemon_epoch(),
+            draft: ProjectPodDraft {
+                name: "Own Worktree Pod".into(),
+                repo_path: project_dir.display().to_string(),
+                accent_color: "#7c5cff".into(),
+                shape_glyph: "diamond".into(),
+                collaboration_mode: None,
+            },
+        })
+        .await
+        .unwrap();
+    let inspection = daemon
+        .inspect_project_trust(&Principal::Desktop, &created.id)
+        .await
+        .unwrap();
+    daemon
+        .set_project_trust(
+            &Principal::Desktop,
+            &created.id,
+            Some(&inspection.settings_hash),
+            true,
+            daemon.daemon_epoch(),
+        )
+        .await
+        .unwrap();
+
+    let mut seats = Vec::new();
+    for name in ["First", "Second"] {
+        let seat = daemon
+            .create_seat(
+                &Principal::Desktop,
+                acr_core::management::CreateSeatRequest {
+                    client_request_id: Uuid::new_v4().to_string(),
+                    expected_daemon_epoch: daemon.daemon_epoch(),
+                    draft: acr_core::management::SeatDraft {
+                        project_id: created.id.clone(),
+                        display_name: name.into(),
+                        source: acr_core::management::SeatSource::Custom {
+                            settings: acr_core::management::SeatSettingsDraft {
+                                harness: acr_core::domain::HarnessKind::Codex,
+                                family: "gpt".into(),
+                                model_id: "gpt-5.3-codex".into(),
+                                effort: None,
+                                approval_mode: Some(acr_core::domain::ApprovalMode::Manual),
+                                autonomy_mode: Some(acr_core::domain::AutonomyMode::WorkFocused),
+                            },
+                        },
+                        seat_role: acr_core::domain::SeatRole::Worker,
+                        seat_object_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let worktree = daemon
+            .config()
+            .worktrees_dir
+            .join(&created.id)
+            .join(&seat.seat_id);
+        std::fs::create_dir_all(worktree.join("docs")).unwrap();
+        let page = worktree.join("docs").join("demo.html");
+        std::fs::write(&page, format!("<h1>{name}</h1>")).unwrap();
+        sqlx::query(
+            "INSERT INTO worktree_bindings (seat_id, repo_common_dir, worktree_path, branch_ref, base_oid, state, writer_lease_epoch, process_tree_verified_dead)
+             VALUES (?, ?, ?, 'HEAD', 'HEAD', 'active', 0, 1)",
+        )
+        .bind(&seat.seat_id)
+        .bind(project_dir.display().to_string())
+        .bind(worktree.display().to_string())
+        .execute(daemon.store().pool())
+        .await
+        .unwrap();
+        seats.push((seat.seat_id, page));
+    }
+
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+    let (_id, cookie, _csrf) = enroll_device(
+        &daemon,
+        &router,
+        "Remote Desktop",
+        vec![COMPANION_DESKTOP_SCOPE.into()],
+        passphrase,
+    )
+    .await;
+    let read = |path: String, seat: Option<String>| {
+        let seat = seat.map_or_else(String::new, |id| format!("&seatId={}", percent_encode(&id)));
+        let uri = format!(
+            "/api/v1/projects/{}/files/read?relPath={}{seat}",
+            created.id,
+            percent_encode(&path)
+        );
+        let request = req_for(Method::GET, &uri)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+
+    let (first, first_page) = seats[0].clone();
+    let (_, second_page) = seats[1].clone();
+    let own = read(first_page.display().to_string(), Some(first.clone())).await;
+    assert_eq!(own.status(), StatusCode::OK);
+    let own = read_json(own).await;
+    assert_eq!(own["text"], json!("<h1>First</h1>"));
+    assert_eq!(own["relPath"], json!("docs/demo.html"));
+
+    let data_dir = daemon.config().data_dir.clone();
+    let blob = data_dir.join("blobs").join("sample.txt");
+    let vault = data_dir.join("vault.json");
+    let token = data_dir.join("run").join("local-user.token");
+    for file in [&blob, &vault, &token] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "SECRET").unwrap();
+    }
+    let climbing = first_page
+        .parent()
+        .unwrap()
+        .join("../../../../vault.json")
+        .display()
+        .to_string();
+    for (what, path, seat) in [
+        ("another seat's worktree", second_page.display().to_string(), Some(first.clone())),
+        ("a worktree without its seat", first_page.display().to_string(), None),
+        ("the vault", vault.display().to_string(), Some(first.clone())),
+        ("the vault through the worktree", climbing, Some(first.clone())),
+        ("the local token", token.display().to_string(), Some(first.clone())),
+        ("a stored blob", blob.display().to_string(), Some(first.clone())),
+    ] {
+        let status = read(path, seat).await.status();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what} must stay blocked");
+    }
+
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn persisted_session_survives_daemon_restart_and_revocation_purges_it() {
     let root = unique_temp_dir("restart-persist");

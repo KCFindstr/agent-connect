@@ -800,7 +800,6 @@ export const enCore = {
   "diffViewer.source.unstaged": "Unstaged",
   "diffViewer.source.turn": "Turn",
   "diffViewer.source.commit": "Commit {sha}",
-  "diffViewer.openFile": "Open file",
   "diffViewer.loading": "Loading diff...",
   "diffViewer.error": "Couldn't load this diff.",
   "diffViewer.empty": "No line changes in this file.",

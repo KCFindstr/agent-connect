@@ -31,12 +31,15 @@ import type { ChatToolCallEntry, ToolCallStatus } from "../../services";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx } from "../../ui";
 import { Collapsible } from "./Collapsible";
+import type { MarkdownRichContext } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
+import { PreviewButton } from "./PreviewButton";
 import {
   formatFallbackJson,
   resolveDisplayToolCommand,
   resolveDisplayToolOutput,
 } from "./toolCommandParser";
+import { filePreviewTarget, toolPreviewTargets } from "./toolPreview";
 
 const TOOL_TONE: Readonly<Record<ToolCallStatus, JewelTone>> = {
   running: "sky",
@@ -310,7 +313,7 @@ function RenderedOutputBlock({ output, t }: { output: ParsedToolOutput; t: Trans
 }
 
 /** `compact` is only for calls nested inside a work group; top-level calls use the standard pill. */
-export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEntry; compact?: boolean }): ReactElement {
+export function ToolCallCard({ entry, compact = false, richContext }: { entry: ChatToolCallEntry; compact?: boolean; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
   const userName = useUserName();
   const expandTools = useDevicePref("chat.expandTools");
@@ -325,6 +328,8 @@ export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEn
     [entry.parsedOutput, entry.output],
   );
   const header = useMemo(() => buildHeaderMeta(parsed, t, userName), [parsed, t, userName]);
+  // A failed call may name a file that is not there. A call about several files has a button for each in its body.
+  const previews = useMemo(() => (entry.status === "failed" ? [] : toolPreviewTargets(parsed)), [entry.status, parsed]);
   const fallbackInput = useMemo(() => formatFallbackJson(entry.input), [entry.input]);
   const rawOutputText = useMemo(() => (entry.output ? formatFallbackJson(entry.output) : null), [entry.output]);
 
@@ -362,8 +367,9 @@ export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEn
             {parsed.paths && parsed.paths.length > 1 ? (
               <div className="flex flex-wrap gap-1">
                 {parsed.paths.map((p) => (
-                  <span key={p} className={metaPill}>
-                    {p}
+                  <span key={p} className={cx(metaPill, "max-w-full")}>
+                    <span className="min-w-0 break-all">{p}</span>
+                    {previews.length > 1 ? <PreviewButton target={filePreviewTarget(p)} richContext={richContext} /> : null}
                   </span>
                 ))}
               </div>
@@ -458,6 +464,7 @@ export function ToolCallCard({ entry, compact = false }: { entry: ChatToolCallEn
     <Collapsible
       defaultOpen={expandTools}
       compact={compact}
+      action={previews.length === 1 ? <PreviewButton target={previews[0]} richContext={richContext} /> : null}
       header={
         <>
           {header.icon}

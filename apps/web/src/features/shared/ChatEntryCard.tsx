@@ -30,10 +30,12 @@ import type { MarkdownRichContext } from "./MarkdownLite";
 import { MarkdownLite } from "./MarkdownLite";
 import { QuotaResumeNotice } from "./QuotaResumeNotice";
 import { AgentChip } from "./RichChips";
+import { PreviewButton } from "./PreviewButton";
 import { pathBasename } from "./richMedia";
 import { SentFiles } from "./SentFiles";
 import { SentRefs } from "./SentRefs";
 import { ToolCallCard } from "./ToolCallCard";
+import { filePreviewTarget } from "./toolPreview";
 import { useCanOpenRichTargets } from "./useCanOpenRichTargets";
 import { useNow } from "./useNow";
 import { ActivityView, LiveElapsed, LiveLabel, ThinkingView } from "./WorkViews";
@@ -297,8 +299,8 @@ function MessageView({
   );
 }
 
-function ToolCallView({ entry, nested }: { entry: ChatToolCallEntry; nested: boolean }): ReactElement {
-  return <ToolCallCard entry={entry} compact={nested} />;
+function ToolCallView({ entry, nested, richContext }: { entry: ChatToolCallEntry; nested: boolean; richContext?: MarkdownRichContext }): ReactElement {
+  return <ToolCallCard entry={entry} compact={nested} richContext={richContext} />;
 }
 
 const PEER_SLOT = "\u0000";
@@ -318,6 +320,8 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
     stats.files !== null && (entry.filePath === "" || stats.files > 1)
       ? t(stats.files === 1 ? "changes.files.one" : "changes.files", { count: stats.files })
       : null;
+  const oneFile = entry.filePath !== "" && (stats.files ?? 1) === 1 && !entry.unifiedDiff.includes("\n+++ /dev/null");
+  const preview = oneFile ? <PreviewButton target={filePreviewTarget(entry.filePath)} richContext={richContext} /> : null;
   if (stats.isSummaryOnly) {
     return (
       <div className="flex w-fit max-w-full flex-wrap items-center gap-x-2 gap-y-1 self-start rounded-xl border-2 border-gold/60 bg-parchment-elevated px-2.5 py-1.5 shadow-xs">
@@ -326,6 +330,7 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
           <span className="flex-none text-[11.5px] font-semibold text-ink-muted">· {fileCountLabel}</span>
         ) : null}
         <DiffStatCounts added={stats.added} removed={stats.removed} className="flex-none" />
+        {preview}
         {actions ? <div className="ms-1 flex flex-none items-center">{actions}</div> : null}
       </div>
     );
@@ -333,6 +338,7 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
   return (
     <Collapsible
       defaultOpen={expandDiffs}
+      action={preview}
       header={
         <>
           <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{title}</span>
@@ -650,7 +656,7 @@ export function ChatEntryCard({
         />
       );
     case "tool_call":
-      return <ToolCallView entry={entry} nested={nested} />;
+      return <ToolCallView entry={entry} nested={nested} richContext={richContext} />;
     case "diff":
       return <DiffView entry={entry} actions={actions} richContext={richContext} />;
     case "agent_exchange":

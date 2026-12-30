@@ -121,6 +121,11 @@ function countOpenModals(): number {
   return useFocusScopeStore.getState().stack.filter((entry) => entry.scope === "modal").length;
 }
 
+/** True while a dialog covers the page. The phone's viewer sheet is a page of its own, not such a dialog. */
+function dialogOpen(): boolean {
+  return countOpenModals() > (useUiStore.getState().pocketViewers.length > 0 ? 1 : 0);
+}
+
 /** Text the user selected inside `element`: right-clicking it keeps the native Copy menu. */
 function hasSelectionWithin(element: HTMLElement): boolean {
   const selection = typeof window !== "undefined" ? window.getSelection() : null;
@@ -135,10 +140,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
 /**
  * `onContextMenu` handler: shows the rich menu for `target` instead of the browser's. Falls back to
  * the native menu when an inner element already took the event, text is selected, the target is
- * editable, a modal is open, or the target offers nothing on this host.
+ * editable, a dialog is open, or the target offers nothing on this host.
  */
 export function openRichContextMenu(event: ReactMouseEvent<HTMLElement>, target: RichMenuTarget, options: Pick<RichMenuEntryOptions, "lead" | "extra"> = {}): void {
-  if (event.defaultPrevented || countOpenModals() > 0 || isEditableTarget(event.target) || hasSelectionWithin(event.currentTarget)) return;
+  if (event.defaultPrevented || dialogOpen() || isEditableTarget(event.target) || hasSelectionWithin(event.currentTarget)) return;
   const caps = currentRichMenuCapabilities();
   const artifact = target.kind === "artifact" ? resolveMenuArtifact(target) : undefined;
   const extra = options.extra && options.extra.length > 0 ? options.extra : undefined;

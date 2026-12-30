@@ -11,12 +11,12 @@ import type { ProjectId, SeatId } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
 import { isAllowedExternalUrl, openExternalUrl } from "../../services/externalLinks";
-import { findSeat, useGuildStore, useUiStore } from "../../stores";
+import { findPod, findSeat, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { pushToast } from "../../ui";
 import { goToPocketTab } from "../companion/pocketStore";
 import { findArtifact } from "../shared/findArtifact";
-import { normalizeAbsoluteLocalPath, normalizeSafeRelativePath, type RichLinkTarget } from "../shared/markdownParser";
+import { normalizeAbsoluteLocalPath, normalizeSafeRelativePath, projectRelativePath, type RichLinkTarget } from "../shared/markdownParser";
 import type { WorkspacePathKind } from "../shared/workspacePathCache";
 import { workspacePathCache } from "../shared/workspacePathCache";
 import type { WorkspacePathTarget } from "../shared/workspacePathActions";
@@ -125,14 +125,18 @@ export async function openRichTarget(
 
     case "file": {
       if (phoneCannotRead("workspaceFileRead")) return false;
-      const absolute = normalizeAbsoluteLocalPath(target.relPath);
-      const { transportMode, capabilities } = useGuildStore.getState();
-      if (absolute && transportMode !== "tauri" && !(transportMode === "companion" && capabilities.workspaceFileRead)) return false;
-      const safePath = absolute ?? normalizeSafeRelativePath(target.relPath, { allowSpaces: true });
-      if (!safePath) return false;
+      const { transportMode, capabilities, snapshot } = useGuildStore.getState();
       const context = resolveWorkbenchContext();
       const projectId = options.projectId ?? context.projectId ?? undefined;
-      const seatId = options.seatId;
+      const local = normalizeAbsoluteLocalPath(target.relPath);
+      // CLIs name the project's own files by their full path. Such a file opens as a project file, so a page
+      // finds the styles and pictures next to it. The full path means the project folder, never a worktree.
+      const inProject = local === null ? null : projectRelativePath(local, findPod(snapshot, projectId ?? null)?.repoPath);
+      const absolute = inProject === null ? local : null;
+      if (absolute && transportMode !== "tauri" && !(transportMode === "companion" && capabilities.workspaceFileRead)) return false;
+      const safePath = absolute ?? inProject ?? normalizeSafeRelativePath(target.relPath, { allowSpaces: true });
+      if (!safePath) return false;
+      const seatId = inProject === null ? options.seatId : undefined;
       if (await isFolderTarget(safePath, absolute !== null, projectId, seatId, options)) {
         // A folder never opens a preview tab: the desktop app shows it in the OS file manager, and
         // hosts without OS access (Remote Companion) leave the click alone.

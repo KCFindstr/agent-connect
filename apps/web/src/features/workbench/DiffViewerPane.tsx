@@ -3,12 +3,12 @@
  * VS Code-style viewer. Split layout when the pane is wide enough (Unified when narrow) until the
  * reader picks one; git-backed diffs also load both whole files, so unchanged regions expand and
  * "Full file" works, and can re-diff ignoring whitespace. Refresh reloads (turn diffs also follow live
- * turn updates); Open file jumps to the current file; Stage / Unstage moves a working-tree file
+ * turn updates); Open Preview shows the current file; Stage / Unstage moves a working-tree file
  * between the index and the working tree and follows it there. F7 / Shift+F7 (or Alt+F5) step through
  * changes and Ctrl+F finds while focus is anywhere in the pane.
  */
 import type { DiffFileContents, FileDiff } from "@acr/shared-types";
-import { Copy, FileDiff as FileDiffIcon, FileText, GitBranch, Minus, Plus, RotateCw } from "lucide-react";
+import { Copy, Eye, FileDiff as FileDiffIcon, GitBranch, Minus, Plus, RotateCw } from "lucide-react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -259,8 +259,8 @@ export function DiffViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
           <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("common.refresh")} title={t("common.refresh")} disabled={query.loading} onClick={refresh}>
             <RotateCw className={query.loading ? "animate-spin" : undefined} />
           </GuildButton>
-          <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("diffViewer.openFile")} title={t("diffViewer.openFile")} onClick={openFile}>
-            <FileText />
+          <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("richMenu.openPreview")} title={t("richMenu.openPreview")} onClick={openFile}>
+            <Eye />
           </GuildButton>
           <RichMenuButton
             target={{ kind: "file", path: target.relPath, projectId: target.projectId, ...(target.seatId ? { seatId: target.seatId } : {}) }}

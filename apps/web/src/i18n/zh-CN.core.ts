@@ -802,7 +802,6 @@ export const zhCNCore = {
   "diffViewer.source.unstaged": "未暂存",
   "diffViewer.source.turn": "轮次",
   "diffViewer.source.commit": "提交 {sha}",
-  "diffViewer.openFile": "打开文件",
   "diffViewer.loading": "正在加载差异...",
   "diffViewer.error": "无法加载此差异。",
   "diffViewer.empty": "此文件没有行级更改。",

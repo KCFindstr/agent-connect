@@ -2901,6 +2901,17 @@ impl DaemonHandle {
         roots
     }
 
+    /// Folders the app makes for seats to work in. They sit inside the data directory by default.
+    fn managed_workspace_dirs(&self) -> Vec<PathBuf> {
+        [
+            self.config.worktrees_dir.clone(),
+            self.config.data_dir.join("workspaces"),
+        ]
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect()
+    }
+
     /// Resolves file viewer targets. Raw reads for HTML subresources and project artifacts use the
     /// workspace root directly, so they cannot use this desktop-only absolute path branch.
     pub(crate) async fn resolve_desktop_file_target(
@@ -2936,6 +2947,7 @@ impl DaemonHandle {
                 .await
                 .ok();
             let blocked_roots = self.remote_host_blocked_roots();
+            let managed_dirs = self.managed_workspace_dirs();
             let path_owned = path.to_owned();
             return tokio::task::spawn_blocking(move || {
                 let (parent, file_name) = local_file_root(&path_owned)?;
@@ -2945,8 +2957,20 @@ impl DaemonHandle {
                         if let Ok(rel) = canonical_file.strip_prefix(&canonical_root) {
                             if let Some(rel_str) = rel.to_str().filter(|s| !s.is_empty()) {
                                 // Defense-in-depth: even inside a bound workspace, a remote
-                                // principal must never read ACR's own data/blobs roots.
+                                // principal must never read ACR's own data/blobs roots. The one
+                                // exception is the seat's own Worktree or app-made folder: it sits
+                                // inside the data directory, and its files are already readable by
+                                // relative path.
+                                let own_managed_workspace = managed_dirs.iter().any(|dir| {
+                                    canonical_root != *dir && canonical_root.starts_with(dir)
+                                });
                                 let in_acr_root = blocked_roots.iter().any(|blocked| {
+                                    if own_managed_workspace
+                                        && canonical_root != *blocked
+                                        && canonical_root.starts_with(blocked)
+                                    {
+                                        return false;
+                                    }
                                     canonical_file.starts_with(blocked)
                                         || canonical_file
                                             .to_string_lossy()

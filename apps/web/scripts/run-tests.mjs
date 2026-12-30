@@ -164,6 +164,9 @@ try {
   const toolCommandMod = await server.ssrLoadModule("/src/features/shared/toolCommandParser.test.ts");
   console.log(`PASS toolCommandParser.test.ts (${(await toolCommandMod.runToolCommandParserTests()).passed} groups)`);
 
+  const toolPreviewMod = await server.ssrLoadModule("/src/features/shared/toolPreview.test.ts");
+  console.log(`PASS toolPreview.test.ts (${toolPreviewMod.runToolPreviewTests().passed} groups)`);
+
   const exportConvMod = await server.ssrLoadModule("/src/features/shared/exportConversation.test.ts");
   const exportGroups =
     exportConvMod.runExportConversationTests() + (await exportConvMod.runExportConversationAsyncTests());
