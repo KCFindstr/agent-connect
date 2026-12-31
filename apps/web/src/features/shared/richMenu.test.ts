@@ -3,6 +3,7 @@ import type { PromptAttachment, WhiteboardArtifact, WhiteboardSnapshot } from "@
 import { useGuildStore } from "../../stores";
 import type { RichMenuActionId, RichMenuCapabilities, RichMenuTarget } from "./richMenu";
 import { canOpenPromptAttachmentExternally, menuDownload, resolveMenuArtifact, richMenuActions, richMenuCapabilitiesFor } from "./richMenu";
+import { loadedFullPath } from "./workspacePathActions";
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`richMenu.test.ts assertion failed: ${msg}`);
@@ -250,6 +251,31 @@ export function runRichMenuTests(): { passed: number } {
       ["copyRelativePath", "mentionInChat"],
       "Companion without artifactPreview hides artifact Open Preview",
     );
+    passed += 1;
+  }
+
+  // Full paths come from the loaded snapshot, so copying them needs no connection.
+  {
+    const world = (repoPath: string | null, displayPath: string | null) => ({
+      projects: [{ id: "pod-alpha", repoPath }],
+      seats: [{ seatId: "seat-1", projectId: "pod-alpha" }],
+      runtimes: [{ seatId: "seat-1", workspace: { kind: "worktree", displayPath, branch: null } }],
+    }) as unknown as Parameters<typeof loadedFullPath>[1];
+    const win = world("D:\\Work\\app", "D:\\trees\\one\\");
+    const posix = world("/home/dev/app", null);
+    const path = (relPath: string, seatId?: string, projectId = "pod-alpha") => ({ projectId, relPath, ...(seatId ? { seatId } : {}) });
+    const cases: [string, string | null, string | null][] = [
+      ["project file", loadedFullPath(path("src/a.ts"), win), "D:\\Work\\app\\src\\a.ts"],
+      ["seat file in its Worktree", loadedFullPath(path("./src/a.ts", "seat-1"), win), "D:\\trees\\one\\src\\a.ts"],
+      ["workspace folder", loadedFullPath(path("."), win), "D:\\Work\\app"],
+      ["POSIX file name with a backslash", loadedFullPath(path("a\\b.txt"), posix), "/home/dev/app/a\\b.txt"],
+      ["absolute path as written", loadedFullPath(path("C:/other/b.txt"), null), "C:/other/b.txt"],
+      ["path that leaves the folder", loadedFullPath(path("../b.txt"), win), null],
+      ["folder the page does not know", loadedFullPath(path("a.ts", "seat-1"), posix), null],
+      ["seat of another project", loadedFullPath(path("a.ts", "seat-1", "pod-beta"), win), null],
+      ["no snapshot", loadedFullPath(path("a.ts"), null), null],
+    ];
+    for (const [name, actual, expected] of cases) assert(actual === expected, `${name}: expected ${expected}, got ${actual}`);
     passed += 1;
   }
 

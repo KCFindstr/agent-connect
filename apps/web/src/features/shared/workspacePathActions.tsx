@@ -4,13 +4,14 @@
  * Remote Companion and Demo Sandbox simply omit them.
  */
 import { workspaceOpenFormats } from "@acr/shared-types";
-import type { ProjectId, SeatId, WorkspacePathMode } from "@acr/shared-types";
+import type { CampusSnapshot, ProjectId, SeatId, WorkspacePathMode } from "@acr/shared-types";
 import { ClipboardCopy, FolderOpen, SquareArrowOutUpRight, type LucideIcon } from "lucide-react";
 
 import { translateCurrent, type TranslationKey } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
 import { copyToClipboard } from "./clipboard";
+import { normalizeAbsoluteLocalPath } from "./markdownParser";
 
 export interface WorkspacePathTarget {
   projectId: ProjectId;
@@ -48,18 +49,38 @@ export function useWorkspacePathActionsEnabled(): boolean {
   return useGuildStore((state) => state.capabilities.workspacePathActions || state.capabilities.workspaceFileRead);
 }
 
+/** The absolute path as far as the loaded snapshot tells, or `null` when only the daemon knows the folder. */
+export function loadedFullPath(
+  { projectId, relPath, seatId }: WorkspacePathTarget,
+  snapshot: Pick<CampusSnapshot, "projects" | "seats" | "runtimes"> | null,
+): string | null {
+  if (normalizeAbsoluteLocalPath(relPath) !== null) return relPath;
+  const inProject = seatId === undefined || snapshot?.seats.some((seat) => seat.seatId === seatId && seat.projectId === projectId);
+  const root = seatId === undefined
+    ? snapshot?.projects.find((pod) => pod.id === projectId)?.repoPath
+    : snapshot?.runtimes.find((runtime) => runtime.seatId === seatId)?.workspace?.displayPath;
+  if (!inProject || !root) return null;
+  const windows = /^(?:[A-Za-z]:|\\\\)/.test(root);
+  const segments = relPath.split(windows ? /[\\/]/ : "/").filter((segment) => segment !== "" && segment !== ".");
+  if (segments.includes("..")) return null;
+  if (segments.length === 0) return root;
+  return [root.replace(windows ? /[\\/]+$/ : /\/+$/, ""), ...segments].join(windows ? "\\" : "/");
+}
+
+/** Text for `copyToClipboard`. Works offline for every folder the page has loaded. */
+export function workspaceFullPath(target: WorkspacePathTarget): string | Promise<string> {
+  return loadedFullPath(target, useGuildStore.getState().snapshot)
+    ?? getClient().resolveWorkspaceFullPath(target.projectId, target.relPath, target.seatId);
+}
+
 /** Runs one path action, reporting failures as the usual daemon error toast. */
 export async function runWorkspacePathAction(action: WorkspacePathActionId, target: WorkspacePathTarget): Promise<void> {
   try {
-    const client = getClient();
     if (action === "copyFullPath") {
-      await copyToClipboard(
-        client.resolveWorkspaceFullPath(target.projectId, target.relPath, target.seatId),
-        translateCurrent("artifacts.copiedFullPath"),
-      );
+      await copyToClipboard(workspaceFullPath(target), translateCurrent("artifacts.copiedFullPath"));
       return;
     }
-    await client.openWorkspacePath(target.projectId, target.relPath, OPEN_MODE[action], target.seatId);
+    await getClient().openWorkspacePath(target.projectId, target.relPath, OPEN_MODE[action], target.seatId);
   } catch (error) {
     reportError(error);
   }

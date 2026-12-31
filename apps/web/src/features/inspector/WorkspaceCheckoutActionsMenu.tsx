@@ -8,6 +8,7 @@ import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
 import { GuildButton, GuildMenu, cx } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
+import { workspaceFullPath } from "../shared/workspacePathActions";
 
 type CheckoutActionId = "openEditor" | "openTerminal" | "reveal" | "copyPath" | "copyBranch";
 
@@ -51,13 +52,12 @@ export function WorkspaceCheckoutActionsMenu({ projectId, seatId, label, path, b
     setOpen(false);
     setBusy(true);
     try {
-      const client = getClient();
       if (action.mode) {
-        await client.openWorkspacePath(projectId, ".", action.mode, seatId);
+        await getClient().openWorkspacePath(projectId, ".", action.mode, seatId);
       } else if (action.id === "copyBranch") {
         if (branch) await copyToClipboard(branch);
       } else {
-        await copyToClipboard(client.resolveWorkspaceFullPath(projectId, ".", seatId), translateCurrent("changes.workspace.copiedPath"));
+        await copyToClipboard(workspaceFullPath({ projectId, relPath: ".", seatId }), translateCurrent("changes.workspace.copiedPath"));
       }
     } catch (error) {
       reportError(error);
