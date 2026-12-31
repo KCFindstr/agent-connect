@@ -119,6 +119,7 @@ export const zhCNSettings = {
   "settings.notices.browserEnable": "允许通知",
   "settings.notices.browserDenied": "站点设置中已阻止浏览器通知。",
   "settings.notices.browserInsecure": "浏览器通知需要 HTTPS 或 localhost 安全上下文。如需在远程随行接收原生通知，请通过 HTTPS 代理或隧道访问。",
+  "settings.notices.browserNeedsInstall": "在 iPhone 和 iPad 上，请先从「分享」菜单把本页添加到主屏幕，再从主屏幕打开，才能开启通知。",
   "settings.notices.browserUnsupported": "当前浏览器不支持原生通知。",
   "settings.pc.keepAwake": "代理工作时不让电脑睡眠",
   "settings.pc.keepAwake.description": "仅在接通电源且有轮次正在运行或排队时生效，屏幕仍可关闭。",

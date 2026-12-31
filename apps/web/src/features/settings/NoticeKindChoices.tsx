@@ -12,6 +12,12 @@ import { GuildButton, pushToast } from "../../ui";
 import { SwitchTile } from "./SettingRow";
 import { NOTICE_ICONS } from "./settingLooks";
 
+const UNAVAILABLE_TEXT = {
+  insecure_context: "settings.notices.browserInsecure",
+  needs_install: "settings.notices.browserNeedsInstall",
+  unsupported: "settings.notices.browserUnsupported",
+} as const;
+
 function browserPermission(): NotificationPermission | null {
   if (typeof window === "undefined" || typeof Notification === "undefined") return null;
   return Notification.permission;
@@ -59,7 +65,7 @@ export function NoticeKindChoices(): ReactElement | null {
 
   if (!supported) {
     if (!isBrowser || browserAvailability === "available") return null;
-    return <p className="text-[12.5px] text-ink-soft">{t(browserAvailability === "insecure_context" ? "settings.notices.browserInsecure" : "settings.notices.browserUnsupported")}</p>;
+    return <p className="text-[12.5px] text-ink-soft">{t(UNAVAILABLE_TEXT[browserAvailability])}</p>;
   }
   return (
     <div className="flex min-w-0 flex-col gap-2">

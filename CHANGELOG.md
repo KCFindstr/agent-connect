@@ -96,6 +96,7 @@ Two new companions join the Guildhouse, and agents now earn coins, take breaks a
 - Complete replies no longer say that they were cut off after one live update was dropped. Wrong marks on earlier replies are cleared.
 - Messages no longer show through a gap under the message box on phones.
 - In Safari on the iPad, the strip above the page follows the theme instead of keeping the light color of the sign-in screen.
+- The remote page can be installed on a phone or tablet as its own app, with a proper icon and name. On iPhone and iPad, notifications work only there, and the settings now say so.
 - Browsers on tablets no longer show a pale strip above the campus. The bar at the top takes the color of the campus.
 - Long file paths in a message wrap, instead of making the whole chat scroll sideways.
 - The furniture list in Build Mode scrolls sideways only, also with the mouse wheel.

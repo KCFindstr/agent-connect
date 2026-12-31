@@ -12,6 +12,7 @@ import { DaemonClientError } from "./errors";
 
 export const DESKTOP_NOTICE_CLICKED_EVENT = "acr://desktop-notice-clicked";
 export const NOTICE_SW_URL = "/sw-notices.js";
+const NOTICE_ICON_URL = "/app-icon-192.png";
 export const NOTICE_SW_CLICK_MESSAGE_TYPE = "acr-notice-clicked";
 export const NOTICE_SW_READY_MESSAGE_TYPE = "acr-notice-ready";
 export const NOTICE_HASH_PREFIX = "#acr-notice=";
@@ -77,7 +78,8 @@ export function sanitizeNotificationText(value: string, max: number): string {
   return chars.length > max ? chars.slice(0, max).join("") : cleaned;
 }
 
-export type BrowserNotificationAvailability = "available" | "insecure_context" | "unsupported";
+/** `needs_install`: an iPhone or iPad browser tab. iOS offers notifications only to a web app opened from the Home Screen. */
+export type BrowserNotificationAvailability = "available" | "insecure_context" | "needs_install" | "unsupported";
 
 export interface BrowserNotificationInstanceLike {
   onclick: ((this: unknown, ev?: unknown) => unknown) | null;
@@ -119,6 +121,8 @@ export interface BrowserServiceWorkerContainerLike {
 export interface BrowserNotificationEnv {
   isSecureContext?: boolean;
   isTauri?: boolean;
+  /** `navigator.standalone`, which only iOS and iPadOS define: false in a browser tab. */
+  standalone?: boolean;
   Notification?: BrowserNotificationConstructorLike;
   document?: { hidden?: boolean; hasFocus?: () => boolean };
   focusWindow?: () => void;
@@ -134,6 +138,8 @@ function defaultEnv(): BrowserNotificationEnv {
     isTauri:
       typeof window !== "undefined" &&
       ("__TAURI_INTERNALS__" in window || "__TAURI__" in window),
+    standalone:
+      typeof navigator !== "undefined" ? (navigator as Navigator & { standalone?: boolean }).standalone : undefined,
     Notification:
       typeof window !== "undefined" && typeof Notification !== "undefined"
         ? (Notification as unknown as BrowserNotificationConstructorLike)
@@ -377,9 +383,9 @@ export async function ensureNotificationServiceWorker(
 }
 
 export function getBrowserNotificationAvailability(
-  env: Pick<BrowserNotificationEnv, "isSecureContext" | "Notification" | "serviceWorker"> = defaultEnv(),
+  env: Pick<BrowserNotificationEnv, "isSecureContext" | "Notification" | "standalone"> = defaultEnv(),
 ): BrowserNotificationAvailability {
-  if (!env.Notification) return "unsupported";
+  if (!env.Notification) return env.isSecureContext && env.standalone === false ? "needs_install" : "unsupported";
   if (!env.isSecureContext) return "insecure_context";
   return "available";
 }
@@ -396,8 +402,8 @@ export function buildClickPayload(request: DesktopNotificationRequest): DesktopN
 /**
  * Deliver a browser notification on Remote Companion (both Remote PC and Pocket Companion).
  * - Never silently drops notifications via an artificial 6/min rate limit.
- * - Lazily registers `/sw-notices.js` and falls back to `ServiceWorkerRegistration.showNotification`
- *   when `new Notification(...)` throws (e.g. Android Chrome / mobile PWAs).
+ * - Shows it through `/sw-notices.js`, the only way that works on phones: `new Notification(...)` throws on
+ *   Android and is not supported on iOS, where it does not throw. Without a Service Worker, uses the constructor.
  * - Wires click handling (direct `onclick` and SW `acr-notice-clicked` messages) to focus the
  *   window and jump to the triggering seat / approval / thread.
  */
@@ -407,7 +413,7 @@ export async function deliverBrowserNotification(
 ): Promise<DesktopNotificationResult> {
   const env = overrides ?? defaultEnv();
   const availability = getBrowserNotificationAvailability(env);
-  if (availability === "unsupported") {
+  if (availability === "unsupported" || availability === "needs_install") {
     throw new DaemonClientError("SERVICE_UNAVAILABLE", "This browser does not support notifications");
   }
   if (availability === "insecure_context") {
@@ -444,34 +450,29 @@ export async function deliverBrowserNotification(
   const cleanTitle = sanitizeNotificationText(request.title, 80);
   const cleanBody = sanitizeNotificationText(request.body, 200);
   const clickPayload = buildClickPayload(request);
+  const options: NotificationOptions = { body: cleanBody, icon: NOTICE_ICON_URL, data: clickPayload };
+
+  const registration = await ensureNotificationServiceWorker(env);
+  if (registration && typeof registration.showNotification === "function") {
+    try {
+      await registration.showNotification(cleanTitle, options);
+      return { shown: true };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new DaemonClientError("SERVICE_UNAVAILABLE", `Browser notification failed: ${detail}`);
+    }
+  }
 
   try {
-    const notification = new NotificationCtor(cleanTitle, {
-      body: cleanBody,
-      data: clickPayload,
-    });
+    const notification = new NotificationCtor(cleanTitle, options);
     notification.onclick = () => {
       env.focusWindow?.();
       emitDesktopNoticeClicked(clickPayload);
       notification.close?.();
     };
     return { shown: true };
-  } catch (constructError) {
-    // Mobile Chrome / Android WebViews throw on `new Notification(...)` and require a Service Worker registration.
-    const registration = await ensureNotificationServiceWorker(env);
-    if (registration && typeof registration.showNotification === "function") {
-      try {
-        await registration.showNotification(cleanTitle, {
-          body: cleanBody,
-          data: clickPayload,
-        });
-        return { shown: true };
-      } catch (swError) {
-        const detail = swError instanceof Error ? swError.message : String(swError);
-        throw new DaemonClientError("SERVICE_UNAVAILABLE", `Browser notification failed: ${detail}`);
-      }
-    }
-    const detail = constructError instanceof Error ? constructError.message : String(constructError);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     throw new DaemonClientError("SERVICE_UNAVAILABLE", `Browser notification failed: ${detail}`);
   }
 }

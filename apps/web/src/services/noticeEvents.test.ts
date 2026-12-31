@@ -81,6 +81,8 @@ export async function runNoticeEventsTests(): Promise<{ passed: number }> {
   {
     const stub = {} as BrowserNotificationConstructorLike;
     assert(getBrowserNotificationAvailability({ isSecureContext: true, Notification: undefined }) === "unsupported", "missing API");
+    assert(getBrowserNotificationAvailability({ isSecureContext: true, Notification: undefined, standalone: false }) === "needs_install", "iOS browser tab");
+    assert(getBrowserNotificationAvailability({ isSecureContext: true, Notification: stub, standalone: true }) === "available", "iOS Home Screen web app");
     assert(getBrowserNotificationAvailability({ isSecureContext: false, Notification: stub }) === "insecure_context", "insecure HTTP");
     assert(getBrowserNotificationAvailability({ isSecureContext: true, Notification: stub }) === "available", "available secure context");
     assert(sanitizeNotificationText("\u202e\nHello\u0007World", 5) === "Hello", "strips control/bidi chars and clamps length");
@@ -141,7 +143,20 @@ export async function runNoticeEventsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 4. Mobile SW fallback when `new Notification` throws + honest SERVICE_UNAVAILABLE error.
+  // 4. Goes through the SW first: iOS ignores `new Notification` without throwing. Honest SERVICE_UNAVAILABLE errors.
+  {
+    const mock = makeNotificationMock({ permission: "granted" });
+    const swCalls: string[] = [];
+    const send = (showNotification: (title: string) => Promise<void>) => deliverBrowserNotification(
+      { kind: "question", title: "Need input", body: "Pick a branch" },
+      { isSecureContext: true, Notification: mock.Notification, document: BG_DOC, serviceWorker: { getRegistration: async () => ({ showNotification }) } },
+    );
+    const res = await send(async (title) => { swCalls.push(title); });
+    assert(res.shown && swCalls.join() === "Need input" && mock.created.length === 0, "uses the SW even when the constructor works");
+    await expectDaemonError(() => send(async () => { throw new TypeError("refused"); }), "SERVICE_UNAVAILABLE", "reports the SW's own error");
+    assert(mock.created.length === 0, "does not hide a refused SW notification behind the constructor");
+    passed += 1;
+  }
   {
     const { Notification } = makeNotificationMock({ permission: "granted", throwsOnConstruct: true });
     const swCalls: Array<{ title: string; options?: NotificationOptions }> = [];
@@ -154,7 +169,7 @@ export async function runNoticeEventsTests(): Promise<{ passed: number }> {
         serviceWorker: { getRegistration: async () => ({ showNotification: async (title, options) => { swCalls.push({ title, options }); } }) },
       },
     );
-    assert(res.shown && swCalls.length === 1 && swCalls[0]?.title === "Need input", "falls back to SW showNotification");
+    assert(res.shown && swCalls.length === 1 && swCalls[0]?.title === "Need input", "shows through the SW where the constructor throws");
 
     await expectDaemonError(
       () => deliverBrowserNotification(

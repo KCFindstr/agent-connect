@@ -117,6 +117,7 @@ export const enSettings = {
   "settings.notices.browserEnable": "Allow notifications",
   "settings.notices.browserDenied": "Browser notifications are blocked in site settings.",
   "settings.notices.browserInsecure": "Browser notifications require HTTPS or localhost. Use an HTTPS proxy or tunnel to enable native alerts on Remote Companion.",
+  "settings.notices.browserNeedsInstall": "On iPhone and iPad, add this page to the Home Screen from the Share menu and open it from there to turn on notifications.",
   "settings.notices.browserUnsupported": "This browser does not support native notifications.",
   "settings.pc.keepAwake": "Keep the PC awake while agents work",
   "settings.pc.keepAwake.description": "Only when plugged in and only while a turn runs or waits. The display may still turn off.",
