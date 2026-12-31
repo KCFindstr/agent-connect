@@ -318,6 +318,8 @@ pub struct ClaudeResultEvent {
     pub subtype: Option<String>,
     pub is_error: Option<bool>,
     pub stop_reason: Option<String>,
+    /// Why the turn ended: `aborted_streaming` or `aborted_tools` after a stop.
+    pub terminal_reason: Option<String>,
     pub session_id: String,
     #[serde(default)]
     pub uuid: Option<String>,
@@ -5589,6 +5591,51 @@ mod thinking_tests {
         )));
         assert!(state.pending_unreplayed_steer_uuids.is_empty());
         assert!(state.active_human_turn_uuid.is_none());
+    }
+
+    /// The frame Claude Code 2.1 sends after a stop: an error result with an internal diagnostic.
+    #[test]
+    fn stopped_turn_is_interrupted_not_failed() {
+        for (reason, interrupted) in [
+            ("aborted_streaming", true),
+            ("aborted_tools", true),
+            ("model_error", false),
+        ] {
+            let mut state = ClaudeNormalizerState {
+                observed_session_id: Some("sess-stop".into()),
+                initial_init_verified: true,
+                active_human_turn_uuid: Some("u-1".into()),
+                human_turn_started_on_wire: true,
+                ..Default::default()
+            };
+            let events = run(
+                &mut state,
+                json!({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": true,
+                    "stop_reason": null,
+                    "terminal_reason": reason,
+                    "session_id": "sess-stop",
+                    "uuid": "res-stop",
+                    "errors": ["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]
+                }),
+            );
+            let outcome = events.iter().find_map(|ev| match ev {
+                DriverEvent::TurnTerminal { outcome, .. } => Some(outcome),
+                _ => None,
+            });
+            assert_eq!(
+                matches!(outcome, Some(TurnOutcome::Interrupted)),
+                interrupted,
+                "{reason}"
+            );
+            assert_eq!(
+                matches!(outcome, Some(TurnOutcome::Failed { .. })),
+                !interrupted,
+                "{reason}"
+            );
+        }
     }
 }
 

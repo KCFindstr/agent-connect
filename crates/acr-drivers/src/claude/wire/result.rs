@@ -24,7 +24,15 @@ pub(super) fn normalize(
     }
     let quota_denied = state.held_usage_limit;
     out.extend(state.take_held_api_error());
-    let outcome = if res.is_error == Some(true)
+    // A stop also arrives as an error result, so the reason it gives decides first.
+    let stopped = matches!(
+        res.terminal_reason.as_deref(),
+        Some("aborted_streaming" | "aborted_tools")
+    ) || res.stop_reason.as_deref() == Some("interrupted")
+        || res.subtype.as_deref() == Some("interrupted");
+    let outcome = if stopped {
+        TurnOutcome::Interrupted
+    } else if res.is_error == Some(true)
         || res
             .subtype
             .as_deref()
@@ -60,10 +68,6 @@ pub(super) fn normalize(
         } else {
             TurnOutcome::Failed { error_message }
         }
-    } else if res.stop_reason.as_deref() == Some("interrupted")
-        || res.subtype.as_deref() == Some("interrupted")
-    {
-        TurnOutcome::Interrupted
     } else {
         TurnOutcome::Completed
     };
