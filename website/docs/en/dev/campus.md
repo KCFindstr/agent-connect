@@ -33,7 +33,7 @@ screen x = (gx - gz) × 64
 screen y = (gx + gz) × 32 - height
 ```
 
-This is the usual 2:1 isometric projection with tiles of 128 × 64 pixels. All conversions are in `IsoMath.ts`. Please do not write them again elsewhere.
+This is the usual 2:1 isometric projection with tiles of 128 × 64 pixels. All conversions are in `IsoMath.ts`.
 
 There are four directions: `0 = SE`, `1 = SW`, `2 = NW`, `3 = NE`. Each turn is 90° clockwise.
 

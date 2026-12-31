@@ -63,4 +63,4 @@ flowchart TD
 
 ## 发布官网
 
-官网是静态文件，用 `website/dist` 部署到任意静态托管。改动版本号和链接的位置是 `website/src/config.ts`，步骤见 `website/README.md`。
+官网和文档是静态文件，部署在 Cloudflare Workers。版本号、日期和链接在 `website/src/config.ts`，改好后在 `website/` 里运行 `pnpm run deploy`，步骤见 `website/README.md`。

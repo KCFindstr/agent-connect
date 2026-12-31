@@ -51,7 +51,7 @@ erDiagram
 | Remote | `device_grants`, `companion_sessions` |
 | Other | `activity_log`, `room_events`, `daemon_meta`, `schema_migrations` |
 
-There are three kinds of usage. Do not mix them:
+There are three kinds of usage, each with its own table:
 
 - `account_quotas`: what the provider reports for the account, for example what is left of the 5-hour window;
 - `usage_samples`: Tokens and costs of each turn;
@@ -59,7 +59,7 @@ There are three kinds of usage. Do not mix them:
 
 ## Add a schema step
 
-A change to the structure is a new numbered step in `MIGRATIONS` (`crates/acr-core/src/sqlite/mod.rs`). **Never change `0001_init.sql` or a step that was released.** The databases of users already ran them.
+A change to the structure is a new numbered step in `MIGRATIONS` (`crates/acr-core/src/sqlite/mod.rs`). **A released step must not change**, because the databases of users already ran it.
 
 ```rust
 MigrationStep {

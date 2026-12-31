@@ -106,4 +106,4 @@ If the interface cannot keep up, `deltas` drops pieces and marks it, and the ful
 - A line that cannot be parsed is logged and skipped. It does not end the session.
 - A line has 64 MiB at most, and stderr goes to a buffer with a limit, to give the reason later.
 - When a pipe breaks, the turn becomes failed or unknown, depending on whether it was confirmed. It is not sent again by itself.
-- Do not hide the cause. An error says which CLI, which step, and the numbers.
+- An error names its cause: which CLI and which step failed, and the limit if one was exceeded.

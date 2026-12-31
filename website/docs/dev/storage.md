@@ -51,7 +51,7 @@ erDiagram
 | 远程 | `device_grants`、`companion_sessions` |
 | 其他 | `activity_log`、`room_events`、`daemon_meta`、`schema_migrations` |
 
-三种用量分开保存，不要混在一起计算：
+三种用量的含义不同，分开保存：
 
 - `account_quotas`：服务商报告的账户额度，例如 5 小时窗口剩多少；
 - `usage_samples`：每一轮用掉的 Token 和费用；
@@ -59,7 +59,7 @@ erDiagram
 
 ## 新增一个迁移
 
-结构变化写成 `MIGRATIONS`（`crates/acr-core/src/sqlite/mod.rs`）里新的编号步骤。**永远不要修改 `0001_init.sql` 或已经发布的步骤**，用户的数据库已经执行过它们了。
+结构变化写成 `MIGRATIONS`（`crates/acr-core/src/sqlite/mod.rs`）里新的编号步骤。**已经发布的步骤不能再修改**，因为用户的数据库已经执行过它们。
 
 ```rust
 MigrationStep {

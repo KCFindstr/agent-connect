@@ -1,8 +1,12 @@
 ---
-description: Types across languages, TypeScript and Rust style, interface texts and terms, and commit messages.
+description: Code style, types across languages, TypeScript and Rust style, interface texts and terms, and commit messages.
 ---
 
 # Code and wording rules
+
+## Code style
+
+Let the code explain itself: exact names, short functions, precise types and a clear structure. Write few comments. Add a short one only for a constraint that the code cannot express, such as a quirk of an external tool.
 
 ## Types across languages
 
@@ -21,7 +25,6 @@ Rust is the source of the types, and `packages/shared-types` is kept equal by ha
 
 - No `any`, and no `as` on external data. Data from the network or IPC goes through a guard first, for example `apps/web/src/services/wireGuards.ts`.
 - Derive types from the real source. Do not write a similar one by hand.
-- Comments say why something is done. They do not repeat the code.
 
 ## Rust
 
@@ -30,29 +33,27 @@ Rust is the source of the types, and `packages/shared-types` is kept equal by ha
 - Start processes only through `process.rs`, so that the full process tree can be ended.
 - Wrap secrets in `RedactedSecret` to keep them out of the logs.
 
-## No em dashes
-
-Do not use U+2014 in code, comments, texts or docs. Use a hyphen, a colon or parentheses in English, and a colon, a comma or parentheses in Chinese.
-
 ## Interface texts
 
 The texts are in `apps/web/src/i18n/`, one file for each area: `core`, `campus`, `inspector`, `settings`, `settingRows` and `demo`, each in `en` and `zh-CN`.
 
 - `en` decides which keys there are. `zh-CN` must have exactly the same ones.
 - Placeholders look like `{name}` and must have the same names in both languages.
-- `pnpm test:web` checks both rules, and also that `Token` is not translated or written in lower case.
-- Say it in one sentence. Do not explain the implementation in the interface.
+- Keep texts short, and write only what the user needs to know.
+- Punctuation in English is a hyphen, a colon or parentheses. Chinese uses 「」 for quotes, and a colon, a comma or parentheses.
+- `pnpm test:web` checks the keys, the placeholders and the spelling of `Token`.
 
-### Chinese terms
+### Common terms
 
-| Use | Do not use |
+| English | Chinese |
 | :--- | :--- |
-| 公会小屋 (Guildhouse) | Other translations, for example 校园 |
-| 轮次 (turn) | 回合 |
-| `Token`, `Worktree`, `Hook`, `Fork` | Any translation |
-| 远程随行 (Remote Companion) | 伴侣模式 |
-| 工作区自动 (Auto Workspace) | 自动工作区 |
-| Corner quotation marks 「」 | Curly quotation marks |
+| Guildhouse | 公会小屋 |
+| Turn | 轮次 |
+| Project Talk | 项目对话 |
+| Remote Companion | 远程随行 |
+| Pocket Companion | 口袋随行 |
+| Auto Workspace | 工作区自动 |
+| Token, Worktree, Hook, Fork | Stay in English |
 
 ## Settings
 
@@ -62,7 +63,7 @@ To add a setting:
 2. Add the name to `en.settingRows.ts` and `zh-CN.settingRows.ts`, with a hint if it needs one.
 3. Put it on the right page in `apps/web/src/features/settings/settingsLayout.ts`.
 
-The interface draws the control from the declaration. A good default is worth more than another option, and values that change the balance of the game are not settings.
+The interface draws the control from the declaration. Choose a good default first, and add a setting only when users really need the choice.
 
 ## Commit messages
 

@@ -20,7 +20,7 @@ flowchart TD
   you -- Deny --> no[The agent is told<br/>and tries another way]
 ```
 
-The app does not invent its own permission rules. It translates the mode that you select into the native options of each CLI, and shows you the requests that the CLI makes.
+The permission rules are those of each CLI. The app translates the mode that you select into the native options of each CLI, and shows you the requests that the CLI makes.
 
 ## Trust a folder
 

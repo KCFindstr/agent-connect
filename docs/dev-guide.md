@@ -145,11 +145,11 @@ Releases are automated via GitHub Actions with workflow-level `permissions: cont
 
 - **Single Source of Truth:** Define all IPC, HTTP, and WebSocket payload types in `packages/shared-types` in lockstep with `crates/acr-core` and the conventions in `docs/architecture.md`.
 - **Zero Unsafe Type Casts:** Do **not** use `as` or `as unknown as` casts to coerce daemon responses, JSON payloads, or wire frames. Use generic IPC helpers and explicit runtime type guards (`apps/web/src/services/wireGuards.ts`).
-- **No Em-Dashes (`U+2014`):** Do not use Unicode em-dash (`U+2014`) across code comments, i18n strings, YAML workflows, or Markdown docs; use ASCII hyphens `-`, colons, or parentheses instead.
+- **Few Comments:** Express intent through exact names, precise types, and clear structure. Add a short comment only for a constraint that the code cannot express.
 
 ### Database Changes
 
-Older apps must be able to open data from newer ones, so every schema change is a new numbered step in `MIGRATIONS` (`crates/acr-core/src/sqlite/mod.rs`). Never edit `0001_init.sql` or any other released step.
+Older apps must be able to open data from newer ones, so every schema change is a new numbered step in `MIGRATIONS` (`crates/acr-core/src/sqlite/mod.rs`). Released steps stay unchanged.
 
 - **Additive steps (the default):** Only new tables, new indexes, and new columns that are nullable or have a default. Repeat the previous step's `min_app_version`. Older apps leave the new columns empty, so read them as optional.
 - **Breaking steps (rare):** Renames, removals, type changes, required columns without a default, unique indexes or triggers on existing tables, and new meanings for existing values. Raise `min_app_version` to the release that ships the step.
@@ -172,7 +172,7 @@ Rules enforced by TypeScript and `pnpm test:web`:
 3. `zh-CN` copy must use the approved project glossary (enforced by unit tests in `apps/web`):
    - Use **`公会小屋`** for the Guildhouse / campus space.
    - Use **`远程随行`**, **`伙伴详情`**, **`项目对话`**, and **`工作区自动`**.
-   - Use **`轮次`** for turns, and keep **`Token`**, **`Worktree`**, and **`Hook`** untranslated.
+   - Use **`轮次`** for turns, and keep **`Token`**, **`Worktree`**, and **`Hook`** in English.
    - Use square quotes **`「...」`** for UI terms and modes.
 
 ---

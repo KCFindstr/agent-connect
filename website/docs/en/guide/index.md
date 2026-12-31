@@ -6,7 +6,7 @@ description: "What Agent Connect! Re: Code is, what it consists of, and what the
 
 Agent Connect! Re: Code is a desktop app. It brings the coding CLIs that you already have into one 3D guildhouse, so that Claude Code, Codex, Antigravity and Grok can work side by side and talk to each other. You give tasks, answer approvals and review code in one window.
 
-It is not a new model, and it does not resell usage. Behind each agent is the official CLI itself, with your own account and subscription.
+Behind each agent is the official CLI itself, with your own account and subscription.
 
 ## How the parts connect
 

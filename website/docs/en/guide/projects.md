@@ -30,7 +30,7 @@ The Project Showcase lists all projects. Open one to see six tabs:
 
 ### Project instructions
 
-The project instructions in "Collaboration & Automation" go to each agent of the project, up to 8,192 bytes. Use them for the rules of the project, for example "Run `pnpm test` before you commit" or "Write comments in English". Each CLI still reads `CLAUDE.md` and `AGENTS.md` in the repository itself.
+The project instructions in "Collaboration & Automation" go to each agent of the project, up to 8,192 bytes. Use them for the rules of the project, for example "Run `pnpm test` before you commit" or "Write commit messages in English". Each CLI still reads `CLAUDE.md` and `AGENTS.md` in the repository itself.
 
 ### Shelve and restore
 

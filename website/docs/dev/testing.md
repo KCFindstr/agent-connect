@@ -37,7 +37,7 @@ cargo test -p acr-daemon --test release_gates publisher
 | `cross_adapter_contract_replay` | 用录下的真实输出回放，确认各驱动给出相同的事件 |
 | `release_gates.rs` | 大量输出、断线、重启和并发审批等极端情况 |
 | `command_permissions` | 每个 Tauri 命令都写进了权限清单 |
-| 前端文案检查 | 两种语言的键和占位符一致，`Token` 保持原样 |
+| 前端文案检查 | 两种语言的键和占位符一致，`Token` 的写法统一 |
 
 ## 不消耗额度地测试驱动
 

@@ -37,7 +37,7 @@ The app from `pnpm dev` keeps the compiled programs open. Do not build or test `
 | `cross_adapter_contract_replay` | Plays back real recorded output and checks that all drivers give the same events |
 | `release_gates.rs` | Extreme cases: a flood of output, lost connections, restarts, approvals at the same time |
 | `command_permissions` | Each Tauri command is in the permission list |
-| Front-end text check | Same keys and placeholders in both languages, and `Token` stays as it is |
+| Front-end text check | Same keys and placeholders in both languages, and one spelling of `Token` |
 
 ## Test drivers without using your limits
 

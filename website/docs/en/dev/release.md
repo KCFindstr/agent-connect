@@ -63,4 +63,4 @@ The private signing key exists only in the secrets of the release environment. I
 
 ## Publish the website
 
-The website is static. Put `website/dist` on any static host. The version and the links are in `website/src/config.ts`, and the steps are in `website/README.md`.
+The website and the docs are static files on Cloudflare Workers. The version, the date and the links are in `website/src/config.ts`. After a change, run `pnpm run deploy` in `website/`. The steps are in `website/README.md`.

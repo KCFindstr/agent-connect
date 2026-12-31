@@ -6,7 +6,7 @@ description: "Agent Connect! Re: Code 是什么、由哪些部分组成，以及
 
 Agent Connect! Re: Code 是一款桌面应用。它把你电脑上已经装好的编程 CLI 请进同一间 3D 公会小屋，让 Claude Code、Codex、Antigravity 和 Grok 能并排工作、互相传话，也让你在一个窗口里交代任务、处理审批和审阅代码。
 
-它不是一个新的模型，也不转卖额度。每位代理背后都是官方 CLI 本身，用的是你自己的账户和订阅。
+每位代理背后都是官方 CLI 本身，用的是你自己的账户和订阅。
 
 ## 各部分怎样连在一起
 

@@ -39,7 +39,7 @@ flowchart TB
 | In a remote browser | `companionClient.ts` |
 | Neither | `demoSandbox.ts`, everything simulated in the browser |
 
-`capabilities.ts` says what a transport does not support. The interface shows or hides features by capability. Do not ask "Is this a phone?" in a component.
+`capabilities.ts` says what a transport does not support. The interface shows or hides features by capability, not by device type.
 
 When you add a method, add it to all three. The type check reminds you.
 
