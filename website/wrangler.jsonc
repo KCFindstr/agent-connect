@@ -1,0 +1,14 @@
+{
+  // Cloudflare Workers static assets: there is no Worker script. Deploy with `pnpm run deploy`.
+  "name": "acr-website",
+  "compatibility_date": "2026-12-01",
+  "send_metrics": false,
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "acr.rabimimi.com", "custom_domain": true }],
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}

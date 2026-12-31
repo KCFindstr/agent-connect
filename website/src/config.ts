@@ -14,7 +14,7 @@ export const SITE = {
   url: "https://acr.rabimimi.com",
   version: "0.2.0",
   /** Release date of `version`, shown in the news section. */
-  releaseDate: "2026-12-24",
+  releaseDate: "2026-12-30",
   pv: { kind: "none" } as PvSource,
   links: {
     repo: REPO,

@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build && vitepress build docs",
     "preview": "vite preview",
+    "deploy": "pnpm build && pnpm dlx wrangler@4.177.0 deploy",
     "fonts": "node scripts/build-fonts.mjs"
   },
   "devDependencies": {

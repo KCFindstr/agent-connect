@@ -37,6 +37,8 @@ export default defineConfig({
   titleTemplate: ":title | Agent Connect! 文档",
   description: "Agent Connect! Re: Code 的用户指南与开发文档。",
   base: "/docs/",
+  // The host serves `page.html` at `/page` and redirects the long form.
+  cleanUrls: true,
   outDir: "../dist/docs",
   cacheDir: "../.cache/vitepress",
   head: [

@@ -4,7 +4,7 @@ All notable changes to **Agent Connect! Re: Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - 2026-12-24
+## [0.2.0] - 2026-12-30
 
 Two new companions join the Guildhouse, and agents now earn coins, take breaks and keep their own schedules. This entry covers everything since 0.1.1. Versions 0.1.2 and 0.1.3 were never released.
 

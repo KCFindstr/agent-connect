@@ -43,10 +43,18 @@ pnpm preview    # serves dist/ at http://localhost:5181
 
 ## Deploy
 
-Upload `dist/` to any static host and serve it at the root of `https://acr.rabimimi.com`.
+The site runs on Cloudflare Workers as static assets, set up in `wrangler.jsonc`. The custom domain, its DNS record and its certificate are managed by Cloudflare.
 
-- Build command `pnpm build`, output `dist`, project root `website`.
-- Serve `index.html` for folders and `404.html` for missing paths. Do not add a single-page-app fallback. `docs/404.html` is the page for missing paths below `/docs/`.
+```bash
+pnpm dlx wrangler@4.177.0 login   # once per computer
+pnpm run deploy                   # builds, then publishes dist/
+```
+
+With more than one Cloudflare account, set `CLOUDFLARE_ACCOUNT_ID` first. Response headers are in `public/_headers`.
+
+On another static host, upload `dist/` and serve it at the root of the domain:
+
+- Serve `index.html` for folders, `page.html` at `/page`, and `404.html` for missing paths. Do not add a single-page-app fallback. `docs/404.html` is the page for missing paths below `/docs/`.
 - Files in `dist/assets/` and `dist/docs/assets/` have hashed names and can be cached for a year. Do not cache the HTML files for long.
 - The pages make no third-party requests unless you set an embedded PV. A Content-Security-Policy needs `script-src 'self' 'unsafe-inline'` and `style-src 'self' 'unsafe-inline'`, plus `frame-src` for an embedded player.
 
